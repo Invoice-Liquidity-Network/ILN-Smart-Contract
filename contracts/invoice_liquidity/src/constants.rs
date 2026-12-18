@@ -14,6 +14,15 @@ pub const CONTRACT_VERSION: &str = "1.0.0";
 /// detect and apply incremental upgrades.
 pub const CURRENT_STORAGE_VERSION: u32 = 3;
 
+/// Issue #1385: interface version of the distribution contract that this ILN
+/// build understands. `set_distribution_contract` queries the candidate's
+/// `interface_version` via a raw cross-contract invoke and rejects any
+/// address that reports a different value (or none at all) BEFORE the address
+/// is stored, leaving a previously configured dependency untouched.
+///
+/// MUST stay in sync with `iln_distribution::DISTRIBUTION_INTERFACE_VERSION`.
+pub const SUPPORTED_DISTRIBUTION_INTERFACE_VERSION: u32 = 1;
+
 // ----------------------------------------------------------------
 // Rate Limiting Defaults (Issue #541)
 // ----------------------------------------------------------------

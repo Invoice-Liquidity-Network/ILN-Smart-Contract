@@ -24,7 +24,7 @@ pub mod constants;
 use constants::{
     ADMIN_CHANGE_COOLDOWN_LEDGERS, DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS,
     MAX_DISCOUNT_RATE, MAX_FEE_TIERS, MAX_PROTOCOL_FEE_BPS, QUEUE_DELAY_LEDGERS,
-    UPGRADE_COOLDOWN_LEDGERS,
+    SUPPORTED_DISTRIBUTION_INTERFACE_VERSION, UPGRADE_COOLDOWN_LEDGERS,
 };
 pub mod oracle_interface;
 pub mod oracle_registry;
@@ -535,6 +535,14 @@ pub fn update_decay_params(
 ///
 /// # Errors
 /// * `Unauthorized` if caller is not admin; plus validation errors
+/// * `IncompatibleInterfaceVersion` if the candidate contract does not answer
+///   `interface_version()` with `SUPPORTED_DISTRIBUTION_INTERFACE_VERSION`.
+///
+/// # Behavior
+/// * Performs an interface-version handshake against the candidate contract
+///   BEFORE storing it: the address is only recorded once the handshake
+///   succeeds, so an incompatible/missing version leaves any previously
+///   configured distribution address unchanged.
 ///
 /// Access: Admin only
 pub fn set_distribution_contract(
@@ -548,6 +556,25 @@ pub fn set_distribution_contract(
             DEFAULT_RATE_LIMIT_LEDGERS,
         )?;
         record_admin_action(&env, "set_distribution_contract");
+
+        // Issue #1385: interface-version handshake. Query the candidate via a
+        // raw, non-panicking cross-contract invoke (the distribution crate is
+        // only a dev-dependency here, so there is no generated client). A
+        // missing method, a failing call, or a mismatched version is rejected
+        // BEFORE the storage write so a previously configured address is
+        // preserved.
+        let version = env.try_invoke_contract::<u32, soroban_sdk::Error>(
+            &distribution_contract,
+            &Symbol::new(&env, "interface_version"),
+            Vec::new(&env),
+        );
+        let reported_version = match version {
+            Ok(Ok(v)) => v,
+            _ => return Err(ContractError::IncompatibleInterfaceVersion),
+        };
+        if reported_version != SUPPORTED_DISTRIBUTION_INTERFACE_VERSION {
+            return Err(ContractError::IncompatibleInterfaceVersion);
+        }
 
         let old_distribution_contract: Option<Address> = env
             .storage()
