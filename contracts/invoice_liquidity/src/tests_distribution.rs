@@ -22,6 +22,12 @@ struct MockDistribution;
 
 #[contractimpl]
 impl MockDistribution {
+    /// Issue #1385: advertises a compatible interface version so
+    /// `set_distribution_contract` accepts this mock.
+    pub fn interface_version(_env: Env) -> u32 {
+        1
+    }
+
     pub fn accrue_lp(env: Env, lp: Address, amount_usdc_equivalent: i128) {
         let key = DistDataKey::Lp(lp);
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
@@ -36,6 +42,30 @@ impl MockDistribution {
             .get(&DistDataKey::Lp(lp))
             .unwrap_or(0)
     }
+}
+
+/// Issue #1385: a distribution mock that reports an *incompatible* interface
+/// version (2); the handshake must reject it so it is never wired in.
+#[contract]
+struct IncompatibleVersionDistribution;
+
+#[contractimpl]
+impl IncompatibleVersionDistribution {
+    pub fn interface_version(_env: Env) -> u32 {
+        2
+    }
+
+    pub fn accrue_lp(_env: Env, _lp: Address, _amount_usdc_equivalent: i128) {}
+}
+
+/// Issue #1385: a distribution mock that exposes no `interface_version` method
+/// at all — the handshake must treat the missing method as incompatible.
+#[contract]
+struct MissingVersionDistribution;
+
+#[contractimpl]
+impl MissingVersionDistribution {
+    pub fn accrue_lp(_env: Env, _lp: Address, _amount_usdc_equivalent: i128) {}
 }
 
 struct DistTestEnv {
@@ -166,4 +196,93 @@ fn test_funding_succeeds_without_distribution_contract_set() {
         .contract
         .try_fund_invoice(&t.funder, &invoice_id, &INVOICE_AMOUNT, &false);
     assert!(result.is_ok());
+}
+
+// ── Issue #1385: distribution interface-version handshake ────────────────────
+
+/// Advance the ledger past the `set_distribution_contract` rate-limit cooldown
+/// so a subsequent configuration call reaches the version handshake instead of
+/// returning early with `RateLimited`.
+fn advance_rate_limit(env: &Env) {
+    let mut info = env.ledger().get();
+    info.sequence_number += 5000;
+    env.ledger().set(info);
+}
+
+fn stored_distribution_contract(env: &Env) -> Option<Address> {
+    env.storage()
+        .instance()
+        .get(&crate::storage::DataKey::DistributionContract)
+}
+
+/// A compatible mock (interface_version == 1) configures successfully and the
+/// address is stored, so a later funding call reaches it.
+#[test]
+fn test_compatible_distribution_version_is_stored_and_used() {
+    let t = setup();
+    let dist_id = t.env.register_contract(None, MockDistribution);
+    let dist = MockDistributionClient::new(&t.env, &dist_id);
+
+    t.contract.set_distribution_contract(&dist_id);
+
+    // The address was actually persisted.
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract.address, || stored_distribution_contract(&t.env)),
+        Some(dist_id.clone())
+    );
+
+    // ...and a follow-up funding call reaches that mock.
+    let due_date = t.env.ledger().timestamp() + DUE_DATE_OFFSET;
+    let invoice_id = t.contract.submit_invoice(
+        &t.freelancer,
+        &t.payer,
+        &INVOICE_AMOUNT,
+        &due_date,
+        &DISCOUNT_RATE,
+        &t.token.address,
+        &ReferralCode::None,
+    );
+    t.contract
+        .fund_invoice(&t.funder, &invoice_id, &INVOICE_AMOUNT, &false);
+    assert_eq!(dist.lp_volume(&t.funder), INVOICE_AMOUNT);
+}
+
+/// An incompatible mock (interface_version == 2) is rejected and the
+/// previously configured address is left unchanged.
+#[test]
+fn test_incompatible_distribution_version_rejected_and_previous_preserved() {
+    let t = setup();
+
+    let good_id = t.env.register_contract(None, MockDistribution);
+    t.contract.set_distribution_contract(&good_id);
+
+    advance_rate_limit(&t.env);
+    let bad_id = t.env.register_contract(None, IncompatibleVersionDistribution);
+    let result = t.contract.try_set_distribution_contract(&bad_id);
+    assert_eq!(result, Err(Ok(ContractError::IncompatibleInterfaceVersion)));
+
+    // The previously configured (compatible) address is still in effect.
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract.address, || stored_distribution_contract(&t.env)),
+        Some(good_id)
+    );
+}
+
+/// A mock with no `interface_version` method is rejected with the same error,
+/// and nothing is stored when no address was configured before.
+#[test]
+fn test_distribution_without_interface_version_rejected() {
+    let t = setup();
+    let no_version_id = t.env.register_contract(None, MissingVersionDistribution);
+
+    let result = t.contract.try_set_distribution_contract(&no_version_id);
+    assert_eq!(result, Err(Ok(ContractError::IncompatibleInterfaceVersion)));
+
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract.address, || stored_distribution_contract(&t.env)),
+        None
+    );
 }

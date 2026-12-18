@@ -6,6 +6,7 @@
 use super::*;
 use crate::invoice::ReferralCode;
 use soroban_sdk::{
+    contract, contractimpl,
     testutils::{Address as _, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     vec, Address, BytesN, Env,
@@ -14,6 +15,18 @@ use soroban_sdk::{
 const INVOICE_AMOUNT: i128 = 10_000_000; // 10 USDC
 const DISCOUNT_RATE: u32 = 300;
 const DUE_DATE_OFFSET: u64 = 60 * 60 * 24 * 30; // 30 days
+
+/// Issue #1385: a minimal distribution mock that advertises a compatible
+/// interface version so `set_distribution_contract` accepts it.
+#[contract]
+struct CompatibleDistribution;
+
+#[contractimpl]
+impl CompatibleDistribution {
+    pub fn interface_version(_env: Env) -> u32 {
+        1
+    }
+}
 
 #[allow(dead_code)]
 struct BoosterTestEnv {
@@ -174,8 +187,9 @@ fn test_governance_setters_and_views() {
     assert_eq!(cfg.decay_rate_bps, 100);
     assert_eq!(cfg.decay_period_ledgers, 2000);
 
-    // set_distribution_contract
-    let dist_addr = Address::generate(&t.env);
+    // set_distribution_contract — the target must pass the interface-version
+    // handshake (Issue #1385), so register a compatible mock.
+    let dist_addr = t.env.register_contract(None, CompatibleDistribution);
     advance_rate_limit(&t.env);
     t.contract.set_distribution_contract(&dist_addr);
 
