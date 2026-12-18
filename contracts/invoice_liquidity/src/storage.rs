@@ -27,6 +27,11 @@ pub enum DataKey {
     /// Issue #655: governance-configurable cap on a single invoice's `amount`,
     /// for a staged mainnet rollout. `0` = uncapped (default).
     MaxInvoiceAmount,
+    /// Issue #1390: dedicated protocol-fee recipient, separate from Admin, so
+    /// fees stay collectible after governance becomes the admin (a
+    /// governance contract has no token-withdrawal path). Unset falls back
+    /// to Admin for backwards compatibility with existing deployments.
+    FeeRecipient,
 
     // Persistent Storage
     Invoice(u64),         // DEPRECATED: kept for backwards compatibility
@@ -380,6 +385,17 @@ pub fn get_admin(env: &Env) -> Option<Address> {
 
 pub fn set_admin(env: &Env, admin: &Address) {
     env.storage().instance().set(&DataKey::Admin, admin);
+}
+
+/// Issue #1390: the configured protocol-fee recipient, if one has been set.
+/// Callers that need a usable destination should fall back to [`get_admin`]
+/// when this returns `None` — see `resolve_fee_recipient` in `lib.rs`.
+pub fn get_fee_recipient(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::FeeRecipient)
+}
+
+pub fn set_fee_recipient(env: &Env, recipient: &Address) {
+    env.storage().instance().set(&DataKey::FeeRecipient, recipient);
 }
 
 /// Issue #1162: whether the contract has already been initialized.

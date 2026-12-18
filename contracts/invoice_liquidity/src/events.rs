@@ -474,6 +474,18 @@ pub struct AdminChanged {
     pub timestamp: u64,
 }
 
+/// Emitted whenever the dedicated protocol-fee recipient is changed
+/// (Issue #1390). `old_recipient` is `None` the first time one is
+/// configured — before that, fees were routed to Admin.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeRecipientChanged {
+    pub old_recipient: Option<Address>,
+    pub new_recipient: Address,
+    pub updated_by: Address,
+    pub timestamp: u64,
+}
+
 /// Emitted whenever a governance-controlled numeric parameter changes.
 ///
 /// The `param_name` topic is a stable audit identifier. Keep these strings

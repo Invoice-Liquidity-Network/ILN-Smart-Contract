@@ -68,6 +68,7 @@ const EXPECTED_PUBLISH_SITES: &[(&str, &str, u32)] = &[
         1,
     ),
     ("expired", "InvoiceExpired", 2),
+    ("fee_recipient_changed", "FeeRecipientChanged", 1),
     ("fee_tiers_updated", "(untyped)", 1),
     ("fund_queue_displaced", "FundQueueEntryDisplaced", 1),
     ("fund_queue_recovered", "FundQueueRecovered", 2),
@@ -291,6 +292,10 @@ const OTHER_FIELDS: &[(&str, &[&str])] = &[
         &["new_value", "old_value", "param_name", "updated_by"],
     ),
     ("AdminChanged", &["new_admin", "old_admin", "timestamp"]),
+    (
+        "FeeRecipientChanged",
+        &["new_recipient", "old_recipient", "timestamp", "updated_by"],
+    ),
     ("TokenAdded", &["decimals", "token"]),
     ("TokenRemoved", &["token"]),
 ];
