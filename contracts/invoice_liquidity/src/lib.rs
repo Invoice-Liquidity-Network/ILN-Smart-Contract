@@ -2701,6 +2701,25 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
             return Err(ContractError::QueueNotMature);
         }
 
+        // Issue #1036: fail closed when the persisted queue is not sorted by
+        // snapshot score (descending), repeats an LP, or exceeds the cap.
+        if queue.len() > crate::constants::MAX_FUND_QUEUE_LEN {
+            return Err(ContractError::QueueDisordered);
+        }
+        let mut previous_score = u32::MAX;
+        for i in 0..queue.len() {
+            let entry = queue.get(i).unwrap();
+            if entry.score > previous_score {
+                return Err(ContractError::QueueDisordered);
+            }
+            previous_score = entry.score;
+            for j in (i + 1)..queue.len() {
+                if queue.get(j).unwrap().lp == entry.lp {
+                    return Err(ContractError::QueueDisordered);
+                }
+            }
+        }
+
         // Queue is sorted by score (descending), so the highest score is at
         // index 0 — but join_fund_queue's insertion (`score < new_score`,
         // strictly less-than) breaks ties by join order, meaning the LP who
@@ -2736,11 +2755,25 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
         let tied_count = tied.len();
         let winner_index: u32 = if tied_count > 1 {
-            // GenRange is only implemented for u64 in this soroban-sdk
-            // version — generate as u64, then narrow (safe: tied.len() is
-            // bounded by MAX_FUND_QUEUE_LEN).
-            tied.get(env.prng().gen_range::<u64>(0..u64::from(tied.len())) as u32)
-                .unwrap()
+            // Issue #1035: the configured policy decides how equal scores are
+            // ordered. EarliestJoined picks the first joiner; UniformRandom
+            // draws with the network PRNG.
+            match crate::storage::get_tie_fairness_policy(&env) {
+                crate::storage::TieFairnessPolicy::EarliestJoined => {
+                    tied.get(0).ok_or(ContractError::QueueIndexOutOfBounds)?
+                }
+                crate::storage::TieFairnessPolicy::UniformRandom => {
+                    // GenRange is only implemented for u64 in this soroban-sdk
+                    // version — generate as u64, then narrow (safe: tied.len() is
+                    // bounded by MAX_FUND_QUEUE_LEN).
+                    let max_bound = u64::from(tied.len());
+                    if max_bound <= 1 || max_bound > u64::from(crate::constants::MAX_FUND_QUEUE_LEN) {
+                        return Err(ContractError::InvalidEntropy);
+                    }
+                    let chosen = env.prng().gen_range::<u64>(0..max_bound) as u32;
+                    tied.get(chosen).ok_or(ContractError::QueueIndexOutOfBounds)?
+                }
+            }
         } else {
             tied.get(0).unwrap()
         };
@@ -4392,7 +4425,28 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     /// `update_config` contract entry point.
 ///
 /// Access: Anyone
-pub fn update_config(
+
+    /// Governance: Set tie fairness resolution policy. Admin only.
+    pub fn set_tie_fairness_policy(
+        env: Env,
+        caller: Address,
+        policy: crate::storage::TieFairnessPolicy,
+    ) -> Result<(), ContractError> {
+        let admin = crate::storage::get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        caller.require_auth();
+        if caller != admin {
+            return Err(ContractError::Unauthorized);
+        }
+        crate::storage::set_tie_fairness_policy(&env, policy);
+        Ok(())
+    }
+
+    /// Read current tie fairness resolution policy.
+    pub fn get_tie_fairness_policy(env: Env) -> crate::storage::TieFairnessPolicy {
+        crate::storage::get_tie_fairness_policy(&env)
+    }
+
+    pub fn update_config(
         env: Env,
         caller: Address,
         high_rep_threshold: u32,
@@ -5072,6 +5126,18 @@ mod tests_economic_security;
 // Issue #34 reputation-weighted queue was previously ORPHANED (file present
 // but never declared), so its queue-integrity/griefing guards never ran.
 mod tests_lp_priority_queue;
+#[cfg(test)]
+mod tests_tie_manipulation_corpus;
+#[cfg(test)]
+mod tests_burst_deposit_fairness;
+#[cfg(test)]
+mod tests_equal_score_invariant;
+#[cfg(test)]
+mod tests_tie_entropy;
+#[cfg(test)]
+mod tests_queue_ordering;
+#[cfg(test)]
+mod tests_tie_fairness_policy;
 // Issue #848: ADR-011 reputation cross-contract consistency audit
 mod tests_reputation_state_isolation;
 // Issue: payer reputation history / top-payer ranking vs lifecycle events.

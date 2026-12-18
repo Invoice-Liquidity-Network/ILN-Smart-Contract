@@ -214,4 +214,8 @@ pub enum ContractError {
     /// Issue #1160: a protocol fee rate (flat, tier, or multisig proposal)
     /// exceeds `MAX_PROTOCOL_FEE_BPS`.
     InvalidFeeRate = 84,
+    /// Issue #1037: tie-break entropy or bounds for uniform PRNG resolution are malformed.
+    InvalidEntropy = 85,
+    /// Issue #1036: queue ordering invariant violated or disordered during resolution.
+    QueueDisordered = 86,
 }
