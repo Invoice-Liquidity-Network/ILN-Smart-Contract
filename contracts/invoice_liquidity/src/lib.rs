@@ -35,9 +35,9 @@ use oracle_registry::OracleFeedType;
 use twap_accumulator::{get_twap, record_observation, TWAPError};
 
 pub use crate::invoice::{
-    AppealRecord, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins, Invoice, InvoiceEvidenceView,
-    InvoiceParams, InvoiceStatus, LpFundRequest, ReferralCode, ReputationProfile, ReputationScore,
-    TopPayerEntry,
+    AppealRecord, CheckOutcome, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins, Invoice,
+    InvoiceEvidenceView, InvoiceParams, InvoiceStatus, InvoiceSubmissionQuote, LpFundRequest,
+    ReferralCode, ReputationProfile, ReputationScore, TopPayerEntry,
 };
 pub use crate::nft::InvoiceNftMetadata;
 pub use crate::storage::{
@@ -2251,6 +2251,112 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         record_referral(&env, &referral_code)?;
 
         Ok(id)
+    }
+
+    // ------------------------------------------------------------
+    // quote_invoice_submission (read-only preflight)
+    // ------------------------------------------------------------
+    /// Issue #1357: validates the exact terms `submit_invoice` would
+    /// receive, without allocating an id, reserving volume, or writing any
+    /// storage. `terms_check` delegates to the *same*
+    /// `validate_invoice_terms_with_token` helper `submit_invoice` calls,
+    /// so the two can never silently drift on the amount/date/
+    /// governance-discount-cap rules — only the independent, one-line
+    /// checks (self-invoice, the constant discount cap, the per-invoice
+    /// volume cap, token approval) are necessarily re-expressed here, since
+    /// `submit_invoice` inlines them rather than calling a shared helper.
+    ///
+    /// `payer_reputation` is informational, not a pass/fail gate:
+    /// `submit_invoice` records this score on the invoice but does not
+    /// reject based on it. Advisory across ledger changes — governance
+    /// parameters, token approval, or the volume cap can all change
+    /// between this call and a later `submit_invoice`.
+    ///
+    /// Deliberately does not call `require_auth()` anywhere — a pure
+    /// public validation must never require authorization.
+    ///
+    /// Access: Anyone
+    pub fn quote_invoice_submission(
+        env: Env,
+        freelancer: Address,
+        payer: Address,
+        amount: i128,
+        due_date: u64,
+        discount_rate: u32,
+        token: Address,
+        referral_code: ReferralCode,
+    ) -> InvoiceSubmissionQuote {
+        let self_invoice_check = if freelancer == payer {
+            CheckOutcome::Failed(ContractError::SelfInvoice as u32)
+        } else {
+            CheckOutcome::Ok
+        };
+
+        let discount_check = if discount_rate == 0
+            || discount_rate > crate::constants::MAX_DISCOUNT_RATE
+        {
+            CheckOutcome::Failed(ContractError::InvalidDiscountRate as u32)
+        } else {
+            CheckOutcome::Ok
+        };
+
+        let volume_check = {
+            let max_invoice_amount = get_max_invoice_amount(&env);
+            if max_invoice_amount > 0 && amount > max_invoice_amount {
+                CheckOutcome::Failed(ContractError::MaxInvoiceAmountExceeded as u32)
+            } else {
+                CheckOutcome::Ok
+            }
+        };
+
+        let token_check = if !is_approved_token(&env, &token) {
+            CheckOutcome::Failed(ContractError::Unauthorized as u32)
+        } else {
+            CheckOutcome::Ok
+        };
+
+        let terms_check = match validate_invoice_terms_with_token(
+            &env,
+            amount,
+            due_date,
+            discount_rate,
+            &token,
+        ) {
+            Ok(()) => CheckOutcome::Ok,
+            Err(e) => CheckOutcome::Failed(e as u32),
+        };
+
+        let payer_reputation = get_payer_score(&env, &freelancer);
+
+        let all_ok = matches!(self_invoice_check, CheckOutcome::Ok)
+            && matches!(discount_check, CheckOutcome::Ok)
+            && matches!(volume_check, CheckOutcome::Ok)
+            && matches!(token_check, CheckOutcome::Ok)
+            && matches!(terms_check, CheckOutcome::Ok);
+
+        let accepted_terms = if all_ok {
+            Some(InvoiceParams {
+                freelancer,
+                payer,
+                amount,
+                due_date,
+                discount_rate,
+                token,
+                referral_code,
+            })
+        } else {
+            None
+        };
+
+        InvoiceSubmissionQuote {
+            self_invoice_check,
+            discount_check,
+            volume_check,
+            token_check,
+            terms_check,
+            payer_reputation,
+            accepted_terms,
+        }
     }
 
     // ------------------------------------------------------------
@@ -5378,3 +5484,5 @@ mod tests_oracle_price_diagnostics;
 mod tests_lp_invoice_cursor_pagination;
 // Issue #1356: bounded multi-invoice read endpoint
 mod tests_invoices_batch_read;
+// Issue #1357: read-only invoice submission quote
+mod tests_invoice_submission_quote;

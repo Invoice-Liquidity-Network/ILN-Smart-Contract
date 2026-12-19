@@ -175,6 +175,36 @@ pub struct InvoiceParams {
     pub referral_code: ReferralCode,
 }
 
+/// Issue #1357: the outcome of one named `quote_invoice_submission` check.
+/// `Failed` carries the numeric discriminant of the `ContractError`
+/// `submit_invoice` would return for this check (see `errors.rs`) rather
+/// than the error type itself — `#[contracterror]` enums convert specially
+/// at the `Result<T, E>` boundary and are not embeddable as plain
+/// `#[contracttype]` field data.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Ok,
+    Failed(u32),
+}
+
+/// Issue #1357: read-only preflight result for `submit_invoice`'s terms.
+/// See `quote_invoice_submission`'s doc comment for what each field means
+/// and which are backed by the exact same validation `submit_invoice` runs.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvoiceSubmissionQuote {
+    pub self_invoice_check: CheckOutcome,
+    pub discount_check: CheckOutcome,
+    pub volume_check: CheckOutcome,
+    pub token_check: CheckOutcome,
+    pub terms_check: CheckOutcome,
+    pub payer_reputation: u32,
+    /// `Some(terms)` only when every check above is `CheckOutcome::Ok` —
+    /// the exact normalized terms `submit_invoice` would accept.
+    pub accepted_terms: Option<InvoiceParams>,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Default)]
 pub struct PayerStats {
