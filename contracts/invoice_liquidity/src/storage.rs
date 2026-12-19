@@ -93,6 +93,12 @@ pub enum DataKey {
     Dispute(u64),
     SubmitterInvoices(Address),
     LpInvoices(Address),
+    /// Issue #1354: invoices where this address is the payer, in creation
+    /// order. `invoice.payer` is never reassigned anywhere in this
+    /// contract, so unlike `SubmitterInvoices` (which moves entries on
+    /// `transfer_invoice`), this index only ever grows — added once at
+    /// `submit_invoice`, never removed.
+    PayerInvoices(Address),
     /// Fixed-size min-heap of the top payers by reputation score (Issue #77).
     TopPayersHeap,
     /// NFT Metadata storage (Issue #423)

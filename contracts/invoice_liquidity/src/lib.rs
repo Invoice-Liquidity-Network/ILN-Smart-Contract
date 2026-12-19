@@ -35,8 +35,9 @@ use oracle_registry::OracleFeedType;
 use twap_accumulator::{get_twap, record_observation, TWAPError};
 
 pub use crate::invoice::{
-    AppealRecord, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins, Invoice, InvoiceEvidenceView,
-    InvoiceParams, InvoiceStatus, LpFundRequest, ReferralCode, ReputationProfile, ReputationScore,
+    AppealRecord, CheckOutcome, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins,
+    FunderYieldBreakdown, Invoice, InvoiceEvidenceView, InvoiceParams, InvoiceStatus,
+    InvoiceSubmissionQuote, LpFundRequest, ReferralCode, ReputationProfile, ReputationScore,
     TopPayerEntry,
 };
 pub use crate::nft::InvoiceNftMetadata;
@@ -65,9 +66,10 @@ use events::{
 };
 use invoice::get_last_pause_timestamp;
 use invoice::{
-    add_invoice_to_lp, add_invoice_to_submitter, add_volume, get_appeal, get_contract_stats,
+    add_invoice_to_lp, add_invoice_to_payer, add_invoice_to_submitter, add_volume, get_appeal,
+    get_contract_stats,
     get_dispute, get_evidence, get_evidence_commitment, get_fund_queue, get_fund_queue_opened_at,
-    get_invoice_funders, get_lp_invoices,
+    get_invoice_funders, get_lp_invoices, get_payer_invoices,
     get_lp_score, get_max_invoice_amount, get_min_payer_reputation, get_payer_score,
     get_pre_default_payer_score, get_queue_resolution, get_reputation, get_submitter_invoices,
     get_token_volume, get_token_volume_cap, increment_invoices_defaulted, increment_invoices_paid,
@@ -2088,6 +2090,52 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // list_invoices_by_payer (Paginated) — Issue #1354
+    // ------------------------------------------------------------
+    /// Payer-scoped counterpart to `list_invoices_by_submitter`/
+    /// `list_invoices_by_lp`, backed by the `PayerInvoices` index
+    /// maintained atomically alongside the invoice record in
+    /// `submit_invoice`/`submit_invoices_batch`. Same page-size cap (50)
+    /// and ordering (creation order, oldest first) as the other two —
+    /// adjacent pages over an unchanged ledger never skip or repeat an
+    /// id, since both read the same stable, append-only index. A missing
+    /// index (payer never submitted-to) returns an explicit empty page,
+    /// and a malformed `page_size` of 0 does too, rather than looping
+    /// forever or erroring.
+    ///
+    /// Read-only: performs no writes.
+    ///
+    /// Access: Anyone
+    pub fn list_invoices_by_payer(
+        env: Env,
+        payer: Address,
+        page: u32,
+        page_size: u32,
+    ) -> Vec<Invoice> {
+        let page_size = page_size.min(50);
+        let invoice_ids = get_payer_invoices(&env, &payer);
+        let total_invoices = invoice_ids.len();
+
+        let start = page.saturating_mul(page_size);
+        if start >= total_invoices {
+            return Vec::new(&env);
+        }
+
+        let end = start.saturating_add(page_size).min(total_invoices);
+        let mut result = Vec::new(&env);
+
+        for i in start..end {
+            if let Some(id) = invoice_ids.get(i) {
+                if let Some(invoice) = try_load_invoice(&env, id) {
+                    result.push_back(invoice);
+                }
+            }
+        }
+
+        result
+    }
+
+    // ------------------------------------------------------------
     // list_invoices_by_lp (Paginated)
     // ------------------------------------------------------------
     /// Access: Anyone
@@ -2220,6 +2268,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         // Update submitter index
         add_invoice_to_submitter(&env, &freelancer, id);
 
+        // Issue #1354: payer-scoped index, maintained atomically alongside
+        // the invoice record and the submitter index above.
+        add_invoice_to_payer(&env, &invoice.payer, id);
+
         // Increment total invoices counter
         increment_total_invoices(&env);
 
@@ -2251,6 +2303,112 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         record_referral(&env, &referral_code)?;
 
         Ok(id)
+    }
+
+    // ------------------------------------------------------------
+    // quote_invoice_submission (read-only preflight)
+    // ------------------------------------------------------------
+    /// Issue #1357: validates the exact terms `submit_invoice` would
+    /// receive, without allocating an id, reserving volume, or writing any
+    /// storage. `terms_check` delegates to the *same*
+    /// `validate_invoice_terms_with_token` helper `submit_invoice` calls,
+    /// so the two can never silently drift on the amount/date/
+    /// governance-discount-cap rules — only the independent, one-line
+    /// checks (self-invoice, the constant discount cap, the per-invoice
+    /// volume cap, token approval) are necessarily re-expressed here, since
+    /// `submit_invoice` inlines them rather than calling a shared helper.
+    ///
+    /// `payer_reputation` is informational, not a pass/fail gate:
+    /// `submit_invoice` records this score on the invoice but does not
+    /// reject based on it. Advisory across ledger changes — governance
+    /// parameters, token approval, or the volume cap can all change
+    /// between this call and a later `submit_invoice`.
+    ///
+    /// Deliberately does not call `require_auth()` anywhere — a pure
+    /// public validation must never require authorization.
+    ///
+    /// Access: Anyone
+    pub fn quote_invoice_submission(
+        env: Env,
+        freelancer: Address,
+        payer: Address,
+        amount: i128,
+        due_date: u64,
+        discount_rate: u32,
+        token: Address,
+        referral_code: ReferralCode,
+    ) -> InvoiceSubmissionQuote {
+        let self_invoice_check = if freelancer == payer {
+            CheckOutcome::Failed(ContractError::SelfInvoice as u32)
+        } else {
+            CheckOutcome::Ok
+        };
+
+        let discount_check = if discount_rate == 0
+            || discount_rate > crate::constants::MAX_DISCOUNT_RATE
+        {
+            CheckOutcome::Failed(ContractError::InvalidDiscountRate as u32)
+        } else {
+            CheckOutcome::Ok
+        };
+
+        let volume_check = {
+            let max_invoice_amount = get_max_invoice_amount(&env);
+            if max_invoice_amount > 0 && amount > max_invoice_amount {
+                CheckOutcome::Failed(ContractError::MaxInvoiceAmountExceeded as u32)
+            } else {
+                CheckOutcome::Ok
+            }
+        };
+
+        let token_check = if !is_approved_token(&env, &token) {
+            CheckOutcome::Failed(ContractError::Unauthorized as u32)
+        } else {
+            CheckOutcome::Ok
+        };
+
+        let terms_check = match validate_invoice_terms_with_token(
+            &env,
+            amount,
+            due_date,
+            discount_rate,
+            &token,
+        ) {
+            Ok(()) => CheckOutcome::Ok,
+            Err(e) => CheckOutcome::Failed(e as u32),
+        };
+
+        let payer_reputation = get_payer_score(&env, &freelancer);
+
+        let all_ok = matches!(self_invoice_check, CheckOutcome::Ok)
+            && matches!(discount_check, CheckOutcome::Ok)
+            && matches!(volume_check, CheckOutcome::Ok)
+            && matches!(token_check, CheckOutcome::Ok)
+            && matches!(terms_check, CheckOutcome::Ok);
+
+        let accepted_terms = if all_ok {
+            Some(InvoiceParams {
+                freelancer,
+                payer,
+                amount,
+                due_date,
+                discount_rate,
+                token,
+                referral_code,
+            })
+        } else {
+            None
+        };
+
+        InvoiceSubmissionQuote {
+            self_invoice_check,
+            discount_check,
+            volume_check,
+            token_check,
+            terms_check,
+            payer_reputation,
+            accepted_terms,
+        }
     }
 
     // ------------------------------------------------------------
@@ -2569,6 +2727,11 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
             // Update submitter index
             add_invoice_to_submitter(&env, &params.freelancer, id);
+
+            // Issue #1354: payer-scoped index — mirrors the same call in
+            // submit_invoice so a batch-submitted invoice is discoverable
+            // by its payer exactly like a singly-submitted one.
+            add_invoice_to_payer(&env, &invoice.payer, id);
 
             // Increment total invoices counter
             increment_total_invoices(&env);
@@ -4006,6 +4169,95 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ----------------------------------------------------------------
+    // get_funder_yield_breakdown (read-only view)
+    // ----------------------------------------------------------------
+    /// Issue #1359: per-funder breakdown of `claim_yield`'s result for a
+    /// multi-funder invoice, so an LP can reconcile an expected payout
+    /// against their own contribution rather than only seeing one
+    /// combined amount.
+    ///
+    /// `gross_yield` is this funder's proportional share
+    /// (`fund_amt / invoice.amount`) of `claim_yield`'s own total — the
+    /// *same* formula, reached the same way, so the two can never
+    /// silently disagree for the same invoice/distribution state. Uses
+    /// the invoice's current status exactly as `claim_yield` does: 0
+    /// before `Paid`, and the proportional share of the full discount
+    /// yield once `Paid` — and errors identically for every other
+    /// terminal/non-terminal status `claim_yield` itself errors on.
+    ///
+    /// This is a pure view: no storage write, and it does not change who
+    /// may call `claim_yield` or restrict it in any way.
+    ///
+    /// # Errors
+    ///
+    /// * `InvoiceNotFound` if the invoice does not exist.
+    /// * `NotAFunder` if `funder` never appears in the invoice's recorded
+    ///   funder list.
+    /// * Any status-specific error `claim_yield` itself returns for this
+    ///   invoice's current status (`InvoiceDefaulted`, `InvoiceAppealed`,
+    ///   `InvoiceDisputed`, `InvoiceExpired`, `AlreadyCancelled`).
+    ///
+    /// Access: Anyone
+    pub fn get_funder_yield_breakdown(
+        env: Env,
+        invoice_id: u64,
+        funder: Address,
+    ) -> Result<FunderYieldBreakdown, ContractError> {
+        if !invoice_exists(&env, invoice_id) {
+            return Err(ContractError::InvoiceNotFound);
+        }
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        let funders = get_invoice_funders(&env, invoice_id);
+        let mut principal_share: i128 = 0;
+        let mut found = false;
+        for i in 0..funders.len() {
+            let (addr, amt) = funders.get(i).ok_or(ContractError::FunderIndexOutOfBounds)?;
+            if addr == funder {
+                principal_share = amt;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(ContractError::NotAFunder);
+        }
+
+        // Mirrors claim_yield's own status handling and total-yield
+        // formula exactly — zero-position/zero-accrual and every
+        // boundary status are therefore automatically consistent with it.
+        let total_yield: i128 = match invoice.status {
+            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded | InvoiceStatus::Funded => 0,
+            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+            InvoiceStatus::Paid => invoice
+                .amount
+                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
+                .unwrap_or(0)
+                / 10_000,
+        };
+
+        let (gross_yield, rounding_remainder) = if invoice.amount > 0 {
+            let numerator = total_yield.checked_mul(principal_share).unwrap_or(0);
+            (numerator / invoice.amount, numerator % invoice.amount)
+        } else {
+            (0, 0)
+        };
+
+        Ok(FunderYieldBreakdown {
+            funder,
+            principal_share,
+            gross_yield,
+            fee: 0,
+            rounding_remainder,
+            claimable_amount: gross_yield,
+        })
+    }
+
+    // ----------------------------------------------------------------
     // claim_default
     // ----------------------------------------------------------------
     /// Access: LP only
@@ -4872,6 +5124,42 @@ pub fn set_token_volume_cap(
     }
 
     // ----------------------------------------------------------------
+    // get_invoices_batch (read-only, bounded batch lookup)
+    // ----------------------------------------------------------------
+    /// Issue #1356: looks up multiple invoice ids in one call. Input order
+    /// is preserved in the output — `result[i]` answers `ids[i]` — and an
+    /// id that does not exist resolves to `None` rather than being dropped
+    /// (which would misalign the result with the input) or failing the
+    /// whole call. A duplicate id simply resolves independently at each of
+    /// its positions; since this method performs no aggregation itself,
+    /// a duplicate cannot inflate anything a caller derives from it any
+    /// more than issuing the same single read twice would.
+    ///
+    /// Rejects with `BatchTooLarge` before loading anything if `ids`
+    /// exceeds [`crate::constants::MAX_BATCH_READ_INVOICES`] — this method
+    /// intentionally has no "all invoices" mode; callers must name the ids
+    /// they want.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ContractError::BatchTooLarge` if `ids.len()` exceeds the cap.
+    ///
+    /// Access: Anyone
+    pub fn get_invoices_batch(
+        env: Env,
+        ids: Vec<u64>,
+    ) -> Result<Vec<Option<Invoice>>, ContractError> {
+        if ids.len() > crate::constants::MAX_BATCH_READ_INVOICES {
+            return Err(ContractError::BatchTooLarge);
+        }
+        let mut results: Vec<Option<Invoice>> = Vec::new(&env);
+        for id in ids.iter() {
+            results.push_back(try_load_invoice(&env, id));
+        }
+        Ok(results)
+    }
+
+    // ----------------------------------------------------------------
     // get_invoice_lifecycle_timestamps (read-only view)
     // ----------------------------------------------------------------
     /// Issue #1360: bounded lifecycle-transition timestamp record for
@@ -5340,3 +5628,11 @@ mod tests_pending_refund_breakdown;
 mod tests_oracle_price_diagnostics;
 // Issue #1355: cursor pagination for mutable LP invoice lists
 mod tests_lp_invoice_cursor_pagination;
+// Issue #1356: bounded multi-invoice read endpoint
+mod tests_invoices_batch_read;
+// Issue #1357: read-only invoice submission quote
+mod tests_invoice_submission_quote;
+// Issue #1359: expose LP yield calculation inputs with claimable amount
+mod tests_funder_yield_breakdown;
+// Issue #1354: payer-scoped invoice history
+mod tests_payer_invoice_history;

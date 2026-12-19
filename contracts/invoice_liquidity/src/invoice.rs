@@ -175,6 +175,62 @@ pub struct InvoiceParams {
     pub referral_code: ReferralCode,
 }
 
+/// Issue #1357: the outcome of one named `quote_invoice_submission` check.
+/// `Failed` carries the numeric discriminant of the `ContractError`
+/// `submit_invoice` would return for this check (see `errors.rs`) rather
+/// than the error type itself — `#[contracterror]` enums convert specially
+/// at the `Result<T, E>` boundary and are not embeddable as plain
+/// `#[contracttype]` field data.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Ok,
+    Failed(u32),
+}
+
+/// Issue #1357: read-only preflight result for `submit_invoice`'s terms.
+/// See `quote_invoice_submission`'s doc comment for what each field means
+/// and which are backed by the exact same validation `submit_invoice` runs.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvoiceSubmissionQuote {
+    pub self_invoice_check: CheckOutcome,
+    pub discount_check: CheckOutcome,
+    pub volume_check: CheckOutcome,
+    pub token_check: CheckOutcome,
+    pub terms_check: CheckOutcome,
+    pub payer_reputation: u32,
+    /// `Some(terms)` only when every check above is `CheckOutcome::Ok` —
+    /// the exact normalized terms `submit_invoice` would accept.
+    pub accepted_terms: Option<InvoiceParams>,
+}
+
+/// Issue #1359: read-only per-funder breakdown of `claim_yield`'s result
+/// for a multi-funder invoice. See `get_funder_yield_breakdown`'s doc
+/// comment for the exact formula and rounding behavior.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunderYieldBreakdown {
+    pub funder: Address,
+    /// This funder's recorded contribution to the invoice.
+    pub principal_share: i128,
+    /// This funder's proportional share of `claim_yield`'s total discount
+    /// yield for the invoice (0 before the invoice is `Paid`).
+    pub gross_yield: i128,
+    /// Always 0: `claim_yield`'s own formula deducts no protocol fee, so
+    /// neither does this view. Present (not omitted) so a caller can see
+    /// that explicitly rather than guessing why it's absent.
+    pub fee: i128,
+    /// The integer-truncation dust this funder's proportional split lost,
+    /// relative to an exact (non-truncated) division.
+    pub rounding_remainder: i128,
+    /// This funder's share of what `claim_yield` would currently return.
+    /// `claim_yield` itself has no "already claimed" bookkeeping — it is a
+    /// pure recomputation every call — so this never double-counts a
+    /// prior claim; there is nothing recorded to double-count.
+    pub claimable_amount: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Default)]
 pub struct PayerStats {
@@ -663,6 +719,31 @@ pub fn remove_invoice_from_submitter(env: &Env, submitter: &Address, invoice_id:
             .persistent()
             .extend_ttl(&key, 1_000_000, 2_000_000);
     }
+}
+
+/// Issue #1354: invoice ids where `payer` is the payer, in creation order.
+pub fn get_payer_invoices(env: &Env, payer: &Address) -> soroban_sdk::Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&StorageKey::PayerInvoices(payer.clone()))
+        .unwrap_or(soroban_sdk::Vec::new(env))
+}
+
+/// Issue #1354: called once, from `submit_invoice`, atomically alongside
+/// `save_invoice`/`add_invoice_to_submitter`. `invoice.payer` is never
+/// reassigned anywhere in this contract (unlike the freelancer, which
+/// `transfer_invoice` moves), and no lifecycle path removes an invoice
+/// from this index — a terminal status change updates `Invoice.status`
+/// in place but never changes who the payer index is keyed by, so the
+/// entry simply remains valid for the invoice's entire lifetime.
+pub fn add_invoice_to_payer(env: &Env, payer: &Address, invoice_id: u64) {
+    let mut invoices = get_payer_invoices(env, payer);
+    invoices.push_back(invoice_id);
+    let key = StorageKey::PayerInvoices(payer.clone());
+    env.storage().persistent().set(&key, &invoices);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, 1_000_000, 2_000_000);
 }
 
 pub fn get_lp_invoices(env: &Env, lp: &Address) -> soroban_sdk::Vec<u64> {
