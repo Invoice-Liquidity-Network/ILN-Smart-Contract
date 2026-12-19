@@ -35,9 +35,10 @@ use oracle_registry::OracleFeedType;
 use twap_accumulator::{get_twap, record_observation, TWAPError};
 
 pub use crate::invoice::{
-    AppealRecord, CheckOutcome, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins, Invoice,
-    InvoiceEvidenceView, InvoiceParams, InvoiceStatus, InvoiceSubmissionQuote, LpFundRequest,
-    ReferralCode, ReputationProfile, ReputationScore, TopPayerEntry,
+    AppealRecord, CheckOutcome, EvidenceRecord, EvidenceStatus, FundQueueTtlMargins,
+    FunderYieldBreakdown, Invoice, InvoiceEvidenceView, InvoiceParams, InvoiceStatus,
+    InvoiceSubmissionQuote, LpFundRequest, ReferralCode, ReputationProfile, ReputationScore,
+    TopPayerEntry,
 };
 pub use crate::nft::InvoiceNftMetadata;
 pub use crate::storage::{
@@ -4112,6 +4113,95 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ----------------------------------------------------------------
+    // get_funder_yield_breakdown (read-only view)
+    // ----------------------------------------------------------------
+    /// Issue #1359: per-funder breakdown of `claim_yield`'s result for a
+    /// multi-funder invoice, so an LP can reconcile an expected payout
+    /// against their own contribution rather than only seeing one
+    /// combined amount.
+    ///
+    /// `gross_yield` is this funder's proportional share
+    /// (`fund_amt / invoice.amount`) of `claim_yield`'s own total — the
+    /// *same* formula, reached the same way, so the two can never
+    /// silently disagree for the same invoice/distribution state. Uses
+    /// the invoice's current status exactly as `claim_yield` does: 0
+    /// before `Paid`, and the proportional share of the full discount
+    /// yield once `Paid` — and errors identically for every other
+    /// terminal/non-terminal status `claim_yield` itself errors on.
+    ///
+    /// This is a pure view: no storage write, and it does not change who
+    /// may call `claim_yield` or restrict it in any way.
+    ///
+    /// # Errors
+    ///
+    /// * `InvoiceNotFound` if the invoice does not exist.
+    /// * `NotAFunder` if `funder` never appears in the invoice's recorded
+    ///   funder list.
+    /// * Any status-specific error `claim_yield` itself returns for this
+    ///   invoice's current status (`InvoiceDefaulted`, `InvoiceAppealed`,
+    ///   `InvoiceDisputed`, `InvoiceExpired`, `AlreadyCancelled`).
+    ///
+    /// Access: Anyone
+    pub fn get_funder_yield_breakdown(
+        env: Env,
+        invoice_id: u64,
+        funder: Address,
+    ) -> Result<FunderYieldBreakdown, ContractError> {
+        if !invoice_exists(&env, invoice_id) {
+            return Err(ContractError::InvoiceNotFound);
+        }
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        let funders = get_invoice_funders(&env, invoice_id);
+        let mut principal_share: i128 = 0;
+        let mut found = false;
+        for i in 0..funders.len() {
+            let (addr, amt) = funders.get(i).ok_or(ContractError::FunderIndexOutOfBounds)?;
+            if addr == funder {
+                principal_share = amt;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(ContractError::NotAFunder);
+        }
+
+        // Mirrors claim_yield's own status handling and total-yield
+        // formula exactly — zero-position/zero-accrual and every
+        // boundary status are therefore automatically consistent with it.
+        let total_yield: i128 = match invoice.status {
+            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded | InvoiceStatus::Funded => 0,
+            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+            InvoiceStatus::Paid => invoice
+                .amount
+                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
+                .unwrap_or(0)
+                / 10_000,
+        };
+
+        let (gross_yield, rounding_remainder) = if invoice.amount > 0 {
+            let numerator = total_yield.checked_mul(principal_share).unwrap_or(0);
+            (numerator / invoice.amount, numerator % invoice.amount)
+        } else {
+            (0, 0)
+        };
+
+        Ok(FunderYieldBreakdown {
+            funder,
+            principal_share,
+            gross_yield,
+            fee: 0,
+            rounding_remainder,
+            claimable_amount: gross_yield,
+        })
+    }
+
+    // ----------------------------------------------------------------
     // claim_default
     // ----------------------------------------------------------------
     /// Access: LP only
@@ -5486,3 +5576,5 @@ mod tests_lp_invoice_cursor_pagination;
 mod tests_invoices_batch_read;
 // Issue #1357: read-only invoice submission quote
 mod tests_invoice_submission_quote;
+// Issue #1359: expose LP yield calculation inputs with claimable amount
+mod tests_funder_yield_breakdown;

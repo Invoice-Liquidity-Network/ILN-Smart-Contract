@@ -222,4 +222,7 @@ pub enum ContractError {
     /// that position was transferred away) — there is no safe resume point,
     /// so the caller must restart pagination with `cursor = None`.
     StaleCursor = 86,
+    /// Issue #1359: `get_funder_yield_breakdown` was called with an address
+    /// that never appears in the invoice's recorded funder list.
+    NotAFunder = 87,
 }

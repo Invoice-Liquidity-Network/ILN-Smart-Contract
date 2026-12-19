@@ -205,6 +205,32 @@ pub struct InvoiceSubmissionQuote {
     pub accepted_terms: Option<InvoiceParams>,
 }
 
+/// Issue #1359: read-only per-funder breakdown of `claim_yield`'s result
+/// for a multi-funder invoice. See `get_funder_yield_breakdown`'s doc
+/// comment for the exact formula and rounding behavior.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunderYieldBreakdown {
+    pub funder: Address,
+    /// This funder's recorded contribution to the invoice.
+    pub principal_share: i128,
+    /// This funder's proportional share of `claim_yield`'s total discount
+    /// yield for the invoice (0 before the invoice is `Paid`).
+    pub gross_yield: i128,
+    /// Always 0: `claim_yield`'s own formula deducts no protocol fee, so
+    /// neither does this view. Present (not omitted) so a caller can see
+    /// that explicitly rather than guessing why it's absent.
+    pub fee: i128,
+    /// The integer-truncation dust this funder's proportional split lost,
+    /// relative to an exact (non-truncated) division.
+    pub rounding_remainder: i128,
+    /// This funder's share of what `claim_yield` would currently return.
+    /// `claim_yield` itself has no "already claimed" bookkeeping — it is a
+    /// pure recomputation every call — so this never double-counts a
+    /// prior claim; there is nothing recorded to double-count.
+    pub claimable_amount: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Default)]
 pub struct PayerStats {
