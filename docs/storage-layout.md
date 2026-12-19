@@ -634,9 +634,15 @@ variant names (`Config`/`Admin` vs. `Reputation(Address)` vs.
 | `IlnContract` | `Address` | Address of the `invoice_liquidity` contract allowed to accrue |
 | `GovToken` | `Address` | Governance token distributed as rewards |
 | `LpFundedVolume(Address)` | `i128` | Cumulative volume funded per LP |
-| `FreelancerSettled(Address)` | `i128` | Cumulative settled volume per freelancer |
-| `PayerOnTimeSettled(Address)` | `i128` | Cumulative on-time settled volume per payer |
+| `FreelancerSettled(Address)` | `u64` | Cumulative settlement count per freelancer |
+| `PayerOnTimeSettled(Address)` | `u64` | Cumulative on-time settlement count per payer |
 | `Claimed(Address)` | `i128` | Cumulative rewards already claimed per address |
+| `LpRewardRate` / `FreelancerRewardRate` / `PayerRewardRate` | `i128` | Current reward rate per role (instance) |
+| `RateCheckpointCount(RewardRole)` | `u32` | Number of rate checkpoints for a role (instance, #1316) |
+| `RateCheckpoint(RewardRole, u32)` | `RateCheckpoint` | Rate, ledger and protocol-wide units at each rate change; index 0 is the genesis rate (#1316) |
+| `PricedUnits(RewardRole, Address)` | `i128` | Reward units of a participant's role activity whose reward is fixed (#1316) |
+| `PricedReward(RewardRole, Address)` | `i128` | Reward fixed for those units, each at the rate in effect when recorded (#1316) |
+| `RecordedUnits(RewardRole)` | `i128` | Protocol-wide reward units recorded since checkpoints were enabled (instance, #1316) |
 
 ---
 
