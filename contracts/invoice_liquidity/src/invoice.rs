@@ -721,6 +721,31 @@ pub fn remove_invoice_from_submitter(env: &Env, submitter: &Address, invoice_id:
     }
 }
 
+/// Issue #1354: invoice ids where `payer` is the payer, in creation order.
+pub fn get_payer_invoices(env: &Env, payer: &Address) -> soroban_sdk::Vec<u64> {
+    env.storage()
+        .persistent()
+        .get(&StorageKey::PayerInvoices(payer.clone()))
+        .unwrap_or(soroban_sdk::Vec::new(env))
+}
+
+/// Issue #1354: called once, from `submit_invoice`, atomically alongside
+/// `save_invoice`/`add_invoice_to_submitter`. `invoice.payer` is never
+/// reassigned anywhere in this contract (unlike the freelancer, which
+/// `transfer_invoice` moves), and no lifecycle path removes an invoice
+/// from this index — a terminal status change updates `Invoice.status`
+/// in place but never changes who the payer index is keyed by, so the
+/// entry simply remains valid for the invoice's entire lifetime.
+pub fn add_invoice_to_payer(env: &Env, payer: &Address, invoice_id: u64) {
+    let mut invoices = get_payer_invoices(env, payer);
+    invoices.push_back(invoice_id);
+    let key = StorageKey::PayerInvoices(payer.clone());
+    env.storage().persistent().set(&key, &invoices);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, 1_000_000, 2_000_000);
+}
+
 pub fn get_lp_invoices(env: &Env, lp: &Address) -> soroban_sdk::Vec<u64> {
     env.storage()
         .persistent()

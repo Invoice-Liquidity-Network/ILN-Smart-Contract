@@ -66,9 +66,10 @@ use events::{
 };
 use invoice::get_last_pause_timestamp;
 use invoice::{
-    add_invoice_to_lp, add_invoice_to_submitter, add_volume, get_appeal, get_contract_stats,
+    add_invoice_to_lp, add_invoice_to_payer, add_invoice_to_submitter, add_volume, get_appeal,
+    get_contract_stats,
     get_dispute, get_evidence, get_evidence_commitment, get_fund_queue, get_fund_queue_opened_at,
-    get_invoice_funders, get_lp_invoices,
+    get_invoice_funders, get_lp_invoices, get_payer_invoices,
     get_lp_score, get_max_invoice_amount, get_min_payer_reputation, get_payer_score,
     get_pre_default_payer_score, get_queue_resolution, get_reputation, get_submitter_invoices,
     get_token_volume, get_token_volume_cap, increment_invoices_defaulted, increment_invoices_paid,
@@ -2089,6 +2090,52 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // list_invoices_by_payer (Paginated) — Issue #1354
+    // ------------------------------------------------------------
+    /// Payer-scoped counterpart to `list_invoices_by_submitter`/
+    /// `list_invoices_by_lp`, backed by the `PayerInvoices` index
+    /// maintained atomically alongside the invoice record in
+    /// `submit_invoice`/`submit_invoices_batch`. Same page-size cap (50)
+    /// and ordering (creation order, oldest first) as the other two —
+    /// adjacent pages over an unchanged ledger never skip or repeat an
+    /// id, since both read the same stable, append-only index. A missing
+    /// index (payer never submitted-to) returns an explicit empty page,
+    /// and a malformed `page_size` of 0 does too, rather than looping
+    /// forever or erroring.
+    ///
+    /// Read-only: performs no writes.
+    ///
+    /// Access: Anyone
+    pub fn list_invoices_by_payer(
+        env: Env,
+        payer: Address,
+        page: u32,
+        page_size: u32,
+    ) -> Vec<Invoice> {
+        let page_size = page_size.min(50);
+        let invoice_ids = get_payer_invoices(&env, &payer);
+        let total_invoices = invoice_ids.len();
+
+        let start = page.saturating_mul(page_size);
+        if start >= total_invoices {
+            return Vec::new(&env);
+        }
+
+        let end = start.saturating_add(page_size).min(total_invoices);
+        let mut result = Vec::new(&env);
+
+        for i in start..end {
+            if let Some(id) = invoice_ids.get(i) {
+                if let Some(invoice) = try_load_invoice(&env, id) {
+                    result.push_back(invoice);
+                }
+            }
+        }
+
+        result
+    }
+
+    // ------------------------------------------------------------
     // list_invoices_by_lp (Paginated)
     // ------------------------------------------------------------
     /// Access: Anyone
@@ -2220,6 +2267,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         // Update submitter index
         add_invoice_to_submitter(&env, &freelancer, id);
+
+        // Issue #1354: payer-scoped index, maintained atomically alongside
+        // the invoice record and the submitter index above.
+        add_invoice_to_payer(&env, &invoice.payer, id);
 
         // Increment total invoices counter
         increment_total_invoices(&env);
@@ -2676,6 +2727,11 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
             // Update submitter index
             add_invoice_to_submitter(&env, &params.freelancer, id);
+
+            // Issue #1354: payer-scoped index — mirrors the same call in
+            // submit_invoice so a batch-submitted invoice is discoverable
+            // by its payer exactly like a singly-submitted one.
+            add_invoice_to_payer(&env, &invoice.payer, id);
 
             // Increment total invoices counter
             increment_total_invoices(&env);
@@ -5578,3 +5634,5 @@ mod tests_invoices_batch_read;
 mod tests_invoice_submission_quote;
 // Issue #1359: expose LP yield calculation inputs with claimable amount
 mod tests_funder_yield_breakdown;
+// Issue #1354: payer-scoped invoice history
+mod tests_payer_invoice_history;
