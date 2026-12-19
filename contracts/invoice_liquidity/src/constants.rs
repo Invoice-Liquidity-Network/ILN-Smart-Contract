@@ -158,3 +158,10 @@ pub const QUEUE_TTL_THRESHOLD_LEDGERS: u32 = 1_000_000;
 
 /// Persistent-entry TTL (ledgers) the queue entries are extended to.
 pub const QUEUE_TTL_EXTEND_TO_LEDGERS: u32 = 2_000_000;
+
+/// Issue #1356: maximum number of ids `get_invoices_batch` accepts in one
+/// call. Matches the pagination page-size cap used elsewhere
+/// (`list_invoices_by_lp`/`list_invoices_by_submitter`) — a read is cheaper
+/// than `submit_invoices_batch`'s write cap of 10, but still bounded so a
+/// caller cannot force an unbounded scan.
+pub const MAX_BATCH_READ_INVOICES: u32 = 50;

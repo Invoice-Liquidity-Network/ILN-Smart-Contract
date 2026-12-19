@@ -4872,6 +4872,42 @@ pub fn set_token_volume_cap(
     }
 
     // ----------------------------------------------------------------
+    // get_invoices_batch (read-only, bounded batch lookup)
+    // ----------------------------------------------------------------
+    /// Issue #1356: looks up multiple invoice ids in one call. Input order
+    /// is preserved in the output — `result[i]` answers `ids[i]` — and an
+    /// id that does not exist resolves to `None` rather than being dropped
+    /// (which would misalign the result with the input) or failing the
+    /// whole call. A duplicate id simply resolves independently at each of
+    /// its positions; since this method performs no aggregation itself,
+    /// a duplicate cannot inflate anything a caller derives from it any
+    /// more than issuing the same single read twice would.
+    ///
+    /// Rejects with `BatchTooLarge` before loading anything if `ids`
+    /// exceeds [`crate::constants::MAX_BATCH_READ_INVOICES`] — this method
+    /// intentionally has no "all invoices" mode; callers must name the ids
+    /// they want.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ContractError::BatchTooLarge` if `ids.len()` exceeds the cap.
+    ///
+    /// Access: Anyone
+    pub fn get_invoices_batch(
+        env: Env,
+        ids: Vec<u64>,
+    ) -> Result<Vec<Option<Invoice>>, ContractError> {
+        if ids.len() > crate::constants::MAX_BATCH_READ_INVOICES {
+            return Err(ContractError::BatchTooLarge);
+        }
+        let mut results: Vec<Option<Invoice>> = Vec::new(&env);
+        for id in ids.iter() {
+            results.push_back(try_load_invoice(&env, id));
+        }
+        Ok(results)
+    }
+
+    // ----------------------------------------------------------------
     // get_invoice_lifecycle_timestamps (read-only view)
     // ----------------------------------------------------------------
     /// Issue #1360: bounded lifecycle-transition timestamp record for
@@ -5340,3 +5376,5 @@ mod tests_pending_refund_breakdown;
 mod tests_oracle_price_diagnostics;
 // Issue #1355: cursor pagination for mutable LP invoice lists
 mod tests_lp_invoice_cursor_pagination;
+// Issue #1356: bounded multi-invoice read endpoint
+mod tests_invoices_batch_read;
