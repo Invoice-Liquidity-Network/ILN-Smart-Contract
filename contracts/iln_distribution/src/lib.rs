@@ -33,6 +33,99 @@ pub enum StorageKey {
     FreelancerRewardRate,
     /// Reward rate per on-time payer settlement (in stroops).
     PayerRewardRate,
+    /// Number of rate checkpoints recorded for a role (Issue #1316).
+    RateCheckpointCount(RewardRole),
+    /// One rate checkpoint, by role and index (Issue #1316).
+    RateCheckpoint(RewardRole, u32),
+    /// Reward units of a participant's role activity that already have a
+    /// reward value fixed in `PricedReward` (Issue #1316).
+    PricedUnits(RewardRole, Address),
+    /// Reward already earned by a participant in a role, each unit valued at
+    /// the rate in effect when that unit was recorded (Issue #1316).
+    PricedReward(RewardRole, Address),
+    /// Protocol-wide reward units recorded for a role since rate checkpoints
+    /// were enabled (Issue #1316).
+    RecordedUnits(RewardRole),
+}
+
+/// A source of governance-token rewards. One address can earn in several
+/// roles at once; each role keeps its own activity counter and rate.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewardRole {
+    /// Liquidity provider: rewarded per whole 100 USDC of funded volume.
+    Lp,
+    /// Freelancer: rewarded per settled invoice.
+    Freelancer,
+    /// Payer: rewarded per invoice settled on time.
+    Payer,
+}
+
+const ALL_ROLES: [RewardRole; 3] = [RewardRole::Lp, RewardRole::Freelancer, RewardRole::Payer];
+
+/// A reward-rate checkpoint (Issue #1316).
+///
+/// Checkpoint 0 of a role is its genesis checkpoint: it holds the rate that
+/// was in effect when checkpointing started, and that rate values any
+/// activity recorded before then (the migration path for deployments that
+/// predate checkpoints). Each later checkpoint is one rate update; its rate
+/// applies only to reward units recorded from `ledger` on.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateCheckpoint {
+    pub role: RewardRole,
+    pub index: u32,
+    /// Reward per reward unit, in governance-token stroops.
+    pub rate: i128,
+    /// Ledger sequence at which this rate took effect.
+    pub ledger: u32,
+    /// Protocol-wide reward units recorded for the role, since checkpoints
+    /// were enabled, up to this checkpoint.
+    pub recorded_units: i128,
+}
+
+/// One role's share of a participant's rewards (Issue #1318).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleAccrual {
+    pub role: RewardRole,
+    /// Raw activity: funded volume in USDC stroops for `Lp`, number of
+    /// settlements for `Freelancer`, on-time settlements for `Payer`.
+    pub activity: i128,
+    /// Units that earn a reward: whole 100 USDC of volume for `Lp`
+    /// (`activity / 1_000_000_000`, rounded down), `activity` otherwise.
+    pub reward_units: i128,
+    /// Rate, in governance-token stroops per unit, that applies to the next
+    /// unit recorded. Earlier units keep the rate they were recorded under.
+    pub current_rate: i128,
+    /// Reward earned in this role, in governance-token stroops.
+    pub reward: i128,
+}
+
+/// A participant's rewards split by role (Issue #1318). `total` is the
+/// saturating sum of the three role rewards and equals `get_accrual`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccrualBreakdown {
+    pub lp: RoleAccrual,
+    pub freelancer: RoleAccrual,
+    pub payer: RoleAccrual,
+    pub total: i128,
+}
+
+/// A participant's reward balance, in governance-token stroops (Issue #1317).
+///
+/// `claimable = max(total_earned - total_claimed, 0)`: exactly what
+/// `claim_tokens` would mint now.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewardBalance {
+    /// Lifetime reward earned across all roles (same as `get_accrual`).
+    pub total_earned: i128,
+    /// Lifetime reward already minted by `claim_tokens`.
+    pub total_claimed: i128,
+    /// Reward `claim_tokens` would mint if called now.
+    pub claimable: i128,
 }
 
 /// Emitted once, when the contract is initialised (Issue #538).
@@ -118,6 +211,9 @@ impl IlnDistribution {
         env.storage()
             .instance()
             .set(&StorageKey::PayerRewardRate, &DEFAULT_PAYER_REWARD_RATE);
+        for role in ALL_ROLES {
+            Self::ensure_genesis_checkpoint(&env, role);
+        }
 
         env.events().publish(
             (symbol_short!("init"),),
@@ -143,6 +239,8 @@ impl IlnDistribution {
     ///
     /// # Behavior
     /// * Non-positive and amounts exceeding `MAX_LP_ACCRUAL_PER_CALL` are silently ignored.
+    /// * Each whole 100 USDC of cumulative volume completed by this call is
+    ///   valued at the LP reward rate in effect now (Issue #1316).
     pub fn accrue_lp(env: Env, lp: Address, amount_usdc_equivalent: i128) {
         Self::require_iln_invoker(&env);
 
@@ -153,11 +251,14 @@ impl IlnDistribution {
             return;
         }
 
+        let units_before = Self::reward_units(&env, RewardRole::Lp, &lp);
         let key = StorageKey::LpFundedVolume(lp.clone());
         let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         env.storage()
             .persistent()
             .set(&key, &current.saturating_add(amount_usdc_equivalent));
+        let units_after = Self::reward_units(&env, RewardRole::Lp, &lp);
+        Self::price_units(&env, RewardRole::Lp, &lp, units_before, units_after);
 
         env.events().publish(
             (symbol_short!("lp_accr"), lp.clone()),
@@ -191,16 +292,30 @@ impl IlnDistribution {
             .persistent()
             .get(&freelancer_key)
             .unwrap_or(0_u64);
+        let freelancer_next = freelancer_count.saturating_add(1);
         env.storage()
             .persistent()
-            .set(&freelancer_key, &freelancer_count.saturating_add(1));
+            .set(&freelancer_key, &freelancer_next);
+        Self::price_units(
+            &env,
+            RewardRole::Freelancer,
+            &freelancer,
+            freelancer_count as i128,
+            freelancer_next as i128,
+        );
 
         if settled_on_time {
             let payer_key = StorageKey::PayerOnTimeSettled(payer.clone());
             let payer_count: u64 = env.storage().persistent().get(&payer_key).unwrap_or(0_u64);
-            env.storage()
-                .persistent()
-                .set(&payer_key, &payer_count.saturating_add(1));
+            let payer_next = payer_count.saturating_add(1);
+            env.storage().persistent().set(&payer_key, &payer_next);
+            Self::price_units(
+                &env,
+                RewardRole::Payer,
+                &payer,
+                payer_count as i128,
+                payer_next as i128,
+            );
         }
 
         env.events().publish(
@@ -230,11 +345,8 @@ impl IlnDistribution {
     pub fn claim_tokens(env: Env, claimer: Address) -> i128 {
         claimer.require_auth();
 
-        let total_earned = Self::total_earned(&env, &claimer);
-        let claimed_key = StorageKey::Claimed(claimer.clone());
-        let already_claimed: i128 = env.storage().persistent().get(&claimed_key).unwrap_or(0);
-
-        let claimable = total_earned.saturating_sub(already_claimed);
+        let balance = Self::reward_balance(&env, &claimer);
+        let claimable = balance.claimable;
         if claimable <= 0 {
             return 0;
         }
@@ -242,9 +354,10 @@ impl IlnDistribution {
         let gov_token: Address = env.storage().instance().get(&StorageKey::GovToken).unwrap();
         StellarAssetClient::new(&env, &gov_token).mint(&claimer, &claimable);
 
-        env.storage()
-            .persistent()
-            .set(&claimed_key, &already_claimed.saturating_add(claimable));
+        env.storage().persistent().set(
+            &StorageKey::Claimed(claimer.clone()),
+            &balance.total_claimed.saturating_add(claimable),
+        );
 
         env.events().publish(
             (symbol_short!("claimed"), claimer.clone()),
@@ -259,147 +372,339 @@ impl IlnDistribution {
 
     /// Get the total governance tokens earned by a participant.
     ///
-    /// Computes rewards from LP volume, freelancer settlements, and on-time payer
-    /// settlements using current reward rates. May differ from previously claimed
-    /// amounts if rates have changed since claiming.
+    /// Sums rewards from LP volume, freelancer settlements, and on-time payer
+    /// settlements. Each reward unit is valued at the rate in effect when it
+    /// was recorded, so a rate update never reprices earlier activity
+    /// (Issue #1316). Never decreases while rates are non-negative.
     ///
     /// # Arguments
     /// * `env` - The Soroban environment.
     /// * `participant` - Address to query.
     ///
     /// # Returns
-    /// * Total earned in governance token stroops.
+    /// * Total earned in governance token stroops, claimed or not.
     pub fn get_accrual(env: Env, participant: Address) -> i128 {
         Self::total_earned(&env, &participant)
     }
 
+    /// Get a participant's earned, claimed, and claimable reward (Issue #1317).
+    ///
+    /// Read-only: performs no writes and mints nothing. `claimable` is
+    /// exactly what `claim_tokens` would mint if called in the same ledger
+    /// state; after that claim, `total_claimed` grows by it and `claimable`
+    /// drops to 0 until more activity is recorded.
+    ///
+    /// # Returns
+    /// * A [`RewardBalance`] in governance-token stroops.
+    pub fn get_reward_balance(env: Env, participant: Address) -> RewardBalance {
+        Self::reward_balance(&env, &participant)
+    }
+
+    /// Get a participant's reward split by role (Issue #1318).
+    ///
+    /// Read-only. Uses the same arithmetic as `get_accrual`, and its `total`
+    /// equals `get_accrual` for the same participant and ledger state.
+    /// Activity stays in the role it was recorded under, whatever roles the
+    /// address takes on later.
+    pub fn get_accrual_breakdown(env: Env, participant: Address) -> AccrualBreakdown {
+        Self::accrual_breakdown(&env, &participant)
+    }
+
+    /// Get the number of rate checkpoints recorded for a role (Issue #1316).
+    ///
+    /// 0 means the deployment predates checkpoints and no rate for this role
+    /// has changed since; see `init_rate_checkpoints`.
+    pub fn get_rate_checkpoint_count(env: Env, role: RewardRole) -> u32 {
+        Self::checkpoint_count(&env, role)
+    }
+
+    /// Get one rate checkpoint of a role by index, or `None` if out of range
+    /// (Issue #1316).
+    pub fn get_rate_checkpoint(env: Env, role: RewardRole, index: u32) -> Option<RateCheckpoint> {
+        env.storage()
+            .persistent()
+            .get(&StorageKey::RateCheckpoint(role, index))
+    }
+
+    /// Start rate checkpoints on a deployment that predates them (Issue #1316).
+    ///
+    /// For each role without checkpoints, records a genesis checkpoint holding
+    /// the current rate. That rate then values all activity recorded before
+    /// this call, so no already-earned reward is repriced by later rate
+    /// updates. Idempotent; bounded to three writes. Rate setters do the same
+    /// on first use, so skipping this call cannot reprice earned rewards.
+    ///
+    /// # Access
+    /// * Restricted to the ILN core contract via `require_auth`.
+    ///
+    /// # Returns
+    /// * Number of roles that received a genesis checkpoint in this call.
+    pub fn init_rate_checkpoints(env: Env) -> u32 {
+        Self::require_governance_invoker(&env);
+        let mut started = 0;
+        for role in ALL_ROLES {
+            if Self::ensure_genesis_checkpoint(&env, role) {
+                started += 1;
+            }
+        }
+        started
+    }
+
     fn total_earned(env: &Env, participant: &Address) -> i128 {
-        let lp_volume: i128 = env
+        Self::accrual_breakdown(env, participant).total
+    }
+
+    fn reward_balance(env: &Env, participant: &Address) -> RewardBalance {
+        let total_earned = Self::total_earned(env, participant);
+        let total_claimed: i128 = env
             .storage()
             .persistent()
-            .get(&StorageKey::LpFundedVolume(participant.clone()))
+            .get(&StorageKey::Claimed(participant.clone()))
             .unwrap_or(0);
-        let freelancer_settled: u64 = env
-            .storage()
+        let claimable = total_earned.saturating_sub(total_claimed).max(0);
+        RewardBalance {
+            total_earned,
+            total_claimed,
+            claimable,
+        }
+    }
+
+    fn accrual_breakdown(env: &Env, participant: &Address) -> AccrualBreakdown {
+        let lp = Self::role_accrual(env, RewardRole::Lp, participant);
+        let freelancer = Self::role_accrual(env, RewardRole::Freelancer, participant);
+        let payer = Self::role_accrual(env, RewardRole::Payer, participant);
+        let total = lp
+            .reward
+            .saturating_add(freelancer.reward)
+            .saturating_add(payer.reward);
+        AccrualBreakdown {
+            lp,
+            freelancer,
+            payer,
+            total,
+        }
+    }
+
+    fn role_accrual(env: &Env, role: RewardRole, participant: &Address) -> RoleAccrual {
+        let activity = Self::activity(env, role, participant);
+        let reward_units = Self::units_for_activity(role, activity);
+        let (priced_units, priced_reward) = Self::priced(env, role, participant);
+        // Units recorded before checkpoints existed and not yet priced are
+        // valued at the genesis rate (Issue #1316 migration path).
+        let unpriced = reward_units.saturating_sub(priced_units).max(0);
+        let reward =
+            priced_reward.saturating_add(unpriced.saturating_mul(Self::genesis_rate(env, role)));
+        RoleAccrual {
+            role,
+            activity,
+            reward_units,
+            current_rate: Self::current_rate(env, role),
+            reward,
+        }
+    }
+
+    fn activity(env: &Env, role: RewardRole, participant: &Address) -> i128 {
+        let store = env.storage().persistent();
+        match role {
+            RewardRole::Lp => store
+                .get(&StorageKey::LpFundedVolume(participant.clone()))
+                .unwrap_or(0),
+            RewardRole::Freelancer => store
+                .get::<_, u64>(&StorageKey::FreelancerSettled(participant.clone()))
+                .unwrap_or(0) as i128,
+            RewardRole::Payer => store
+                .get::<_, u64>(&StorageKey::PayerOnTimeSettled(participant.clone()))
+                .unwrap_or(0) as i128,
+        }
+    }
+
+    fn units_for_activity(role: RewardRole, activity: i128) -> i128 {
+        match role {
+            RewardRole::Lp => activity.saturating_div(HUNDRED_USDC_STROOPS),
+            RewardRole::Freelancer | RewardRole::Payer => activity,
+        }
+    }
+
+    fn reward_units(env: &Env, role: RewardRole, participant: &Address) -> i128 {
+        Self::units_for_activity(role, Self::activity(env, role, participant))
+    }
+
+    fn priced(env: &Env, role: RewardRole, participant: &Address) -> (i128, i128) {
+        let store = env.storage().persistent();
+        (
+            store
+                .get(&StorageKey::PricedUnits(role, participant.clone()))
+                .unwrap_or(0),
+            store
+                .get(&StorageKey::PricedReward(role, participant.clone()))
+                .unwrap_or(0),
+        )
+    }
+
+    /// Fix the reward value of a participant's newly recorded units.
+    ///
+    /// `units_before` is the role's reward-unit count before this accrual and
+    /// `units_after` the count after. Units up to `units_before` that are not
+    /// yet priced (activity from before checkpoints) are priced at the genesis
+    /// rate; units from `units_before` to `units_after` at the current rate.
+    fn price_units(
+        env: &Env,
+        role: RewardRole,
+        participant: &Address,
+        units_before: i128,
+        units_after: i128,
+    ) {
+        let (mut priced_units, mut priced_reward) = Self::priced(env, role, participant);
+        if priced_units < units_before {
+            let legacy = units_before - priced_units;
+            priced_reward =
+                priced_reward.saturating_add(legacy.saturating_mul(Self::genesis_rate(env, role)));
+            priced_units = units_before;
+        }
+        let new_units = units_after.saturating_sub(units_before);
+        if new_units > 0 {
+            priced_reward = priced_reward
+                .saturating_add(new_units.saturating_mul(Self::current_rate(env, role)));
+            priced_units = units_after;
+            let recorded_key = StorageKey::RecordedUnits(role);
+            let recorded: i128 = env.storage().instance().get(&recorded_key).unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&recorded_key, &recorded.saturating_add(new_units));
+        }
+        let store = env.storage().persistent();
+        store.set(
+            &StorageKey::PricedUnits(role, participant.clone()),
+            &priced_units,
+        );
+        store.set(
+            &StorageKey::PricedReward(role, participant.clone()),
+            &priced_reward,
+        );
+    }
+
+    fn rate_key(role: RewardRole) -> StorageKey {
+        match role {
+            RewardRole::Lp => StorageKey::LpRewardRate,
+            RewardRole::Freelancer => StorageKey::FreelancerRewardRate,
+            RewardRole::Payer => StorageKey::PayerRewardRate,
+        }
+    }
+
+    fn current_rate(env: &Env, role: RewardRole) -> i128 {
+        let default = match role {
+            RewardRole::Lp => DEFAULT_LP_REWARD_RATE,
+            RewardRole::Freelancer => DEFAULT_FREELANCER_REWARD_RATE,
+            RewardRole::Payer => DEFAULT_PAYER_REWARD_RATE,
+        };
+        env.storage()
+            .instance()
+            .get(&Self::rate_key(role))
+            .unwrap_or(default)
+    }
+
+    fn checkpoint_count(env: &Env, role: RewardRole) -> u32 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::RateCheckpointCount(role))
+            .unwrap_or(0)
+    }
+
+    /// Rate that values activity recorded before checkpoints existed. With no
+    /// checkpoint yet, no rate has changed since then, so it is the current rate.
+    fn genesis_rate(env: &Env, role: RewardRole) -> i128 {
+        env.storage()
             .persistent()
-            .get(&StorageKey::FreelancerSettled(participant.clone()))
-            .unwrap_or(0_u64);
-        let payer_on_time: u64 = env
-            .storage()
+            .get::<_, RateCheckpoint>(&StorageKey::RateCheckpoint(role, 0))
+            .map(|c| c.rate)
+            .unwrap_or_else(|| Self::current_rate(env, role))
+    }
+
+    fn push_checkpoint(env: &Env, role: RewardRole, rate: i128) {
+        let index = Self::checkpoint_count(env, role);
+        let checkpoint = RateCheckpoint {
+            role,
+            index,
+            rate,
+            ledger: env.ledger().sequence(),
+            recorded_units: env
+                .storage()
+                .instance()
+                .get(&StorageKey::RecordedUnits(role))
+                .unwrap_or(0),
+        };
+        env.storage()
             .persistent()
-            .get(&StorageKey::PayerOnTimeSettled(participant.clone()))
-            .unwrap_or(0_u64);
-
-        let lp_reward_rate: i128 = env
-            .storage()
+            .set(&StorageKey::RateCheckpoint(role, index), &checkpoint);
+        env.storage()
             .instance()
-            .get(&StorageKey::LpRewardRate)
-            .unwrap_or(DEFAULT_LP_REWARD_RATE);
-        let freelancer_reward_rate: i128 = env
-            .storage()
-            .instance()
-            .get(&StorageKey::FreelancerRewardRate)
-            .unwrap_or(DEFAULT_FREELANCER_REWARD_RATE);
-        let payer_reward_rate: i128 = env
-            .storage()
-            .instance()
-            .get(&StorageKey::PayerRewardRate)
-            .unwrap_or(DEFAULT_PAYER_REWARD_RATE);
+            .set(&StorageKey::RateCheckpointCount(role), &(index + 1));
+    }
 
-        let lp_reward = lp_volume.saturating_div(HUNDRED_USDC_STROOPS).saturating_mul(lp_reward_rate);
-        let freelancer_reward = (freelancer_settled as i128).saturating_mul(freelancer_reward_rate);
-        let payer_reward = (payer_on_time as i128).saturating_mul(payer_reward_rate);
+    /// Record the genesis checkpoint for a role if it has none. Returns
+    /// whether one was written.
+    fn ensure_genesis_checkpoint(env: &Env, role: RewardRole) -> bool {
+        if Self::checkpoint_count(env, role) > 0 {
+            return false;
+        }
+        Self::push_checkpoint(env, role, Self::current_rate(env, role));
+        true
+    }
 
-        lp_reward
-            .saturating_add(freelancer_reward)
-            .saturating_add(payer_reward)
+    fn set_rate(env: &Env, role: RewardRole, new_rate: i128, rate_type: &str) {
+        Self::require_governance_invoker(env);
+        // Freeze the rate that values pre-checkpoint activity before changing it.
+        Self::ensure_genesis_checkpoint(env, role);
+        let old_rate = Self::current_rate(env, role);
+        env.storage()
+            .instance()
+            .set(&Self::rate_key(role), &new_rate);
+        Self::push_checkpoint(env, role, new_rate);
+        env.events().publish(
+            (symbol_short!("rw_upd"),),
+            RewardRateUpdated {
+                rate_type: Symbol::new(env, rate_type),
+                old_rate,
+                new_rate,
+            },
+        );
     }
 
     /// Set LP reward rate (requires governance contract authorization).
+    ///
+    /// Applies only to LP volume units recorded after this call; units
+    /// already recorded keep their earlier rate (Issue #1316).
     pub fn set_lp_reward_rate(env: Env, new_rate: i128) {
-        Self::require_governance_invoker(&env);
-        let old_rate: i128 = env
-            .storage()
-            .instance()
-            .get(&StorageKey::LpRewardRate)
-            .unwrap_or(DEFAULT_LP_REWARD_RATE);
-        env.storage()
-            .instance()
-            .set(&StorageKey::LpRewardRate, &new_rate);
-        env.events().publish(
-            (symbol_short!("rw_upd"),),
-            RewardRateUpdated {
-                rate_type: Symbol::new(&env, "lp_reward"),
-                old_rate,
-                new_rate,
-            },
-        );
+        Self::set_rate(&env, RewardRole::Lp, new_rate, "lp_reward");
     }
 
     /// Set freelancer reward rate (requires governance contract authorization).
+    ///
+    /// Applies only to settlements recorded after this call (Issue #1316).
     pub fn set_freelancer_reward_rate(env: Env, new_rate: i128) {
-        Self::require_governance_invoker(&env);
-        let old_rate: i128 = env
-            .storage()
-            .instance()
-            .get(&StorageKey::FreelancerRewardRate)
-            .unwrap_or(DEFAULT_FREELANCER_REWARD_RATE);
-        env.storage()
-            .instance()
-            .set(&StorageKey::FreelancerRewardRate, &new_rate);
-        env.events().publish(
-            (symbol_short!("rw_upd"),),
-            RewardRateUpdated {
-                rate_type: Symbol::new(&env, "freelancer_reward"),
-                old_rate,
-                new_rate,
-            },
-        );
+        Self::set_rate(&env, RewardRole::Freelancer, new_rate, "freelancer_reward");
     }
 
     /// Set payer reward rate (requires governance contract authorization).
+    ///
+    /// Applies only to on-time settlements recorded after this call (Issue #1316).
     pub fn set_payer_reward_rate(env: Env, new_rate: i128) {
-        Self::require_governance_invoker(&env);
-        let old_rate: i128 = env
-            .storage()
-            .instance()
-            .get(&StorageKey::PayerRewardRate)
-            .unwrap_or(DEFAULT_PAYER_REWARD_RATE);
-        env.storage()
-            .instance()
-            .set(&StorageKey::PayerRewardRate, &new_rate);
-        env.events().publish(
-            (symbol_short!("rw_upd"),),
-            RewardRateUpdated {
-                rate_type: Symbol::new(&env, "payer_reward"),
-                old_rate,
-                new_rate,
-            },
-        );
+        Self::set_rate(&env, RewardRole::Payer, new_rate, "payer_reward");
     }
 
     /// Get current LP reward rate.
     pub fn get_lp_reward_rate(env: Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&StorageKey::LpRewardRate)
-            .unwrap_or(DEFAULT_LP_REWARD_RATE)
+        Self::current_rate(&env, RewardRole::Lp)
     }
 
     /// Get current freelancer reward rate.
     pub fn get_freelancer_reward_rate(env: Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&StorageKey::FreelancerRewardRate)
-            .unwrap_or(DEFAULT_FREELANCER_REWARD_RATE)
+        Self::current_rate(&env, RewardRole::Freelancer)
     }
 
     /// Get current payer reward rate.
     pub fn get_payer_reward_rate(env: Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&StorageKey::PayerRewardRate)
-            .unwrap_or(DEFAULT_PAYER_REWARD_RATE)
+        Self::current_rate(&env, RewardRole::Payer)
     }
 
     fn require_iln_invoker(env: &Env) {
@@ -822,14 +1127,10 @@ mod test {
             /// point, for any interleaving of accrual, rate updates, and
             /// claims.
             ///
-            /// This is a high-water-mark bound, not a live one: total_earned
-            /// is recomputed from the *current* reward rate against
-            /// cumulative historical volume/settlement counts, so a rate cut
-            /// can transiently drop the live total_earned below an amount
-            /// already claimed at a higher historical rate (see the
-            /// documented residual risk) — that's expected, and is exactly
-            /// why this test tracks the running maximum rather than
-            /// asserting against the live value at every step.
+            /// Since rate checkpoints (#1316) value each unit at the rate in
+            /// effect when it was recorded, total_earned no longer drops on a
+            /// rate cut, so the running maximum equals the live value; the
+            /// high-water form is kept as the weaker, original statement.
             #[test]
             fn prop_cumulative_claims_never_exceed_earned(
                 ops in proptest::collection::vec(op_strategy(), 1..40),
@@ -916,4 +1217,7 @@ mod test {
 
 #[cfg(test)]
 mod tests_distribution_proptest;
-
+#[cfg(test)]
+mod tests_emission_budget;
+#[cfg(test)]
+mod tests_reward_accounting;
