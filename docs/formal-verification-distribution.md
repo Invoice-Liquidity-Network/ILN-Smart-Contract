@@ -31,23 +31,16 @@ earned under *some* reward rate that was live at the time, no matter how many
 times rates change mid-lifecycle. This is the "rewards are conserved — no
 value created" property the source issue asks for, made precise.
 
-Note this is a high-water-mark bound, not a *live* one: `total_earned()` is
-recomputed from the *current* reward rate against cumulative historical
-volume/settlement counts, not a rate frozen at accrual time, so a rate cut
-can transiently drop the live `total_earned()` below an amount already
-claimed under a higher earlier rate (see [Residual risks](#3-residual-risks-not-guaranteed-by-the-code-today)
-below) — a genuine property test run against a naive "claimed <= live
-total_earned" formulation of D1 reproduces this immediately (`SetPayerRate`
-high, `AccrueSettlement`, `Claim`, `SetPayerRate(0)` — the claim is now larger
-than the freshly-recomputed `total_earned`), which is what motivated stating
-D1 against the high-water mark instead.
+Since rate checkpoints (Issue #1316), each reward unit is valued once, at the
+rate in effect when it is recorded, so `total_earned()` never decreases while
+rates are non-negative and the high-water mark equals the live value. D1 is
+kept in its original high-water form, which still holds and is weaker.
 
 **Enforcement (`lib.rs::claim_tokens`):**
 ```rust
-let total_earned = Self::total_earned(&env, &claimer);
-let already_claimed = ...; // cumulative, persisted per claimer
-let claimable = total_earned.saturating_sub(already_claimed);
-if claimable <= 0 { return 0; }
+let balance = Self::reward_balance(&env, &claimer); // same as get_reward_balance
+// balance.claimable = max(total_earned - total_claimed, 0)
+if balance.claimable <= 0 { return 0; }
 // ... mint `claimable` ...
 already_claimed = already_claimed.saturating_add(claimable); // == total_earned
 ```
@@ -66,11 +59,9 @@ participant's on-chain token balance (= cumulative minted) never exceeds
 
 **Property test:** `prop_claimed_high_water_mark_is_monotonic` — the same
 kind of randomized sequence asserts the *cumulative claimed* amount itself
-never decreases across successive `claim_tokens` calls, even when an
-intervening rate cut temporarily drops `total_earned` below what's already
-been claimed (see Residual risk below) — a later rate increase or further
-accrual must "catch up" past the existing high-water mark before any further
-minting occurs, it can never mint negative or roll the mark backwards.
+never decreases across successive `claim_tokens` calls, including across
+rate cuts — `claim_tokens` only ever mints; it never mints a negative amount
+or rolls the mark backwards.
 
 **Regression coverage (existing, fixed-scenario):**
 `updated_rates_affect_reward_calculation` and
@@ -80,35 +71,46 @@ and interleavings.
 
 ---
 
-## 3. Residual risks (not guaranteed by the code today)
+## 3. Rate checkpoints and emission bound (Issues #1316, #1319)
 
-- **Rewards are not frozen at accrual time.** `total_earned()` is computed
-  live, from the *current* reward rate applied to *cumulative* historical
-  volume/settlement counts — it does not snapshot the rate at the moment
-  each unit of volume was accrued. A rate increase therefore retroactively
-  re-prices any already-accrued-but-unclaimed volume upward (and a rate cut
-  re-prices it downward) the next time `total_earned` is evaluated. This
-  means the reward for a given unit of settled volume is **not** bounded by
-  "the settlement amount times the rate in effect when it settled" — it's
-  bounded only by "the settlement amount times whatever rate is in effect
-  the next time someone claims." D1 still holds (claims never exceed the
-  live `total_earned`), but the *live* total itself is not pinned to a
-  historical rate.
+**Accrual-time pricing.** When `accrue_lp` / `accrue_settlement` records new
+reward units (whole 100 USDC of cumulative LP volume, or one settlement), it
+adds `new_units × current_rate` to the participant's `PricedReward` for that
+role. A later rate change only affects units recorded after it. The LP
+rounding remainder (volume below the next whole 100 USDC) is carried in the
+cumulative volume and priced when it completes a unit, so no stroop of
+volume is counted twice or dropped.
+
+**Checkpoints.** Each rate change appends a `RateCheckpoint` (rate, ledger,
+protocol-wide units recorded so far). Checkpoint 0 is the genesis rate.
+
+**Migration.** Deployments that predate checkpoints have cumulative counters
+but no priced state. Their unpriced units are valued at the genesis rate,
+which is captured by `init_rate_checkpoints` or, if that is never called,
+by the first rate change (before it writes the new rate). Either way the
+rate that valued the activity before the upgrade keeps valuing it, so no
+earned reward is repriced. A participant's legacy units are written into
+`PricedReward` the next time that role accrues.
+
+**Emission bound.** The governance token is a Stellar Asset Contract with no
+supply cap of its own. For any run, protocol-wide issuance (minted plus
+still-claimable) equals `Σ units × rate-at-recording` exactly and is at most
+`Σ_role max_rate(role) × units(role)`. `tests_emission_budget.rs` checks both
+after every step, against an exact integer model, and reports the first
+step that would break them.
+
+### Residual risks
+
 - **No protocol-level ceiling on reward rates.** `set_lp_reward_rate` /
-  `set_freelancer_reward_rate` / `set_payer_reward_rate` accept any `i128`
-  (including values far larger than the volume they're applied to); nothing
-  in `iln_distribution` bounds a reward rate relative to the settlement
-  amounts it will be multiplied against. Governance/caller discipline (the
-  `iln_contract` address, which gates every rate-setter via
-  `require_governance_invoker`) is the only guard today.
-- **A high-water mark that outruns a lowered rate stalls future claims,
-  not just refunds a shortfall.** If `already_claimed` is pushed above a
-  newly-lowered `total_earned` (per the rate-cut scenario above),
-  `claimable` (`total_earned.saturating_sub(already_claimed)`) stays `0`
-  until fresh accrual or a rate increase pushes `total_earned` back past the
-  existing mark — the participant is never refunded the "overpaid" amount,
-  but they also aren't asked to give it back; they simply can't claim
-  further until the live total catches back up.
+  `set_freelancer_reward_rate` / `set_payer_reward_rate` accept any `i128`.
+  Governance (the `iln_contract` address) is the only guard; the emission
+  bound above is relative to the rates governance chooses.
+- **Negative rates.** A negative rate lowers `PricedReward` for units
+  recorded while it is set. Claims never go negative (`claimable` is clamped
+  to 0) and nothing already minted is clawed back.
+- **Saturation.** Reward arithmetic saturates at `i128::MAX` rather than
+  overflowing; a saturated participant cannot be minted more than
+  `i128::MAX` in total.
 
 ---
 
@@ -119,6 +121,11 @@ and interleavings.
 | D1 — cumulative claims never exceed cumulative earned | `prop_cumulative_claims_never_exceed_earned` |
 | Claimed high-water mark is monotonic | `prop_claimed_high_water_mark_is_monotonic` |
 | Fixed-scenario rate-change regression | `updated_rates_affect_reward_calculation`, `update_reward_params_affects_lp_rewards` |
+| Rate change does not reprice earlier activity (#1316) | `tests_reward_accounting::activity_on_both_sides_of_rate_change_sums_old_and_new_accrual`, `matches_reference_model_across_rate_changes_and_claims` |
+| Legacy deployment migration (#1316) | `legacy_deployment_lazy_migration_does_not_reprice_earned`, `legacy_deployment_explicit_init_rate_checkpoints` |
+| Earned / claimed / claimable reconcile (#1317) | `reward_balance_*` |
+| Role breakdown sums to `get_accrual` (#1318) | `breakdown_*` |
+| Issuance equals model and stays within budget (#1319) | `tests_emission_budget::*` |
 | No double-claim without new accrual | `lp_earns_on_funding_and_cannot_double_claim` |
 | Double-init always rejected | `initialize_rejects_double_init` |
 | Non-ILN caller rejected for accrue_lp | `accrue_lp_rejects_non_iln_caller` |
