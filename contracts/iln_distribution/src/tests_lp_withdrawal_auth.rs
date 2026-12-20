@@ -11,12 +11,14 @@
 //! * W1 — `claim_tokens(claimer)` requires `claimer`'s own authorization and
 //!   mints only to `claimer`, only against `claimer`'s own accrual keys. No
 //!   other address can withdraw, trigger or reduce another LP's payout.
-//! * W2 — `Claimed(claimer)` only ever increases (high-water mark). A rate
-//!   change can lower `get_accrual` below `Claimed`, in which case a claim
-//!   pays 0 (no claw-back, no revert); it can never cause a payout larger
-//!   than `earned - claimed`.
-//! * W3 — a non-positive earned amount (e.g. a negative governance rate)
-//!   yields a 0 claim; it cannot mint or burn tokens.
+//! * W2 — `Claimed(claimer)` only ever increases (high-water mark). Rate
+//!   changes apply only to units recorded after them (rate checkpoints,
+//!   Issue #1316), so a change never reprices what was already earned; a
+//!   claim never pays more than `earned - claimed`, never claws back and
+//!   never reverts.
+//! * W3 — a non-positive earned amount (e.g. activity recorded under a
+//!   negative governance rate) yields a 0 claim; it cannot mint or burn
+//!   tokens.
 //! * W4 — pending payouts are per-address; one LP claiming leaves every
 //!   other LP's pending amount and balance untouched.
 //! * W5 — the LP volume reward is `floor(volume / 100 USDC) * rate`, so
@@ -24,8 +26,8 @@
 //! * W6 — a rejected re-`initialize` does not rebind the ILN authority or the
 //!   governance token.
 //!
-//! Residual risk (documented, not changed): reward rates are unbounded `i128`
-//! and apply retroactively to all accrued volume.
+//! Residual risk (documented, not changed): reward rates are unbounded `i128`.
+//! Since Issue #1316 they apply only to activity recorded after the change.
 
 use super::*;
 use soroban_sdk::{
@@ -121,8 +123,8 @@ fn pending_payouts_are_isolated_per_lp() {
     assert_eq!(d.gov_token.balance(&lp_b), 30_000_000);
 }
 
-/// W2: lowering the rate after a claim never claws back or reverts, and a
-/// later raise pays only the difference against the high-water mark.
+/// W2: rate changes after a claim never claw back, revert or reprice what was
+/// already earned; later claims pay only `earned - claimed`.
 #[test]
 fn lowered_rate_never_claws_back_and_raise_pays_only_the_delta() {
     let d = setup();
@@ -130,30 +132,58 @@ fn lowered_rate_never_claws_back_and_raise_pays_only_the_delta() {
     assert_eq!(d.client.claim_tokens(&lp), 10_000_000);
 
     d.client.set_lp_reward_rate(&1_000_000);
-    assert_eq!(d.client.get_accrual(&lp), 1_000_000, "earned fell below claimed");
+    assert_eq!(
+        d.client.get_accrual(&lp),
+        10_000_000,
+        "earned is not repriced"
+    );
     assert_eq!(d.client.claim_tokens(&lp), 0, "no claw-back, no revert");
     assert_eq!(d.gov_token.balance(&lp), 10_000_000);
 
+    // A new unit is priced at the lowered rate; the claim pays only that delta.
+    d.client.accrue_lp(&lp, &HUNDRED_USDC_STROOPS);
+    assert_eq!(d.client.get_accrual(&lp), 11_000_000);
+    assert_eq!(
+        d.client.claim_tokens(&lp),
+        1_000_000,
+        "only earned - claimed"
+    );
+
     d.client.set_lp_reward_rate(&30_000_000);
-    assert_eq!(d.client.get_accrual(&lp), 30_000_000);
-    assert_eq!(d.client.claim_tokens(&lp), 20_000_000, "only earned - claimed");
-    assert_eq!(d.gov_token.balance(&lp), 30_000_000);
+    assert_eq!(
+        d.client.get_accrual(&lp),
+        11_000_000,
+        "a raise is not retroactive"
+    );
+    assert_eq!(d.client.claim_tokens(&lp), 0);
+    assert_eq!(d.gov_token.balance(&lp), 11_000_000);
 }
 
-/// W3: a negative rate yields a non-positive accrual and a 0 claim: nothing is
-/// minted, and restoring a sane rate later pays the full amount.
+/// W3: activity recorded under a negative rate yields a non-positive accrual
+/// and a 0 claim: nothing is minted or burned. Restoring a sane rate prices
+/// only later activity.
 #[test]
 fn negative_rate_cannot_mint_or_burn_through_a_claim() {
     let d = setup();
+    d.client.set_lp_reward_rate(&-5_000_000);
     let lp = d.lp_with_volume(HUNDRED_USDC_STROOPS);
 
-    d.client.set_lp_reward_rate(&-5_000_000);
     assert!(d.client.get_accrual(&lp) <= 0);
     assert_eq!(d.client.claim_tokens(&lp), 0);
     assert_eq!(d.gov_token.balance(&lp), 0);
 
     d.client.set_lp_reward_rate(&DEFAULT_LP_REWARD_RATE);
-    assert_eq!(d.client.claim_tokens(&lp), 10_000_000);
+    assert_eq!(
+        d.client.claim_tokens(&lp),
+        0,
+        "the earlier unit keeps its rate"
+    );
+    assert_eq!(d.gov_token.balance(&lp), 0);
+
+    // Two units at the restored rate offset the negative one: 2 * 10M - 5M.
+    d.client.accrue_lp(&lp, &(2 * HUNDRED_USDC_STROOPS));
+    assert_eq!(d.client.claim_tokens(&lp), 15_000_000);
+    assert_eq!(d.gov_token.balance(&lp), 15_000_000);
 }
 
 /// A participant with nothing accrued gets a no-op claim, not an error or mint.
@@ -187,7 +217,11 @@ fn split_volume_cannot_round_up_the_payout() {
     let ninety_nine = 99 * HUNDRED_USDC_STROOPS / 100;
 
     d.client.accrue_lp(&lp, &ninety_nine);
-    assert_eq!(d.client.get_accrual(&lp), 0, "below one unit earns nothing yet");
+    assert_eq!(
+        d.client.get_accrual(&lp),
+        0,
+        "below one unit earns nothing yet"
+    );
     d.client.accrue_lp(&lp, &ninety_nine);
 
     // 198 USDC of volume = 1 whole unit (floor), not 2.

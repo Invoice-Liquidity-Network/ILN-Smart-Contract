@@ -22,10 +22,12 @@ Scope: `contracts/iln_distribution/src/lib.rs`; tests in
 ## Verified behavior
 
 * W1: no other address can claim for, or read-modify-write, a claimer's keys.
-* W2: `Claimed` is a high-water mark. A rate decrease can push earned below
-  claimed; the claim then pays 0 (no revert, no claw-back). A later raise pays
-  only `earned - claimed`.
-* W3: a negative rate gives a non-positive accrual and a 0 claim.
+* W2: `Claimed` is a high-water mark. Rate changes apply only to units
+  recorded after them (rate checkpoints, #1316), so they never reprice what
+  was already earned. A claim pays only `earned - claimed` and never claws
+  back or reverts.
+* W3: activity recorded under a negative rate gives a non-positive accrual
+  and a 0 claim.
 * W4: pending payouts and balances are per address.
 * W5: `floor(volume / 100 USDC) * rate`; splitting volume cannot round up.
 * W6: a failed re-initialize does not rebind the ILN address or token.
@@ -38,14 +40,14 @@ Scope: `contracts/iln_distribution/src/lib.rs`; tests in
 | --- | --- |
 | Repeated claim | returns 0, mints nothing |
 | Unauthorized claim / accrual / rate change | auth failure; no state change |
-| Stale rate | accrual is recomputed from current rates at claim time |
+| Rate change | applies only to units recorded afterwards; earlier units keep the rate they were recorded under (#1316) |
 | Interrupted (mint fails) | invocation reverts; `Claimed` is written after the mint, so no unpaid claim is recorded |
 
 ## Residual risk (not changed)
 
-* Reward rates are unbounded `i128` and retroactive over all accrued volume.
-  Raising a rate lets everyone claim more; lowering one blocks new claims but
-  cannot recover tokens already minted. The only guard is that the ILN
+* Reward rates are unbounded `i128`. Since #1316 a change applies only to
+  activity recorded after it, so it cannot reprice past activity; lowering a
+  rate still cannot recover tokens already minted. The only guard is that the ILN
   contract is the sole caller, so rate governance is as strong as ILN's own
   admin controls.
 * `Claimed` and accrual entries live in persistent storage. If one were
