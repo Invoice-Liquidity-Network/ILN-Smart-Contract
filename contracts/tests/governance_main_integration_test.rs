@@ -139,10 +139,12 @@ fn setup() -> GovIntegrationEnv {
     let xlm_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let xlm_addr = xlm_id.address();
 
-    let iln_id = env.register_contract(None, InvoiceLiquidityContract);
-    let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
-    let eurc_addr = Address::generate(&env);
-    iln.initialize(&admin, &payment_token_addr, &eurc_addr, &xlm_addr);
+        let eurc_addr = Address::generate(&env);
+        let iln_id = env.register(
+            InvoiceLiquidityContract,
+            (admin.clone(), payment_token_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+        );
+        let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
 
     // ── Governance contract ───────────────────────────────────────────────
     // Distribution and reputation_bonus contracts aren't exercised by these
@@ -150,16 +152,18 @@ fn setup() -> GovIntegrationEnv {
     // generated placeholder addresses are sufficient.
     let dist_addr = Address::generate(&env);
     let rep_bonus_addr = Address::generate(&env);
-    let governance_id = env.register_contract(None, GovContract);
-    let governance = GovContractClient::new(&env, &governance_id);
-    governance.initialize(
-        &iln_id,
-        &dist_addr,
-        &rep_bonus_addr,
-        &gov_token_addr,
-        &admin,
-        &GOV_TOTAL_SUPPLY,
+    let governance_id = env.register(
+        GovContract,
+        (
+            iln_id.clone(),
+            dist_addr.clone(),
+            rep_bonus_addr.clone(),
+            gov_token_addr.clone(),
+            admin.clone(),
+            GOV_TOTAL_SUPPLY,
+        ),
     );
+    let governance = GovContractClient::new(&env, &governance_id);
 
     // Issue #805: checkpoint the voter and age it past the holding period
     // (10 ledgers) so votes below exercise the eligible path. The constant
@@ -217,7 +221,11 @@ fn pass_and_execute(t: &GovIntegrationEnv, proposal_id: u64) {
 
     // Active → Passed
     t.governance.execute_proposal(&proposal_id);
-    // Passed → Executed  (zero-delay timelock: eta_ledger == current_sequence)
+    // Issue #979: executable strictly after the eta ledger.
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1;
+    t.env.ledger().set(ledger);
+    // Passed → Executed
     t.governance.execute_proposal(&proposal_id);
 }
 
@@ -371,6 +379,10 @@ fn test_proposal_status_transitions_are_exercised() {
     let passed = t.governance.get_proposal(&proposal_id);
     assert_eq!(passed.status, ProposalStatus::Passed);
 
+    // Issue #979: executable strictly after the eta ledger.
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1;
+    t.env.ledger().set(ledger);
     assert_eq!(t.governance.try_execute_proposal(&proposal_id), Ok(Ok(())));
     let executed = t.governance.get_proposal(&proposal_id);
     assert_eq!(executed.status, ProposalStatus::Executed);
@@ -406,12 +418,12 @@ fn test_veto_proposal_prevents_execution() {
     ledger.timestamp += 259_201;
     t.env.ledger().set(ledger);
 
-    // Attempting to execute a vetoed proposal must return AlreadyResolved.
+    // Attempting to execute a vetoed proposal must return ProposalCancelled.
     let execute_result = t.governance.try_execute_proposal(&proposal_id);
     assert_eq!(
         execute_result,
-        Err(Ok(GovernanceError::AlreadyResolved)),
-        "executing a vetoed proposal must fail with AlreadyResolved"
+        Err(Ok(GovernanceError::ProposalCancelled)),
+        "executing a vetoed proposal must fail with ProposalCancelled"
     );
 
     // The ILN fee rate was NOT changed — submitting and funding an invoice

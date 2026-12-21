@@ -139,14 +139,14 @@ fn setup_invoice_pagination() -> InvoicePaginationEnv {
     token_admin.mint(&funder, &1_000_000_000_000);
     token_admin.mint(&payer, &1_000_000_000_000);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let xlm_admin = Address::generate(&env);
     let xlm_address = env.register_stellar_asset_contract_v2(xlm_admin).address();
     let eurc_address = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -224,7 +224,20 @@ struct GovPaginationEnv {
 fn setup_gov_pagination() -> GovPaginationEnv {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register_contract(None, GovContract);
+    let gov_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let contract_id = env.register(
+        GovContract,
+        (
+            Address::generate(&env),
+            Address::generate(&env),
+            Address::generate(&env),
+            gov_token,
+            Address::generate(&env),
+            1_000_000_i128,
+        ),
+    );
     let contract = GovContractClient::new(&env, &contract_id);
     GovPaginationEnv { env, contract }
 }

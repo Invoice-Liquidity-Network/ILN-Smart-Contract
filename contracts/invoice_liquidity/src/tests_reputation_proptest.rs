@@ -75,7 +75,7 @@ fn setup_proptest_env(
     token_admin.mint(&funder, &massive_amount);
     token_admin.mint(&payer, &massive_amount);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(env, &contract_id);
 
     // Fund the contract treasury so it can cover defaults
@@ -85,7 +85,7 @@ fn setup_proptest_env(
     let xlm_contract_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_address = xlm_contract_id.address();
 
-    contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone(),));
 
     let mut ledger_info = env.ledger().get();
     ledger_info.timestamp = 1_700_000_000;

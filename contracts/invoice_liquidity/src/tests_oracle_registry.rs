@@ -92,11 +92,13 @@ fn setup_env_no_mock_auths() -> (
     let xlm_contract = env.register_stellar_asset_contract_v2(xlm_admin.clone());
     let xlm_address = xlm_contract.address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     env.mock_all_auths();
-    client.initialize(&admin, &token_address, &token_address, &xlm_address);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (admin.clone(), token_address.clone(), token_address.clone(), xlm_address.clone()),
+    );
+    let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -1527,7 +1529,7 @@ fn test_identity_quorum_met_funds_invoice() {
     let seq = t.env.ledger().sequence();
     let a = deploy_mock_oracle(&t, true, seq);
     let b = deploy_mock_oracle(&t, true, seq);
-    add_identity_oracles(&t, &[a, b]);
+    add_identity_oracles(&t, &[a.clone(), b]);
     t.contract.set_identity_quorum(&2);
 
     let invoice_id = make_invoice(&t);
@@ -2800,9 +2802,11 @@ fn test_1054_rogue_feeder_cannot_join_quorum_without_admin() {
             sub_invokes: &[],
         },
     }]);
-    assert_eq!(
-        client.try_add_identity_oracle(&OracleFeedType::Identity, &rogue),
-        Err(Ok(ContractError::Unauthorized)),
+    // The admin's `require_auth` fails, which the host reports as an abort.
+    assert!(
+        client
+            .try_add_identity_oracle(&OracleFeedType::Identity, &rogue)
+            .is_err(),
         "only admin may add an Identity feeder to the quorum"
     );
 
@@ -2816,11 +2820,13 @@ fn test_1054_rogue_feeder_cannot_join_quorum_without_admin() {
             sub_invokes: &[],
         },
     }]);
-    assert_eq!(
-        client.try_set_identity_quorum(&1),
-        Err(Ok(ContractError::Unauthorized)),
+    assert!(
+        client.try_set_identity_quorum(&1).is_err(),
         "only admin may change the Identity quorum"
     );
+    assert!(client
+        .get_identity_oracles(&OracleFeedType::Identity)
+        .is_empty());
 }
 
 // ── Issue #1055: exposing oracle health & quorum ────────────────────────────
@@ -3498,7 +3504,7 @@ fn test_1190_remove_feeder_leaving_quorum_unreachable_fails_closed() {
     let seq = t.env.ledger().sequence();
     let a = deploy_mock_oracle(&t, true, seq);
     let b = deploy_mock_oracle(&t, true, seq);
-    add_identity_oracles(&t, &[a, b]);
+    add_identity_oracles(&t, &[a.clone(), b]);
     t.contract.set_identity_quorum(&2);
 
     // Both feeders agree: the quorum is met and funding succeeds.

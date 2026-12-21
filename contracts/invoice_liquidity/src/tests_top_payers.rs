@@ -24,7 +24,9 @@ const DISCOUNT_RATE: u32 = 300;
 const DUE_DATE_OFFSET: u64 = 60 * 60 * 24 * 30;
 
 fn new_contract(env: &Env) -> Address {
-    env.register(InvoiceLiquidityContract, ())
+    env.mock_all_auths();
+    let a = || Address::generate(env);
+    env.register(InvoiceLiquidityContract, (a(), a(), a(), a()))
 }
 
 fn addrs(env: &Env, n: u32) -> Vec<Address> {

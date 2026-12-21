@@ -60,7 +60,7 @@ fn setup_tie() -> TieTestEnv {
     }
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 100));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 1000));
 
@@ -69,7 +69,7 @@ fn setup_tie() -> TieTestEnv {
     let xlm_addr = xlm_id.address();
 
     let eurc_addr = Address::generate(&env);
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -214,15 +214,13 @@ fn test_tie_broken_event_emitted_with_correct_fields() {
     t.contract.join_fund_queue(&t.lp_b, &id);
     advance_ledgers(&t.env, QUEUE_DELAY_LEDGERS);
 
-    let events_before = t.env.events().all().events().len();
-
     let winner = t.contract.resolve_fund_queue(&id);
 
     let events_after = t.env.events().all();
 
-    // With a tie, resolution emits 3 events:
+    // `events().all()` holds only the latest invocation. With a tie, resolution emits 3 events:
     // FundQueueResolutionAttempted + FundQueueTieBroken + FundQueueResolved.
-    let new_events = events_after.events().len() - events_before;
+    let new_events = events_after.events().len();
     assert_eq!(
         new_events, 3,
         "expected exactly 3 events (attempt + tie_broken + resolved) for tie resolution, got {new_events}"

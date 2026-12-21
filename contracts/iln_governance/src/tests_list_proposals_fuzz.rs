@@ -15,7 +15,7 @@
 use super::*;
 use proptest::prelude::*;
 use soroban_sdk::{
-    contract, contractimpl, testutils::Address as _, token::StellarAssetClient, Address, BytesN,
+    contract, contractimpl, testutils::{Address as _, Ledger as _}, token::StellarAssetClient, Address, BytesN,
     Env, Vec,
 };
 
@@ -53,27 +53,20 @@ fn setup() -> Fx {
     let iln_contract = env.register_contract(None, MockIln);
     let dist_contract = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
+    let contract_id = Address::generate(&env);
     let contract = GovContractClient::new(&env, &contract_id);
 
-    let rep_contract_id = env.register_contract(None, reputation_bonus::ReputationBonusContract);
+    let rep_contract_id = Address::generate(&env);
     let rep_contract =
         reputation_bonus::ReputationBonusContractClient::new(&env, &rep_contract_id);
-    rep_contract.init(&contract_id);
+    env.register_at(&rep_contract_id, reputation_bonus::ReputationBonusContract, (contract_id.clone(),));
     rep_contract.set_config(&reputation_bonus::config::Config {
         high_rep_threshold: 70,
         bonus_bps: 100,
         min_discount_rate_bps: 50,
     });
 
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract_id,
-        &token_addr,
-        &admin,
-        &10_000,
-    );
+    env.register_at(&contract_id, GovContract, (iln_contract.clone(), dist_contract.clone(), rep_contract_id.clone(), token_addr.clone(), admin.clone(), 10_000_i128,));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

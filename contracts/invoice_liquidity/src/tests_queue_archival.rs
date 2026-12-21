@@ -53,7 +53,9 @@ use crate::constants::{
 
 const INVOICE_AMOUNT: i128 = 1_000_000_000;
 const DISCOUNT_RATE: u32 = 300;
-const DUE_DATE_OFFSET: u64 = 60 * 60 * 24 * 30; // 30 days
+// Long enough that the invoice outlives the TTL-scale ledger jumps below
+// (joins on an overdue invoice are rejected, Issue #1021).
+const DUE_DATE_OFFSET: u64 = 60 * 60 * 24 * 364;
 
 struct ArchivalTestEnv {
     env: Env,
@@ -86,7 +88,7 @@ fn setup_archival() -> ArchivalTestEnv {
     }
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 100));
 
@@ -95,7 +97,7 @@ fn setup_archival() -> ArchivalTestEnv {
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

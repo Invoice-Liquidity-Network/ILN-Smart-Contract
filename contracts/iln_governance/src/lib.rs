@@ -11,65 +11,15 @@
 //! Issue #982 — every proposal persists the timelock policy version it was
 //!             created and queued under; policy drift can only lengthen its delay.
 
-const MAX_PATH_HOPS: u32 = 32; // hard ceiling, whatever the config says
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PathStatus {
-    Terminal,    // reached an address that delegates to nobody
-    Cycle,       // last entry in `visited` is the repeated address
-    MissingEdge, // the starting address has no delegation
-    DepthLimit,  // more edges exist beyond the configured depth
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DelegationPath {
-    pub visited: Vec<Address>,
-    pub status: PathStatus,
-}
-
-pub fn get_delegation_path(env: Env, delegator: Address) -> DelegationPath {
-    // Use the same value your internal traversal uses
-    let max = Self::max_delegation_depth(&env).min(MAX_PATH_HOPS);
-    let mut visited = Vec::new(&env);
-    visited.push_back(delegator.clone());
-    let mut current = delegator;
-    let mut hops = 0u32;
-
-    let status = loop {
-        // Use your actual forward-delegation key and storage type
-        let next: Option<Address> = env
-            .storage()
-            .persistent()
-            .get(&StorageKey::Delegate(current.clone()));
-
-        let Some(next) = next else {
-            break if hops == 0 { PathStatus::MissingEdge } else { PathStatus::Terminal };
-        };
-        if visited.contains(&next) {
-            visited.push_back(next);
-            break PathStatus::Cycle;
-        }
-        if hops == max {
-            break PathStatus::DepthLimit;
-        }
-        visited.push_back(next.clone());
-        current = next;
-        hops += 1;
-    };
-
-    DelegationPath { visited, status }
-}
-
 #![no_std]
 
 #[cfg(test)]
 extern crate std;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error,
-    token::Client as TokenClient, vec, Address, BytesN, Env, IntoVal, Map, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype,
+    token::Client as TokenClient, vec, Address, BytesN, ContractExecutable, Env, IntoVal, Map, Symbol,
+    Vec,
 };
 
 /// Vote receipts only need to outlive the active voting window.
@@ -103,6 +53,14 @@ const _: () = assert!((VOTE_RECEIPT_TTL_LEDGERS as u64) * 5 > VOTING_PERIOD_SECS
 
 /// Default maximum transitive delegation chain depth.
 const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 10;
+/// Issue #1444: storage schema version written by this code. Bump it, and
+/// add a step to `migrate`, whenever the storage layout changes.
+pub const CURRENT_STORAGE_VERSION: u32 = 1;
+/// Issue #1444: minimum timelock for upgrade proposals (`Upgrade`,
+/// `UpgradeContract`), ~24h at 5s ledgers. Applied on top of the
+/// configurable execution delay so a zero/short delay cannot leave the veto
+/// multisig without a window to stop a malicious WASM swap.
+pub const MIN_UPGRADE_EXECUTION_DELAY_LEDGERS: u32 = 17_280;
 
 /// Issue #981: minimum execution delay (in ledgers) that counts as an
 /// "active" timelock — ~24 h at ~5 s/ledger. `disable_veto_power` refuses to
@@ -290,6 +248,12 @@ pub enum ProposalAction {
     /// for a given token, for a staged mainnet rollout (0 = uncapped).
     /// Tuple: (token, cap).
     UpdateTokenVolumeCap(Address, i128),
+    /// Issue #1444: replace `target`'s WASM with the given hash, then run
+    /// its `migrate`, in the same execution. `target` may be any ILN
+    /// contract whose upgrade authority is this governance contract, or
+    /// this governance contract itself (self-upgrade; see ADR-015).
+    /// Subject to `MIN_UPGRADE_EXECUTION_DELAY_LEDGERS`.
+    UpgradeContract(Address, BytesN<32>),
 }
 
 /// Issue #532: mirrors `invoice_liquidity::oracle_registry::OracleFeedType`.
@@ -363,7 +327,7 @@ pub struct BalanceCheckpoint {
 // ================================================================
 
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GovernanceProposal {
     pub id: u64,
     pub proposer: Address,
@@ -407,6 +371,18 @@ pub struct VoteCast {
     pub weight: i128,
 }
 
+/// Issue #1448: on-chain event for [`VoteCast`]. Topics `("vote_cast", proposal_id, voter)`, data
+/// the `VoteCast` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["vote_cast"], data_format = "single-value")]
+pub struct VoteCastEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub voter: Address,
+    pub data: VoteCast,
+}
+
 /// Issue #64
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -415,11 +391,33 @@ pub struct VotesDelegated {
     pub delegate: Address,
 }
 
+/// Issue #1448: on-chain event for [`VotesDelegated`]. Topics `("votes_delegated", delegator, delegate)`, data
+/// the `VotesDelegated` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["votes_delegated"], data_format = "single-value")]
+pub struct VotesDelegatedEvent {
+    #[topic]
+    pub delegator: Address,
+    #[topic]
+    pub delegate: Address,
+    pub data: VotesDelegated,
+}
+
 /// Issue #64
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct VotesUndelegated {
     pub delegator: Address,
+}
+
+/// Issue #1448: on-chain event for [`VotesUndelegated`]. Topics `("votes_undelegated", delegator)`, data
+/// the `VotesUndelegated` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["votes_undelegated"], data_format = "single-value")]
+pub struct VotesUndelegatedEvent {
+    #[topic]
+    pub delegator: Address,
+    pub data: VotesUndelegated,
 }
 
 /// Issue #980: emitted when a passed proposal is scheduled into the timelock.
@@ -431,6 +429,16 @@ pub struct TimelockScheduled {
     pub execution_delay: u32,
 }
 
+/// Issue #1448: on-chain event for [`TimelockScheduled`]. Topics `("timelock_scheduled", proposal_id)`, data
+/// the `TimelockScheduled` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["timelock_scheduled"], data_format = "single-value")]
+pub struct TimelockScheduledEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: TimelockScheduled,
+}
+
 /// Issue #980: emitted when a timelocked proposal is executed.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -438,6 +446,16 @@ pub struct TimelockExecuted {
     pub proposal_id: u64,
     pub eta_ledger: u32,
     pub execution_ledger: u32,
+}
+
+/// Issue #1448: on-chain event for [`TimelockExecuted`]. Topics `("timelock_executed", proposal_id)`, data
+/// the `TimelockExecuted` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["timelock_executed"], data_format = "single-value")]
+pub struct TimelockExecutedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: TimelockExecuted,
 }
 
 #[contracttype]
@@ -450,6 +468,16 @@ pub struct ProposalExecuted {
     pub votes_against: i128,
 }
 
+/// Issue #1448: on-chain event for [`ProposalExecuted`]. Topics `("proposal_executed", proposal_id)`, data
+/// the `ProposalExecuted` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_executed"], data_format = "single-value")]
+pub struct ProposalExecutedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: ProposalExecuted,
+}
+
 /// Issue #531: emitted when a proposal's cross-contract execution call
 /// fails. The proposal remains `Passed` (not `Executed`) so a subsequent
 /// `execute_proposal` call can retry it.
@@ -458,6 +486,16 @@ pub struct ProposalExecuted {
 pub struct ProposalExecutionFailed {
     pub proposal_id: u64,
     pub action_type: ProposalAction,
+}
+
+/// Issue #1448: on-chain event for [`ProposalExecutionFailed`]. Topics `("proposal_execution_failed", proposal_id)`, data
+/// the `ProposalExecutionFailed` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_execution_failed"], data_format = "single-value")]
+pub struct ProposalExecutionFailedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: ProposalExecutionFailed,
 }
 
 /// Issue #1007: why a proposal transitioned `Active -> Rejected`.
@@ -496,6 +534,18 @@ pub struct ProposalVetoed {
     pub reason_hash: BytesN<32>,
 }
 
+/// Issue #1448: on-chain event for [`ProposalVetoed`]. Topics `("proposal_vetoed", proposal_id, admin)`, data
+/// the `ProposalVetoed` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_vetoed"], data_format = "single-value")]
+pub struct ProposalVetoedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub admin: Address,
+    pub data: ProposalVetoed,
+}
+
 /// Emitted when a new governance proposal is created.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -507,6 +557,18 @@ pub struct ProposalCreated {
     pub voting_end: u64,
 }
 
+/// Issue #1448: on-chain event for [`ProposalCreated`]. Topics `("proposal_created", proposal_id, proposer)`, data
+/// the `ProposalCreated` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_created"], data_format = "single-value")]
+pub struct ProposalCreatedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub proposer: Address,
+    pub data: ProposalCreated,
+}
+
 /// Emitted once, when the contract is initialised (Issue #538).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -514,6 +576,16 @@ pub struct GovernanceInitialized {
     pub iln_contract: Address,
     pub gov_token: Address,
     pub admin: Address,
+}
+
+/// Issue #1448: on-chain event for [`GovernanceInitialized`]. Topics `("initialized", admin)`, data
+/// the `GovernanceInitialized` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["initialized"], data_format = "single-value")]
+pub struct GovernanceInitializedEvent {
+    #[topic]
+    pub admin: Address,
+    pub data: GovernanceInitialized,
 }
 
 /// Emitted whenever a governance-controlled numeric parameter changes
@@ -526,11 +598,29 @@ pub struct GovernanceParameterUpdated {
     pub new_value: i128,
 }
 
+/// Issue #1448: on-chain event for [`GovernanceParameterUpdated`]. Topics `("parameter_updated", param_name)`, data
+/// the `GovernanceParameterUpdated` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["parameter_updated"], data_format = "single-value")]
+pub struct GovernanceParameterUpdatedEvent {
+    #[topic]
+    pub param_name: Symbol,
+    pub data: GovernanceParameterUpdated,
+}
+
 /// Emitted when admin veto power is permanently disabled (Issue #68 / #538).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct VetoPowerDisabled {
     pub disabled_by: Address,
+}
+
+/// Issue #1448: on-chain event for [`VetoPowerDisabled`]. Topics `("veto_power_disabled")`, data
+/// the `VetoPowerDisabled` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["veto_power_disabled"], data_format = "single-value")]
+pub struct VetoPowerDisabledEvent {
+    pub data: VetoPowerDisabled,
 }
 
 /// Issue #990: permanent on-chain audit record of veto-power disablement.
@@ -551,6 +641,15 @@ pub struct VetoDisableRecorded {
     pub authorized_by: Address,
     pub disabled_at_ledger: u32,
     pub reason_hash: BytesN<32>,
+}
+
+/// Issue #1448: on-chain event for [`VetoDisableRecorded`]. Topics
+/// `("veto_disable_recorded", iln_contract)`.
+#[contractevent(topics = ["veto_disable_recorded"], data_format = "single-value")]
+pub struct VetoDisableRecordedEvent {
+    #[topic]
+    pub iln_contract: Address,
+    pub data: VetoDisableRecorded,
 }
 
 /// Issue #989: per-proposal veto lifecycle (`Uninitiated -> Pending -> Executed`).
@@ -628,6 +727,14 @@ pub struct VetoMultisigConfigured {
     pub threshold: u32,
 }
 
+/// Issue #1448: on-chain event for [`VetoMultisigConfigured`]. Topics `("veto_multisig_configured")`, data
+/// the `VetoMultisigConfigured` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["veto_multisig_configured"], data_format = "single-value")]
+pub struct VetoMultisigConfiguredEvent {
+    pub data: VetoMultisigConfigured,
+}
+
 /// Issue #814: emitted when a proposal deposit is escrowed at creation.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -637,6 +744,16 @@ pub struct ProposalDepositEscrowed {
     pub amount: i128,
 }
 
+/// Issue #1448: on-chain event for [`ProposalDepositEscrowed`]. Topics `("proposal_deposit_escrowed", proposal_id)`, data
+/// the `ProposalDepositEscrowed` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_deposit_escrowed"], data_format = "single-value")]
+pub struct ProposalDepositEscrowedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: ProposalDepositEscrowed,
+}
+
 /// Issue #814: emitted when a proposal deposit is refunded (Passed/Executed).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -644,6 +761,16 @@ pub struct ProposalDepositRefunded {
     pub proposal_id: u64,
     pub proposer: Address,
     pub amount: i128,
+}
+
+/// Issue #1448: on-chain event for [`ProposalDepositRefunded`]. Topics `("proposal_deposit_refunded", proposal_id)`, data
+/// the `ProposalDepositRefunded` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_deposit_refunded"], data_format = "single-value")]
+pub struct ProposalDepositRefundedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: ProposalDepositRefunded,
 }
 
 /// Issue #814: emitted when a proposal deposit is forfeited (Rejected/
@@ -659,6 +786,16 @@ pub struct ProposalDepositForfeited {
     pub sink: Option<Address>,
 }
 
+/// Issue #1448: on-chain event for [`ProposalDepositForfeited`]. Topics `("proposal_deposit_forfeited", proposal_id)`, data
+/// the `ProposalDepositForfeited` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["proposal_deposit_forfeited"], data_format = "single-value")]
+pub struct ProposalDepositForfeitedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: ProposalDepositForfeited,
+}
+
 /// Issue #642: emitted each time a configured veto signer approves a
 /// pending veto that has not yet reached threshold.
 #[contracttype]
@@ -668,6 +805,18 @@ pub struct VetoApproved {
     pub signer: Address,
     pub approvals: u32,
     pub threshold: u32,
+}
+
+/// Issue #1448: on-chain event for [`VetoApproved`]. Topics `("veto_approved", proposal_id, signer)`, data
+/// the `VetoApproved` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["veto_approved"], data_format = "single-value")]
+pub struct VetoApprovedEvent {
+    #[topic]
+    pub proposal_id: u64,
+    #[topic]
+    pub signer: Address,
+    pub data: VetoApproved,
 }
 
 /// Issue #984: emitted when governance execution is paused.
@@ -758,6 +907,8 @@ pub enum StorageKey {
     /// Issue #814: `true` once a proposal's deposit has been settled
     /// (refunded or forfeited) — guards against double-refund.
     ProposalDepositSettled(u64),
+    /// Issue #1444: storage schema version (see `CURRENT_STORAGE_VERSION`).
+    StorageVersion,
     /// #1000: `(action kind) -> (created_at, proposal id)` of the most
     /// recently created proposal of that kind that has executed. One entry
     /// per action kind, so state stays bounded.
@@ -805,6 +956,105 @@ pub enum StorageKey {
 // ================================================================
 // Contract
 // ================================================================
+
+/// Issue #1444: this contract's WASM was replaced by an executed
+/// `UpgradeContract(self, ..)` proposal. Takes effect after the executing
+/// invocation completes.
+#[contractevent(topics = ["upgraded"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub authority: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub storage_version: u32,
+}
+
+/// Issue #1448: delegation depth cap changed. Topics
+/// `("max_delegation_depth_updated")`, data `(old_value, new_value)`,
+/// matching the pre-`#[contractevent]` tuple.
+#[contractevent(topics = ["max_delegation_depth_updated"], data_format = "vec")]
+pub struct MaxDelegationDepthUpdated {
+    pub old_value: u32,
+    pub new_value: u32,
+}
+
+/// Issue #1444: `migrate` moved storage to a newer schema version.
+#[contractevent(topics = ["migrated"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMigrated {
+    pub from_version: u32,
+    pub to_version: u32,
+}
+
+const MAX_PATH_HOPS: u32 = 32; // hard ceiling, whatever the config says
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PathStatus {
+    Terminal,    // reached an address that delegates to nobody
+    Cycle,       // last entry in `visited` is the repeated address
+    MissingEdge, // the starting address has no delegation
+    DepthLimit,  // more edges exist beyond the configured depth
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegationPath {
+    pub visited: Vec<Address>,
+    pub status: PathStatus,
+}
+
+/// Issue #1448: published under the `"insurance_pool_updated"` topic.
+#[contractevent(topics = ["insurance_pool_updated"], data_format = "vec")]
+pub struct InsurancePoolUpdated {
+    pub old_pool: Option<Address>,
+    pub new_pool: Address,
+}
+
+/// Issue #1448: on-chain event for [`GovernancePaused`], published under the
+/// `"governance_paused"` topic.
+#[contractevent(topics = ["governance_paused"], data_format = "single-value")]
+pub struct GovernancePausedEvent {
+    #[topic]
+    pub admin: Address,
+    pub data: GovernancePaused,
+}
+
+/// Issue #1448: on-chain event for [`GovernanceUnpaused`], published under the
+/// `"governance_unpaused"` topic.
+#[contractevent(topics = ["governance_unpaused"], data_format = "single-value")]
+pub struct GovernanceUnpausedEvent {
+    #[topic]
+    pub admin: Address,
+    pub data: GovernanceUnpaused,
+}
+
+/// Issue #1448: on-chain event for [`VetoStateTransition`], published under the
+/// `"veto_state_transition"` topic.
+#[contractevent(topics = ["veto_state_transition"], data_format = "single-value")]
+pub struct VetoStateTransitionEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: VetoStateTransition,
+}
+
+/// Issue #1448: on-chain event for [`TimelockPolicyUpdated`], published under the
+/// `"timelock_policy_updated"` topic.
+#[contractevent(topics = ["timelock_policy_updated"], data_format = "single-value")]
+pub struct TimelockPolicyUpdatedEvent {
+    #[topic]
+    pub version: u32,
+    pub data: TimelockPolicyUpdated,
+}
+
+/// Issue #1448: on-chain event for [`ProposalRejectedEvent`], published under the
+/// `"proposal_rejected"` topic.
+#[contractevent(topics = ["proposal_rejected"], data_format = "single-value")]
+pub struct ProposalRejectedContractEvent {
+    #[topic]
+    pub proposal_id: u64,
+    pub data: ProposalRejectedEvent,
+}
 
 #[contract]
 pub struct GovContract;
@@ -901,15 +1151,52 @@ impl GovContract {
             ProposalAction::UpdateReputationBonusParams(..) => 16,
             ProposalAction::UpdateMaxInvoiceAmount(_) => 17,
             ProposalAction::UpdateTokenVolumeCap(..) => 18,
+            ProposalAction::UpgradeContract(..) => 19,
         }
+    }
+
+    /// Follow the delegation chain from `delegator`, reporting why it stopped.
+    ///
+    /// Access: Anyone
+    pub fn get_delegation_path(env: Env, delegator: Address) -> DelegationPath {
+        // Use the same value your internal traversal uses
+        let max = Self::get_max_delegation_depth(env.clone()).min(MAX_PATH_HOPS);
+        let mut visited = Vec::new(&env);
+        visited.push_back(delegator.clone());
+        let mut current = delegator;
+        let mut hops = 0u32;
+
+        let status = loop {
+            // Use your actual forward-delegation key and storage type
+            let next: Option<Address> = env
+                .storage()
+                .persistent()
+                .get(&StorageKey::Delegation(current.clone()));
+
+            let Some(next) = next else {
+                break if hops == 0 { PathStatus::MissingEdge } else { PathStatus::Terminal };
+            };
+            if visited.contains(&next) {
+                visited.push_back(next);
+                break PathStatus::Cycle;
+            }
+            if hops == max {
+                break PathStatus::DepthLimit;
+            }
+            visited.push_back(next.clone());
+            current = next;
+            hops += 1;
+        };
+
+        DelegationPath { visited, status }
     }
 
     // ── Initialise ────────────────────────────────────────────────
 
-    /// `initialize` contract entry point.
-///
-/// Access: Anyone
-pub fn initialize(
+    /// Issue #1447: one-time initialization, run atomically with deployment,
+    /// so no front-runner can pick the ILN/distribution/reputation addresses,
+    /// the governance token or the admin before the deployer does.
+    pub fn __constructor(
         env: Env,
         iln_contract: Address,
         distribution_contract: Address,
@@ -918,63 +1205,55 @@ pub fn initialize(
         admin: Address,
         gov_token_total_supply: i128,
     ) -> Result<(), GovernanceError> {
-        if env.storage().instance().has(&StorageKey::IlnContract) {
-            return Err(GovernanceError::AlreadyInitialized);
-        }
-        env.storage()
-            .instance()
-            .set(&StorageKey::IlnContract, &iln_contract);
-        env.storage()
-            .instance()
-            .set(&StorageKey::DistributionContract, &distribution_contract);
-        env.storage().instance().set(
-            &StorageKey::ReputationBonusContract,
-            &reputation_bonus_contract,
-        );
-        env.storage()
-            .instance()
-            .set(&StorageKey::GovToken, &gov_token);
-        env.storage().instance().set(&StorageKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&StorageKey::VetoPowerEnabled, &true);
-        env.storage().instance().set(
-            &StorageKey::TimelockPolicyVersion,
-            &INITIAL_TIMELOCK_POLICY_VERSION,
-        );
-        env.storage()
-            .instance()
-            .set(&StorageKey::MinQuorumBps, &DEFAULT_MIN_QUORUM_BPS);
-        env.storage().instance().set(
-            &StorageKey::MaxDelegationDepth,
-            &DEFAULT_MAX_DELEGATION_DEPTH,
-        );
-        env.storage()
-            .instance()
-            .set(&StorageKey::ProposalCount, &0_u64);
-        // Issue #622: total_supply used to be a caller-supplied argument to
-        // execute_proposal, letting any caller inflate or deflate it to
-        // manipulate quorum. soroban-sdk 21.x's token::Client has no
-        // total_supply() query (SEP-41's TokenInterface/StellarAssetInterface
-        // don't expose one), so a live on-chain read isn't available here —
-        // instead this value is seeded at initialize time and can only be
-        // updated afterwards via set_gov_token_total_supply, which requires
-        // the same iln_contract authorization as set_min_quorum_bps /
-        // set_min_proposal_balance. It is no longer settable by whoever
-        // happens to call execute_proposal.
-        env.storage()
-            .instance()
-            .set(&StorageKey::GovTokenTotalSupply, &gov_token_total_supply);
+        Self::init_state(
+            &env,
+            iln_contract,
+            distribution_contract,
+            reputation_bonus_contract,
+            gov_token,
+            admin,
+            gov_token_total_supply,
+        )
+    }
 
-        env.events().publish(
-            (Symbol::new(&env, "initialized"), admin.clone()),
-            GovernanceInitialized {
-                iln_contract,
-                gov_token,
-                admin,
-            },
-        );
-        Ok(())
+    // ── Issue #1444: governed upgrade path (ADR-015) ──────────────
+
+    /// Storage schema version of this instance. Instances created before
+    /// Issue #1444 have no version key and report 1.
+    pub fn get_storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// Move storage forward to `CURRENT_STORAGE_VERSION` of the running
+    /// code. Idempotent and argument-free, so it is safe for anyone to
+    /// call: it can only apply the migration that token holders approved by
+    /// passing the upgrade. Needed because a self-upgrade cannot call into
+    /// its own new code within the executing proposal.
+    pub fn migrate(env: Env) -> u32 {
+        let from_version = Self::get_storage_version(env.clone());
+        if from_version >= CURRENT_STORAGE_VERSION {
+            return from_version;
+        }
+        // Add per-version migration steps here as the schema evolves.
+        env.storage()
+            .instance()
+            .set(&StorageKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        StorageMigrated {
+            from_version,
+            to_version: CURRENT_STORAGE_VERSION,
+        }
+        .publish(&env);
+        CURRENT_STORAGE_VERSION
+    }
+
+    /// The address allowed to upgrade this contract: itself. There is no
+    /// `upgrade` entry point; the only path is an executed, timelocked
+    /// `UpgradeContract(self, hash)` proposal.
+    pub fn get_upgrade_authority(env: Env) -> Address {
+        env.current_contract_address()
     }
 
 /// Returns the configured minimum quorum in bps (e.g. 1000 = 10%).
@@ -1014,10 +1293,11 @@ pub fn set_max_delegation_depth(env: Env, max_depth: u32) -> Result<(), Governan
         env.storage()
             .instance()
             .set(&StorageKey::MaxDelegationDepth, &max_depth);
-        env.events().publish(
-            (Symbol::new(&env, "max_delegation_depth_updated"),),
-            (old_value, max_depth),
-        );
+        MaxDelegationDepthUpdated {
+            old_value,
+            new_value: max_depth,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1058,14 +1338,15 @@ pub fn set_gov_token_total_supply(env: Env, total_supply: i128) -> Result<(), Go
             .set(&StorageKey::GovTokenTotalSupply, &total_supply);
 
         let pn = Symbol::new(&env, "gov_token_total_supply");
-        env.events().publish(
-            (Symbol::new(&env, "parameter_updated"), pn.clone()),
-            GovernanceParameterUpdated {
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value: total_supply,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1092,10 +1373,8 @@ pub fn set_gov_token_total_supply(env: Env, total_supply: i128) -> Result<(), Go
             .instance()
             .set(&StorageKey::InsurancePoolContract, &pool);
 
-        env.events().publish(
-            (Symbol::new(&env, "insurance_pool_updated"),),
-            (old_value, pool),
-        );
+        InsurancePoolUpdated { old_pool: old_value, new_pool: pool }
+.publish(&env);
         Ok(())
     }
 
@@ -1138,14 +1417,15 @@ pub fn set_min_quorum_bps(env: Env, min_quorum_bps: u32) -> Result<(), Governanc
             .set(&StorageKey::MinQuorumBps, &min_quorum_bps);
 
         let pn = Symbol::new(&env, "min_quorum_bps");
-        env.events().publish(
-            (Symbol::new(&env, "parameter_updated"), pn.clone()),
-            GovernanceParameterUpdated {
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
                 param_name: pn,
                 old_value: old_value as i128,
                 new_value: min_quorum_bps as i128,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1290,26 +1570,29 @@ pub fn create_proposal(
             env.storage()
                 .persistent()
                 .set(&StorageKey::ProposalDeposit(id), &deposit);
-            env.events().publish(
-                (Symbol::new(&env, "proposal_deposit_escrowed"), id),
-                ProposalDepositEscrowed {
+            ProposalDepositEscrowedEvent {
+                proposal_id: id,
+                data: ProposalDepositEscrowed {
                     proposal_id: id,
                     proposer: proposer.clone(),
                     amount: deposit,
                 },
-            );
+            }
+            .publish(&env);
         }
 
-        env.events().publish(
-            (Symbol::new(&env, "proposal_created"), id, proposer.clone()),
-            ProposalCreated {
+        ProposalCreatedEvent {
+            proposal_id: id,
+            proposer: proposer.clone(),
+            data: ProposalCreated {
                 proposal_id: id,
                 proposer,
                 action_type,
                 proposed_value,
                 voting_end,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(id)
     }
@@ -1407,14 +1690,15 @@ pub fn set_min_proposal_deposit(env: Env, amount: i128) -> Result<(), Governance
             .set(&StorageKey::MinProposalDeposit, &amount);
 
         let pn = Symbol::new(&env, "min_proposal_deposit");
-        env.events().publish(
-            (Symbol::new(&env, "parameter_updated"), pn.clone()),
-            GovernanceParameterUpdated {
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value: amount,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1615,14 +1899,15 @@ pub fn get_proposal_created_ledger(env: Env, proposal_id: u64) -> Option<u32> {
         let token = TokenClient::new(env, &token_addr);
         let this = env.current_contract_address();
         token.transfer(&this, proposer, &amount);
-        env.events().publish(
-            (Symbol::new(env, "proposal_deposit_refunded"), proposal_id),
-            ProposalDepositRefunded {
+        ProposalDepositRefundedEvent {
+            proposal_id: proposal_id,
+            data: ProposalDepositRefunded {
                 proposal_id,
                 proposer: proposer.clone(),
                 amount,
             },
-        );
+        }
+        .publish(env);
         Ok(true)
     }
 
@@ -1670,15 +1955,16 @@ pub fn get_proposal_created_ledger(env: Env, proposal_id: u64) -> Option<u32> {
             let this = env.current_contract_address();
             token.transfer(&this, &dest, &amount);
         }
-        env.events().publish(
-            (Symbol::new(env, "proposal_deposit_forfeited"), proposal_id),
-            ProposalDepositForfeited {
+        ProposalDepositForfeitedEvent {
+            proposal_id: proposal_id,
+            data: ProposalDepositForfeited {
                 proposal_id,
                 proposer: proposer.clone(),
                 amount,
                 sink,
             },
-        );
+        }
+        .publish(env);
         Ok(true)
     }
 
@@ -1721,14 +2007,15 @@ pub fn set_quadratic_voting_enabled(env: Env, enabled: bool) -> Result<(), Gover
             .set(&StorageKey::QuadraticVotingEnabled, &enabled);
 
         let pn = Symbol::new(&env, "quadratic_voting_enabled");
-        env.events().publish(
-            (Symbol::new(&env, "parameter_updated"), pn.clone()),
-            GovernanceParameterUpdated {
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
                 param_name: pn,
                 old_value: old_value as i128,
                 new_value: enabled as i128,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1807,14 +2094,15 @@ pub fn set_min_proposal_balance(env: Env, min_balance: i128) -> Result<(), Gover
             .set(&StorageKey::MinProposalBalance, &min_balance);
 
         let pn = Symbol::new(&env, "min_proposal_balance");
-        env.events().publish(
-            (Symbol::new(&env, "parameter_updated"), pn.clone()),
-            GovernanceParameterUpdated {
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value: min_balance,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1912,17 +2200,15 @@ pub fn delegate_votes(
         // ── Add weight to new terminal ────────────────────────────
         Self::adjust_delegated_to_me(&env, &terminal, proven_balance);
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "votes_delegated"),
-                delegator.clone(),
-                delegate.clone(),
-            ),
-            VotesDelegated {
+        VotesDelegatedEvent {
+            delegator: delegator.clone(),
+            delegate: delegate.clone(),
+            data: VotesDelegated {
                 delegator,
                 delegate,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1958,10 +2244,11 @@ pub fn undelegate_votes(env: Env, delegator: Address) -> Result<(), GovernanceEr
                 .remove(&StorageKey::Delegation(delegator.clone()));
         }
 
-        env.events().publish(
-            (Symbol::new(&env, "votes_undelegated"), delegator.clone()),
-            VotesUndelegated { delegator },
-        );
+        VotesUndelegatedEvent {
+            delegator: delegator.clone(),
+            data: VotesUndelegated { delegator },
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2115,15 +2402,17 @@ pub fn cast_vote(
             .persistent()
             .set(&StorageKey::Proposal(proposal_id), &proposal);
 
-        env.events().publish(
-            (Symbol::new(&env, "vote_cast"), proposal_id, voter.clone()),
-            VoteCast {
+        VoteCastEvent {
+            proposal_id: proposal_id,
+            voter: voter.clone(),
+            data: VoteCast {
                 proposal_id,
                 voter,
                 support,
                 weight,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2197,14 +2486,15 @@ pub fn set_execution_delay(
         }
 
         let pn = Symbol::new(&env, "execution_delay");
-        env.events().publish(
-            (Symbol::new(&env, "parameter_updated"), pn.clone()),
-            GovernanceParameterUpdated {
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
                 param_name: pn,
                 old_value: old_value as i128,
                 new_value: delay as i128,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -2230,16 +2520,33 @@ pub fn set_execution_delay(
             .get(&StorageKey::ProposalTimelockPolicy(proposal_id))
     }
 
+    /// Issue #978: execution delay captured for a proposal at creation time.
+    ///
+    /// Read from its #982 timelock policy; proposals created before #982 have
+    /// no snapshot and report the current delay.
+    ///
+    /// Access: Anyone
+    pub fn get_proposal_execution_delay(
+        env: Env,
+        proposal_id: u64,
+    ) -> Result<u32, GovernanceError> {
+        Self::load_proposal(&env, proposal_id)?;
+        Ok(Self::get_proposal_timelock_policy(env.clone(), proposal_id)
+            .map(|p| p.created_delay)
+            .unwrap_or_else(|| Self::execution_delay(&env)))
+    }
+
     /// Issue #984: Emergency pause for governance proposal execution.
     /// Callable by the stored admin. Pausing only blocks `execute_proposal`;
     /// it cannot shorten or skip a timelock.
     pub fn pause(env: Env, admin: Address) -> Result<(), GovernanceError> {
         Self::require_stored_admin(&env, &admin)?;
         env.storage().instance().set(&StorageKey::Paused, &true);
-        env.events().publish(
-            (Symbol::new(&env, "governance_paused"), admin.clone()),
-            GovernancePaused { admin },
-        );
+        GovernancePausedEvent {
+admin: admin.clone(),
+data: GovernancePaused { admin },
+}
+.publish(&env);
         Ok(())
     }
 
@@ -2247,10 +2554,11 @@ pub fn set_execution_delay(
     pub fn unpause(env: Env, admin: Address) -> Result<(), GovernanceError> {
         Self::require_stored_admin(&env, &admin)?;
         env.storage().instance().set(&StorageKey::Paused, &false);
-        env.events().publish(
-            (Symbol::new(&env, "governance_unpaused"), admin.clone()),
-            GovernanceUnpaused { admin },
-        );
+        GovernanceUnpausedEvent {
+admin: admin.clone(),
+data: GovernanceUnpaused { admin },
+}
+.publish(&env);
         Ok(())
     }
 
@@ -2421,7 +2729,11 @@ pub fn set_execution_delay(
                     Self::veto_enabled(&env),
                 ),
             };
-            let applied_delay = created_delay.max(current_delay);
+            let mut applied_delay = created_delay.max(current_delay);
+            // Issue #1444: upgrades always get at least the upgrade timelock.
+            if Self::is_upgrade_action(&proposal.action_type) {
+                applied_delay = applied_delay.max(MIN_UPGRADE_EXECUTION_DELAY_LEDGERS);
+            }
             // #995: never saturate — a clamped eta would silently shorten the
             // timelock. Overflow aborts the Passed transition instead.
             let calculated_eta = current_ledger
@@ -2453,6 +2765,18 @@ pub fn set_execution_delay(
             }
             proposal.eta_ledger = calculated_eta;
             Self::transition_status(&env, &mut proposal, ProposalStatus::Passed)?;
+
+            // Issue #980: emit auditable timelock schedule event.
+            TimelockScheduledEvent {
+                proposal_id,
+                data: TimelockScheduled {
+                    proposal_id,
+                    eta_ledger: proposal.eta_ledger,
+                    execution_delay: applied_delay,
+                },
+            }
+            .publish(&env);
+
             // Issue #814: passed — refund the deposit (idempotent, so the
             // later Passed -> Executed call does not double-pay).
             Self::refund_proposal_deposit(&env, proposal_id, &proposal.proposer)?;
@@ -2461,7 +2785,9 @@ pub fn set_execution_delay(
 
         if proposal.status == ProposalStatus::Passed {
             let current_ledger = env.ledger().sequence();
-            if current_ledger < Self::effective_eta_ledger(&env, proposal_id, &proposal) {
+            // Issue #979: strictly after the eta, so a zero-delay proposal can
+            // never pass and execute in the same ledger.
+            if current_ledger <= Self::effective_eta_ledger(&env, proposal_id, &proposal) {
                 return Err(GovernanceError::TimelockNotExpired);
             }
 
@@ -2620,16 +2946,20 @@ pub fn set_execution_delay(
                         vec![&env, token.into_val(&env), cap.into_val(&env)];
                     Self::invoke_and_check(&env, &iln_contract, "set_token_volume_cap", args)
                 }
+                ProposalAction::UpgradeContract(target, new_wasm_hash) => {
+                    Self::execute_upgrade(&env, &target, new_wasm_hash)
+                }
             };
 
             if !succeeded {
-                env.events().publish(
-                    (Symbol::new(&env, "proposal_execution_failed"), proposal_id),
-                    ProposalExecutionFailed {
+                ProposalExecutionFailedEvent {
+                    proposal_id: proposal_id,
+                    data: ProposalExecutionFailed {
                         proposal_id,
                         action_type: proposal.action_type,
                     },
-                );
+                }
+                .publish(&env);
                 // Proposal storage is untouched here — it remains `Passed` with
                 // its original `eta_ledger`, so calling `execute_proposal` again
                 // retries the same cross-contract call (Issue #531 retry mechanism).
@@ -2662,25 +2992,27 @@ pub fn set_execution_delay(
             Self::refund_proposal_deposit(&env, proposal_id, &proposal.proposer)?;
 
             // Issue #980: emit auditable timelock execution event.
-            env.events().publish(
-                (Symbol::new(&env, "timelock_executed"), proposal_id),
-                TimelockExecuted {
+            TimelockExecutedEvent {
+                proposal_id: proposal_id,
+                data: TimelockExecuted {
                     proposal_id,
                     eta_ledger: proposal.eta_ledger,
                     execution_ledger: current_ledger,
                 },
-            );
+            }
+            .publish(&env);
 
-            env.events().publish(
-                (Symbol::new(&env, "proposal_executed"), proposal_id),
-                ProposalExecuted {
+            ProposalExecutedEvent {
+                proposal_id: proposal_id,
+                data: ProposalExecuted {
                     proposal_id,
                     action_type: proposal.action_type,
                     proposed_value: proposal.proposed_value,
                     votes_for: proposal.votes_for,
                     votes_against: proposal.votes_against,
                 },
-            );
+            }
+            .publish(&env);
 
             return Ok(());
         }
@@ -2743,10 +3075,10 @@ pub fn configure_veto_multisig(
             .instance()
             .set(&StorageKey::VetoThreshold, &threshold);
 
-        env.events().publish(
-            (Symbol::new(&env, "veto_multisig_configured"),),
-            VetoMultisigConfigured { signers, threshold },
-        );
+        VetoMultisigConfiguredEvent {
+            data: VetoMultisigConfigured { signers, threshold },
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2957,30 +3289,29 @@ pub fn veto_proposal(
             };
             env.storage().instance().set(&veto_state_key, &next_state);
 
-            env.events().publish(
-                (Symbol::new(&env, "veto_state_transition"), proposal_id),
-                VetoStateTransition {
+            VetoStateTransitionEvent {
+proposal_id: proposal_id,
+data: VetoStateTransition {
                     proposal_id,
                     previous_status: prev_status,
                     new_status: VetoStatus::Pending,
                     approvals_count: approvals.len(),
                     threshold,
                 },
-            );
+}
+.publish(&env);
 
-            env.events().publish(
-                (
-                    Symbol::new(&env, "veto_approved"),
-                    proposal_id,
-                    signer.clone(),
-                ),
-                VetoApproved {
+            VetoApprovedEvent {
+                proposal_id: proposal_id,
+                signer: signer.clone(),
+                data: VetoApproved {
                     proposal_id,
                     signer,
                     approvals: approvals.len(),
                     threshold,
                 },
-            );
+            }
+            .publish(&env);
             return Ok(());
         }
 
@@ -3003,33 +3334,32 @@ pub fn veto_proposal(
         };
         env.storage().instance().set(&veto_state_key, &next_state);
 
-        env.events().publish(
-            (Symbol::new(&env, "veto_state_transition"), proposal_id),
-            VetoStateTransition {
+        VetoStateTransitionEvent {
+proposal_id: proposal_id,
+data: VetoStateTransition {
                 proposal_id,
                 previous_status: prev_status,
                 new_status: VetoStatus::Executed,
                 approvals_count: approvals.len(),
                 threshold,
             },
-        );
+}
+.publish(&env);
 
         // Issue #814: vetoed spam is forfeited like a rejection (documented
         // in governance-security-summary.md).
         Self::forfeit_proposal_deposit(&env, proposal_id, &proposal.proposer)?;
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "proposal_vetoed"),
-                proposal_id,
-                signer.clone(),
-            ),
-            ProposalVetoed {
+        ProposalVetoedEvent {
+            proposal_id: proposal_id,
+            admin: signer.clone(),
+            data: ProposalVetoed {
                 proposal_id,
                 admin: signer,
                 reason_hash,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -3143,21 +3473,22 @@ pub fn veto_proposal(
             .instance()
             .set(&StorageKey::VetoDisableRecord, &record);
 
-        env.events().publish(
-            (Symbol::new(env, "veto_power_disabled"),),
-            VetoPowerDisabled {
+        VetoPowerDisabledEvent {
+            data: VetoPowerDisabled {
                 disabled_by: iln_contract.clone(),
             },
-        );
+        }
+        .publish(env);
 
-        env.events().publish(
-            (Symbol::new(env, "veto_disable_recorded"), iln_contract),
-            VetoDisableRecorded {
+        VetoDisableRecordedEvent {
+            iln_contract,
+            data: VetoDisableRecorded {
                 authorized_by: record.authorized_by,
                 disabled_at_ledger: record.disabled_at_ledger,
                 reason_hash,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -3275,14 +3606,15 @@ pub fn has_voted(env: Env, voter: Address, proposal_id: u64) -> bool {
         env.storage()
             .instance()
             .set(&StorageKey::TimelockPolicyVersion, &version);
-        env.events().publish(
-            (Symbol::new(env, "timelock_policy_updated"), version),
-            TimelockPolicyUpdated {
+        TimelockPolicyUpdatedEvent {
+version: version,
+data: TimelockPolicyUpdated {
                 version,
                 execution_delay: Self::execution_delay(env),
                 veto_enabled: Self::veto_enabled(env),
             },
-        );
+}
+.publish(env);
     }
 
     /// Issue #982: the ledger a `Passed` proposal may execute at.
@@ -3318,6 +3650,57 @@ pub fn has_voted(env: Env, voter: Address, proposal_id: u64) -> bool {
     /// proposal `Executed`. Uses `try_invoke_contract` so a callee panic or
     /// returned error surfaces here rather than aborting the whole
     /// `execute_proposal` transaction.
+    fn is_upgrade_action(action: &ProposalAction) -> bool {
+        matches!(
+            action,
+            ProposalAction::Upgrade(_) | ProposalAction::UpgradeContract(_, _)
+        )
+    }
+
+    /// Issue #1444: perform an `UpgradeContract` action.
+    ///
+    /// For another contract: call its `upgrade` (it checks that this
+    /// contract is its upgrade authority) and then its `migrate`, so the new
+    /// code never runs on an un-migrated schema. The host applies the new
+    /// WASM as soon as `upgrade` returns, so `migrate` already runs the new
+    /// code. If either call fails the whole execution fails and the proposal
+    /// stays `Passed` for a retry.
+    ///
+    /// For this contract: swap the WASM directly (a contract cannot
+    /// re-enter itself). The rest of this execution, including marking the
+    /// proposal `Executed`, still runs the old code; the new code applies
+    /// from the next invocation, and its `migrate` is then callable by
+    /// anyone.
+    fn execute_upgrade(env: &Env, target: &Address, new_wasm_hash: BytesN<32>) -> bool {
+        let this = env.current_contract_address();
+        if *target == this {
+            ContractUpgraded {
+                authority: this,
+                new_wasm_hash: new_wasm_hash.clone(),
+                storage_version: Self::get_storage_version(env.clone()),
+            }
+            .publish(env);
+            env.deployer()
+                .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+            return true;
+        }
+        let upgraded = Self::invoke_and_check(
+            env,
+            target,
+            "upgrade",
+            vec![env, new_wasm_hash.into_val(env)],
+        );
+        if !upgraded {
+            return false;
+        }
+        let migrated = env.try_invoke_contract::<u32, soroban_sdk::Error>(
+            target,
+            &Symbol::new(env, "migrate"),
+            vec![env],
+        );
+        matches!(migrated, Ok(Ok(_)))
+    }
+
     fn invoke_and_check(
         env: &Env,
         contract: &Address,
@@ -3361,16 +3744,17 @@ pub fn has_voted(env: Env, voter: Address, proposal_id: u64) -> bool {
         Self::transition_status(env, proposal, ProposalStatus::Rejected)?;
         // Issue #814: rejected / expired without quorum — forfeit the deposit.
         Self::forfeit_proposal_deposit(env, proposal.id, &proposal.proposer)?;
-        env.events().publish(
-            (Symbol::new(env, "proposal_rejected"), proposal.id),
-            ProposalRejectedEvent {
+        ProposalRejectedContractEvent {
+proposal_id: proposal.id,
+data: ProposalRejectedEvent {
                 proposal_id: proposal.id,
                 reason,
                 votes_for: proposal.votes_for,
                 votes_against: proposal.votes_against,
                 quorum,
             },
-        );
+}
+.publish(env);
         Ok(())
     }
 
@@ -3604,8 +3988,113 @@ pub fn has_voted(env: Env, voter: Address, proposal_id: u64) -> bool {
     }
 }
 
+
+impl GovContract {
+    fn init_state(
+        env: &Env,
+        iln_contract: Address,
+        distribution_contract: Address,
+        reputation_bonus_contract: Address,
+        gov_token: Address,
+        admin: Address,
+        gov_token_total_supply: i128,
+    ) -> Result<(), GovernanceError> {
+        if env.storage().instance().has(&StorageKey::IlnContract) {
+            return Err(GovernanceError::AlreadyInitialized);
+        }
+        env.storage()
+            .instance()
+            .set(&StorageKey::IlnContract, &iln_contract);
+        env.storage()
+            .instance()
+            .set(&StorageKey::DistributionContract, &distribution_contract);
+        env.storage().instance().set(
+            &StorageKey::ReputationBonusContract,
+            &reputation_bonus_contract,
+        );
+        env.storage()
+            .instance()
+            .set(&StorageKey::GovToken, &gov_token);
+        env.storage().instance().set(&StorageKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&StorageKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        env.storage()
+            .instance()
+            .set(&StorageKey::VetoPowerEnabled, &true);
+        env.storage().instance().set(
+            &StorageKey::TimelockPolicyVersion,
+            &INITIAL_TIMELOCK_POLICY_VERSION,
+        );
+        env.storage()
+            .instance()
+            .set(&StorageKey::MinQuorumBps, &DEFAULT_MIN_QUORUM_BPS);
+        env.storage().instance().set(
+            &StorageKey::MaxDelegationDepth,
+            &DEFAULT_MAX_DELEGATION_DEPTH,
+        );
+        env.storage()
+            .instance()
+            .set(&StorageKey::ProposalCount, &0_u64);
+        // Issue #622: total_supply used to be a caller-supplied argument to
+        // execute_proposal, letting any caller inflate or deflate it to
+        // manipulate quorum. soroban-sdk 21.x's token::Client has no
+        // total_supply() query (SEP-41's TokenInterface/StellarAssetInterface
+        // don't expose one), so a live on-chain read isn't available here —
+        // instead this value is seeded at initialize time and can only be
+        // updated afterwards via set_gov_token_total_supply, which requires
+        // the same iln_contract authorization as set_min_quorum_bps /
+        // set_min_proposal_balance. It is no longer settable by whoever
+        // happens to call execute_proposal.
+        env.storage()
+            .instance()
+            .set(&StorageKey::GovTokenTotalSupply, &gov_token_total_supply);
+
+        GovernanceInitializedEvent {
+            admin: admin.clone(),
+            data: GovernanceInitialized {
+                iln_contract,
+                gov_token,
+                admin,
+            },
+        }
+        .publish(env);
+        Ok(())
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `initialize` entry point,
+/// kept so instances deployed before constructors existed can still be
+/// brought up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Returns `AlreadyInitialized` once the constructor has run.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl GovContract {
+    pub fn initialize(
+        env: Env,
+        iln_contract: Address,
+        distribution_contract: Address,
+        reputation_bonus_contract: Address,
+        gov_token: Address,
+        admin: Address,
+        gov_token_total_supply: i128,
+    ) -> Result<(), GovernanceError> {
+        Self::init_state(
+            &env,
+            iln_contract,
+            distribution_contract,
+            reputation_bonus_contract,
+            gov_token,
+            admin,
+            gov_token_total_supply,
+        )
+    }
+}
+
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod tests_event_snapshots;
 #[cfg(test)]
 mod tests_benchmarks;
 #[cfg(test)]

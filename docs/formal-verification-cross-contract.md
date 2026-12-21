@@ -110,9 +110,9 @@ insurance twice for one invoice.
 
 **Property:** A passed governance proposal targeting downstream contracts (`invoice_liquidity`, `iln_distribution`, `insurance_pool`, or `reputation_bonus`) cannot execute before both `now >= voting_end` (voting window guard) and `current_ledger >= eta_ledger` (timelock guard) are satisfied in order:
 ```text
-execute_proposal(id) -> Executed  iff  (now >= voting_end) ∧ (status == Passed) ∧ (current_ledger >= eta_ledger)
+execute_proposal(id) -> Executed  iff  (now >= voting_end) ∧ (status == Passed) ∧ (current_ledger > eta_ledger)
 ```
-At any ledger sequence `current_ledger < eta_ledger` (including boundary `eta_ledger - 1`), execution is rejected with `TimelockNotExpired` and no downstream cross-contract calls are dispatched.
+At any ledger sequence `current_ledger <= eta_ledger` (including the boundary `eta_ledger` itself, #979), execution is rejected with `TimelockNotExpired` and no downstream cross-contract calls are dispatched.
 
 **Why cross-contract:** The timelock is tracked in `iln_governance` storage, but its guarantee protects parameter integrity across the target contracts. If governance could bypass `eta_ledger`, timelocked protections on economic parameters (such as `update_fee_rate`, `update_max_discount`, or `upgrade`) would be void.
 

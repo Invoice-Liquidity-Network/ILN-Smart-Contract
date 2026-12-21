@@ -397,6 +397,9 @@ fn tally_delegated(
     delegations: &[(u64, u64)],
     max_depth: usize,
 ) -> Result<(i128, i128), ModelError> {
+    // Each original voter may appear once; several of them may then resolve to
+    // the same delegate, whose effective weight is the sum.
+    tally(ballots)?;
     let mut effective = [Ballot {
         voter: 0,
         weight: 0,
@@ -406,6 +409,16 @@ fn tally_delegated(
 
     for ballot in ballots {
         let terminal = resolve_delegate(delegations, ballot.voter, max_depth)?;
+        if let Some(existing) = effective[..count].iter_mut().find(|b| b.voter == terminal) {
+            if existing.choice != ballot.choice {
+                return Err(ModelError::AlreadyVoted);
+            }
+            existing.weight = existing
+                .weight
+                .checked_add(ballot.weight)
+                .ok_or(ModelError::ArithmeticOverflow)?;
+            continue;
+        }
         if count >= effective.len() {
             return Err(ModelError::ArithmeticOverflow);
         }
@@ -447,9 +460,9 @@ fn vote_weight_is_fixed_at_cast_time() {
 
 #[test]
 fn quorum_uses_stored_supply_and_basis_points() {
-    assert_eq!(quorum_reached(1_000, 100, 90, 0), Ok(false));
-    assert_eq!(quorum_reached(1_000, 100, 100, 0), Ok(true));
-    assert_eq!(quorum_reached(1_000, 100, 20, 80), Ok(true));
+    assert_eq!(quorum_reached(1_000, 1_000, 90, 0), Ok(false));
+    assert_eq!(quorum_reached(1_000, 1_000, 100, 0), Ok(true));
+    assert_eq!(quorum_reached(1_000, 1_000, 20, 80), Ok(true));
     assert_eq!(quorum_reached(1_000, 0, 500, 0), Err(ModelError::InvalidQuorumBps));
     assert_eq!(quorum_reached(1_000, 10_001, 500, 0), Err(ModelError::InvalidQuorumBps));
 }

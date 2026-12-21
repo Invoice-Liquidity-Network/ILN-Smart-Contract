@@ -15,7 +15,7 @@ tests: `contracts/iln_governance/tests/audit_1206_execution_eta.rs`.
      or
    * the proposal becomes `Passed` with
      `eta_ledger = current_ledger + applied_delay`.
-2. **Execute** (`Passed`, `current_ledger >= effective eta`): the cross-contract
+2. **Execute** (`Passed`, `current_ledger > effective eta`): the cross-contract
    call runs; on success the proposal becomes `Executed`.
 
 Checks run in this order: paused → load/`ProposalNotFound` → `Vetoed` →
@@ -28,8 +28,8 @@ Checks run in this order: paused → load/`ProposalNotFound` → `Vetoed` →
 | Vetoed (any time, even after eta) | `ProposalCancelled` |
 | Already executed (replay) | `ProposalAlreadyExecuted` |
 | Voting window open | `VotingOngoing` |
-| `Passed`, `ledger < effective eta` | `TimelockNotExpired` |
-| `Passed`, `ledger >= effective eta` | executes |
+| `Passed`, `ledger <= effective eta` | `TimelockNotExpired` |
+| `Passed`, `ledger > effective eta` | executes |
 | `Rejected` re-called | `AlreadyResolved` |
 | Cross-contract call fails | returns `Ok`, emits `proposal_execution_failed`, stays `Passed` (retryable, eta unchanged, nonce unchanged) |
 
@@ -68,7 +68,7 @@ change the nonce. Failed executions neither set the record nor bump the nonce.
 
 ## 4. Verified behaviours pinned by tests
 
-* Execute during voting, before eta (same ledger and `eta - 1`), at `eta`.
+* Execute during voting, before eta (same ledger and `eta - 1`), at `eta` (rejected, #979), at `eta + 1`.
 * Creation-time delay is a floor even if the delay is lowered during voting.
 * Raising the delay after queueing extends the effective eta.
 * Delay reduction is refused while a proposal is scheduled.

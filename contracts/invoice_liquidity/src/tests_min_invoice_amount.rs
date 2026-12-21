@@ -46,11 +46,13 @@ fn setup_extended() -> TestEnv {
     xlm_sac.mint(&funder, &1_000_000_000_000);
     xlm_sac.mint(&payer, &1_000_000_000_000);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     let eurc_address = Address::generate(&env);
-    contract.initialize(&admin, &usdc_address, &eurc_address, &xlm_address);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     TestEnv {
         env,

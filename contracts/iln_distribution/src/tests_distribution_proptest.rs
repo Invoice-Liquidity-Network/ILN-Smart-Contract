@@ -75,7 +75,7 @@ fn setup_dist_env(
     env.mock_all_auths();
 
     let iln_id = env.register_contract(None, MockIln);
-    let dist_id = env.register_contract(None, IlnDistribution);
+    let dist_id = Address::generate(&env);
     let dist = IlnDistributionClient::new(env, &dist_id);
     let iln = MockIlnClient::new(env, &iln_id);
 
@@ -83,7 +83,11 @@ fn setup_dist_env(
     let gov_token = gov_token_id.address();
     let token_client = TokenClient::new(env, &gov_token);
 
-    dist.initialize(&iln_id, &gov_token);
+    env.register_at(
+        &dist_id,
+        IlnDistribution,
+        (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+    );
 
     let lp = Address::generate(env);
     let freelancer = Address::generate(env);

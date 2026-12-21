@@ -51,13 +51,13 @@ fn setup() -> T {
     sac.mint(&payer, &(AMOUNT * 10));
     sac.mint(&lp, &(AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     let eurc = Address::generate(&env);
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    contract.initialize(&admin, &token, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token.clone(), eurc.clone(), xlm.clone(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;
@@ -179,9 +179,9 @@ fn only_admin_can_set_the_fee_recipient() {
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    client.initialize(&admin, &token, &token, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token.clone(), token.clone(), xlm.clone(),));
 
     let imposter = Address::generate(&env);
     let treasury = Address::generate(&env);

@@ -77,10 +77,10 @@ fn setup_limit_env() -> LimitTestEnv {
     let xlm_admin = Address::generate(&env);
     let xlm = env.register_stellar_asset_contract_v2(xlm_admin);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     let eurc_address = Address::generate(&env);
-    contract.initialize(&usdc_admin, &usdc.address(), &eurc_address, &xlm.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc.address(), eurc_address.clone(), xlm.address(),));
 
     let freelancer = Address::generate(&env);
     let payer = Address::generate(&env);
@@ -133,6 +133,9 @@ fn test_submit_invoice_panics_when_instruction_limit_is_far_below_cost() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         submit_invoice_limit(&t);
     }));
+    // Lift the limit before `Env` is dropped: teardown is metered too, and a
+    // panic there aborts the whole test binary.
+    t.env.cost_estimate().disable_resource_limits();
     assert!(
         result.is_err(),
         "submit_invoice must panic when it cannot possibly fit the enforced instruction limit"
@@ -266,6 +269,9 @@ fn test_resource_limit_boundary_one_instruction_short_fails_exact_amount_succeed
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         submit_invoice_limit(&too_tight_env);
     }));
+    // Lift the limit before `Env` is dropped: teardown is metered too, and a
+    // panic there aborts the whole test binary.
+    too_tight_env.env.cost_estimate().disable_resource_limits();
     assert!(
         result.is_err(),
         "a limit one instruction below the real cost ({exact_cost}) must still fail"
@@ -279,6 +285,9 @@ fn test_resource_limit_boundary_one_instruction_short_fails_exact_amount_succeed
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         submit_invoice_limit(&exact_env);
     }));
+    // Lift the limit before `Env` is dropped: teardown is metered too, and a
+    // panic there aborts the whole test binary.
+    exact_env.env.cost_estimate().disable_resource_limits();
     assert!(
         result.is_ok(),
         "a limit exactly matching the real cost ({exact_cost}) must succeed"

@@ -67,7 +67,7 @@ fn creation_time_delay_is_a_floor_for_the_queued_eta() {
 // ── Current-ledger rejection ─────────────────────────────────────────────────
 
 #[test]
-fn execution_before_eta_is_rejected_and_at_eta_is_accepted() {
+fn execution_through_eta_is_rejected_and_after_eta_is_accepted() {
     let h = setup();
     h.gov.set_execution_delay(&h.admin, &10);
     let id = queue_proposal(&h);
@@ -83,7 +83,13 @@ fn execution_before_eta_is_rejected_and_at_eta_is_accepted() {
         h.gov.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
     );
-    // eta.
+    // eta itself is still too early (Issue #979: strictly after the eta).
+    advance_ledgers(&h.env, 1);
+    assert_eq!(
+        h.gov.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    // eta + 1.
     advance_ledgers(&h.env, 1);
     h.gov.execute_proposal(&id);
 
@@ -93,9 +99,15 @@ fn execution_before_eta_is_rejected_and_at_eta_is_accepted() {
 }
 
 #[test]
-fn zero_delay_proposal_executes_on_the_next_call() {
+fn zero_delay_proposal_executes_on_the_next_ledger() {
     let h = setup();
     let id = queue_proposal(&h);
+    // Issue #979: never in the ledger that queued it.
+    assert_eq!(
+        h.gov.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_ledgers(&h.env, 1);
     h.gov.execute_proposal(&id);
     assert_eq!(h.gov.get_proposal(&id).status, ProposalStatus::Executed);
 }
@@ -110,7 +122,7 @@ fn raising_delay_after_queue_extends_the_effective_eta() {
     let stored_eta = h.gov.get_proposal(&id).eta_ledger;
     h.gov.set_execution_delay(&h.admin, &50);
 
-    advance_ledgers(&h.env, 49);
+    advance_ledgers(&h.env, 50);
     assert_eq!(
         h.gov.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -157,6 +169,7 @@ fn execution_delay_is_bounded() {
 fn executed_proposal_cannot_be_replayed() {
     let h = setup();
     let id = queue_proposal(&h);
+    advance_ledgers(&h.env, 1);
     h.gov.execute_proposal(&id);
     assert_eq!(h.gov.get_execution_nonce(), 1);
 
@@ -175,6 +188,7 @@ fn nonce_counts_each_executed_proposal_once() {
     let h = setup();
     let a = queue_proposal(&h);
     let b = queue_proposal(&h);
+    advance_ledgers(&h.env, 1);
     h.gov.execute_proposal(&a);
     assert_eq!(h.gov.get_execution_nonce(), 1);
     h.gov.execute_proposal(&b);
@@ -226,7 +240,7 @@ fn pause_blocks_execution_without_shortening_the_timelock() {
 
     h.gov.pause(&h.admin);
     assert!(h.gov.is_paused());
-    advance_ledgers(&h.env, 10);
+    advance_ledgers(&h.env, 11);
     assert_eq!(
         h.gov.try_execute_proposal(&id),
         Err(Ok(GovernanceError::ContractPaused))
@@ -254,6 +268,7 @@ fn only_the_stored_admin_can_pause() {
 fn failed_cross_contract_call_leaves_proposal_passed_and_retryable() {
     let h = setup_failing_iln();
     let id = queue_proposal(&h);
+    advance_ledgers(&h.env, 1);
 
     h.gov.execute_proposal(&id); // returns Ok so the failure event commits
     let failed_event_seen = h

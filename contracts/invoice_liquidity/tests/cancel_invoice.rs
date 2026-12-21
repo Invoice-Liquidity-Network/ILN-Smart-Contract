@@ -13,9 +13,7 @@ fn setup_test(
     Address,
 ) {
     env.mock_all_auths();
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let client = InvoiceLiquidityContractClient::new(env, &contract_id);
-
+    
     let admin = Address::generate(env);
     let usdc_admin = Address::generate(env);
     let usdc_id = env.register_stellar_asset_contract_v2(usdc_admin);
@@ -25,7 +23,11 @@ fn setup_test(
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm = xlm_id.address();
 
-    client.initialize(&admin, &usdc, &usdc, &xlm);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (admin.clone(), usdc.clone(), usdc.clone(), xlm.clone()),
+    );
+    let client = InvoiceLiquidityContractClient::new(env, &contract_id);
 
     (client, usdc, Address::generate(env), Address::generate(env))
 }

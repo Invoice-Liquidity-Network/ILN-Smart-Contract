@@ -47,10 +47,9 @@ fn test_reputation_state_is_independent_across_contracts() {
     let address = t.payer.clone();
 
     // ── Deploy standalone reputation_bonus (own storage domain) ──────────
-    let bonus_id = t.env.register_contract(None, ReputationBonusContract);
-    let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
-    let bonus_admin = Address::generate(&t.env);
-    bonus.init(&bonus_admin);
+        let bonus_admin = Address::generate(&t.env);
+        let bonus_id = t.env.register(ReputationBonusContract, (bonus_admin.clone(),));
+        let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
     bonus.set_config(&RepBonusConfig {
         high_rep_threshold: 80,
         bonus_bps: 200,
@@ -138,10 +137,9 @@ fn test_reputation_cross_address_independence() {
     let alice = Address::generate(&t.env);
     let bob = Address::generate(&t.env);
 
-    let bonus_id = t.env.register_contract(None, ReputationBonusContract);
-    let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
-    let bonus_admin = Address::generate(&t.env);
-    bonus.init(&bonus_admin);
+        let bonus_admin = Address::generate(&t.env);
+        let bonus_id = t.env.register(ReputationBonusContract, (bonus_admin.clone(),));
+        let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
     bonus.set_config(&RepBonusConfig {
         high_rep_threshold: 80,
         bonus_bps: 200,
@@ -201,10 +199,9 @@ fn test_payer_score_reads_only_from_iln() {
     let t = setup();
     let address = t.payer.clone();
 
-    let bonus_id = t.env.register_contract(None, ReputationBonusContract);
-    let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
-    let bonus_admin = Address::generate(&t.env);
-    bonus.init(&bonus_admin);
+        let bonus_admin = Address::generate(&t.env);
+        let bonus_id = t.env.register(ReputationBonusContract, (bonus_admin.clone(),));
+        let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
     bonus.set_config(&RepBonusConfig {
         high_rep_threshold: 80,
         bonus_bps: 200,
@@ -247,10 +244,9 @@ fn test_iln_default_does_not_affect_bonus() {
     let t = setup();
     let address = t.payer.clone();
 
-    let bonus_id = t.env.register_contract(None, ReputationBonusContract);
-    let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
-    let bonus_admin = Address::generate(&t.env);
-    bonus.init(&bonus_admin);
+        let bonus_admin = Address::generate(&t.env);
+        let bonus_id = t.env.register(ReputationBonusContract, (bonus_admin.clone(),));
+        let bonus = ReputationBonusContractClient::new(&t.env, &bonus_id);
     bonus.set_config(&RepBonusConfig {
         high_rep_threshold: 80,
         bonus_bps: 200,

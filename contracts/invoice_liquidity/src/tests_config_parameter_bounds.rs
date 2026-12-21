@@ -599,49 +599,37 @@ fn test_max_discount_at_configured_ceiling_accepted() {
     );
 }
 
-/// VF-1180-1 (verified finding — characterization, NOT an endorsement):
-///
-/// `update_max_discount` applies **no upper bound**, so governance can raise
-/// the discount ceiling above `constants::MAX_DISCOUNT_RATE` (5,000 bps = 50%).
-/// Because `validate_invoice_terms_for_min` trusts the *stored* value as the
-/// per-invoice discount ceiling, a ceiling above 5,000 admits invoices carrying
-/// discounts beyond the documented cap. This test pins the *current* behaviour
-/// so the gap is visible; once VF-1180-1 is remediated, the assertion below
-/// must flip to `result.is_err()` (expected `InvalidDiscountRate`).
+/// VF-1180-1 (remediated): `update_max_discount` rejects a ceiling above
+/// `constants::MAX_DISCOUNT_RATE` (5,000 bps = 50%).
 #[test]
-fn test_max_discount_above_ceiling_observed_behaviour_vf1180_1() {
+fn test_max_discount_above_ceiling_rejected_vf1180_1() {
     let t = setup();
     let above = MAX_DISCOUNT_RATE + 1;
 
     let result = t.contract.try_update_max_discount(&above);
 
-    assert!(
-        result.is_ok(),
-        "VF-1180-1: update_max_discount currently accepts a ceiling above MAX_DISCOUNT_RATE"
-    );
+    assert_eq!(result, Err(Ok(ContractError::InvalidDiscountRate)));
 }
 
-/// RR-1180-1 (residual risk — characterization): `update_fee_rate` applies no
-/// declared ceiling either. A compromise of the admin/multisig key could set
-/// the protocol fee at or above the bps denominator (10,000 = 100%). The value
-/// is not re-validated at settlement (`effective_fee_rate`), so the risk is
-/// bounded only by the admin gate and the economic-parameter cooldown.
-/// Pinned here so a future cap is a deliberate, reviewed change.
+/// RR-1180-1 (remediated): `update_fee_rate` accepts at most the 10,000 bps
+/// denominator.
 #[test]
-fn test_fee_rate_at_and_above_bps_denominator_observed_behaviour_rr1180_1() {
+fn test_fee_rate_at_and_above_bps_denominator_rr1180_1() {
     let t = setup();
 
     assert!(
         t.contract.try_update_fee_rate(&10_000).is_ok(),
-        "RR-1180-1: update_fee_rate currently accepts the full 100% (10,000 bps) boundary"
+        "RR-1180-1: update_fee_rate accepts the full 100% (10,000 bps) boundary"
     );
 
     let mut info = t.env.ledger().get();
     info.sequence_number += ECONOMIC_PARAM_COOLDOWN_LEDGERS as u32;
     t.env.ledger().set(info);
 
-    assert!(
-        t.contract.try_update_fee_rate(&u32::MAX).is_ok(),
-        "RR-1180-1: update_fee_rate currently accepts arbitrarily large values"
-    );
+    for rate in [10_001, u32::MAX] {
+        assert_eq!(
+            t.contract.try_update_fee_rate(&rate),
+            Err(Ok(ContractError::InvalidFeeRate))
+        );
+    }
 }

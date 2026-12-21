@@ -53,7 +53,7 @@ fn setup() -> NotifyEnv {
 
     // Stand-in ILN core address; `mock_all_auths` satisfies its require_auth.
     let iln_id = Address::generate(&env);
-    let dist_id = env.register_contract(None, IlnDistribution);
+    let dist_id = Address::generate(&env);
     let dist = IlnDistributionClient::new(&env, &dist_id);
 
     // SAC administered by the distribution contract (Issue #861).
@@ -61,7 +61,7 @@ fn setup() -> NotifyEnv {
     let gov_token = gov_token_id.address();
     let token = TokenClient::new(&env, &gov_token);
 
-    dist.initialize(&iln_id, &gov_token);
+    env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone(), Address::generate(&env),));
 
     NotifyEnv {
         env,

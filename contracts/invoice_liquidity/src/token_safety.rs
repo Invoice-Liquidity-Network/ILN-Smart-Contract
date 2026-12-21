@@ -427,20 +427,18 @@ pub fn pay_or_escrow(
         .ok_or(ContractError::ArithmeticOverflow)?;
     set_pending_by_reason(env, to, token, reason, owed_for_reason);
 
-    env.events().publish(
-        (
-            Symbol::new(env, "payout_escrowed"),
-            to.clone(),
-            token.clone(),
-        ),
-        PayoutEscrowed {
+    crate::events::PayoutEscrowedEvent {
+recipient: to.clone(),
+token: token.clone(),
+data: PayoutEscrowed {
             invoice_id,
             recipient: to.clone(),
             token: token.clone(),
             amount,
             total_pending: owed,
         },
-    );
+}
+.publish(env);
     Ok(false)
 }
 
@@ -471,17 +469,15 @@ pub fn claim_pending(
     }
     client.transfer(&env.current_contract_address(), recipient, &amount);
 
-    env.events().publish(
-        (
-            Symbol::new(env, "pending_payout_claimed"),
-            recipient.clone(),
-            token.clone(),
-        ),
-        PendingPayoutClaimed {
+    crate::events::PendingPayoutClaimedEvent {
+recipient: recipient.clone(),
+token: token.clone(),
+data: PendingPayoutClaimed {
             recipient: recipient.clone(),
             token: token.clone(),
             amount,
         },
-    );
+}
+.publish(env);
     Ok(amount)
 }

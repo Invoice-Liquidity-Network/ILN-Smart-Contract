@@ -18,11 +18,21 @@
 use super::*;
 use crate::invoice::{read_next_invoice_id, write_next_invoice_id};
 use proptest::prelude::*;
+use soroban_sdk::testutils::Address as _;
 
 /// Register a bare contract so `env.as_contract` gives the allocator a real
 /// instance-storage namespace to act on.
 fn register_contract(env: &Env) -> Address {
-    env.register_contract(None, InvoiceLiquidityContract)
+    let usdc = env
+        .register_stellar_asset_contract_v2(Address::generate(env))
+        .address();
+    let xlm = env
+        .register_stellar_asset_contract_v2(Address::generate(env))
+        .address();
+    env.register(
+        InvoiceLiquidityContract,
+        (Address::generate(env), usdc, Address::generate(env), xlm),
+    )
 }
 
 proptest! {

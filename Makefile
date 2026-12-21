@@ -10,7 +10,8 @@
 .PHONY: help install build build-rust build-sdk test test-rust test-e2e fuzz test-fuzz test-formal lint \
         fmt fmt-check clippy deploy-testnet seed reset reset-testnet docs spec \
         changelog soroban-optimize health test-insurance test-invoice test-governance test-distribution \
-        check-wasm-size check-benchmarks check-no-unwrap event-coverage release-gate coverage clean
+        check-wasm-size check-benchmarks check-no-unwrap event-coverage release-gate coverage clean \
+        upgrade-probe
 
 
 # Package manager for the TypeScript workspaces (sdk, indexer, notifications,
@@ -48,6 +49,9 @@ build-insurance: ## Build the insurance pool contract to optimised WASM
 	cargo build --target wasm32v1-none --release -p insurance_pool
 	@echo "--- Built insurance_pool WASM artefact ---"
 	@ls -lh target/wasm32v1-none/release/insurance_pool.wasm
+
+upgrade-probe: ## Rebuild the upgrade-test WASM fixture (contracts/tests/fixtures/upgrade_probe.wasm)
+	cd contracts/tests/upgrade_probe && stellar contract build --out-dir ../fixtures && rm -rf target Cargo.lock
 
 soroban-optimize: ## Build WASM via the wasm32-unknown-unknown target
 	cargo build --release --target wasm32-unknown-unknown

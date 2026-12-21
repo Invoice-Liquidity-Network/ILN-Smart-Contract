@@ -47,7 +47,7 @@ fn setup() -> F {
     let payer = Address::generate(&env);
     let lp_a = Address::generate(&env);
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     token_a_admin.mint(&lp_a, &(AMOUNT * 100));
@@ -57,7 +57,7 @@ fn setup() -> F {
 
     // All three constructor addresses become allowlisted tokens (whichever
     // named slot they fill), so `token_a` and `token_b` are both usable.
-    contract.initialize(&admin, &token_a, &token_b, &xlm_id.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token_a.clone(), token_b.clone(), xlm_id.address(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;

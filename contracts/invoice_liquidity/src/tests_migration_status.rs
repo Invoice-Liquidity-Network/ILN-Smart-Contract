@@ -37,9 +37,9 @@ fn setup() -> F {
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm = xlm_id.address();
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &usdc, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
 
     F {
         env,

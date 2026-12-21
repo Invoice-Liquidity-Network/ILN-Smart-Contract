@@ -103,9 +103,9 @@ fn build(failing: bool) -> Harness {
     let dist = Address::generate(&env);
     let rep = Address::generate(&env);
 
-    let gov_id = env.register_contract(None, GovContract);
+    let gov_id = Address::generate(&env);
     let gov = GovContractClient::new(&env, &gov_id);
-    gov.initialize(&iln, &dist, &rep, &token_addr, &admin, &TOTAL_SUPPLY);
+    env.register_at(&gov_id, GovContract, (iln.clone(), dist.clone(), rep.clone(), token_addr.clone(), admin.clone(), TOTAL_SUPPLY,));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = START_TIMESTAMP;

@@ -16,7 +16,7 @@ use soroban_sdk::{
     contract, contractimpl,
     testutils::{storage::Temporary, Address as _, Events, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, BytesN, Env,
+    Address, BytesN, Env, IntoVal,
 };
 
 #[contract]
@@ -272,21 +272,21 @@ mod rejecting_insurance_pool {
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
-struct GovTestEnv {
-    env: Env,
-    contract: GovContractClient<'static>,
-    gov_token: TokenClient<'static>,
-    gov_token_admin: StellarAssetClient<'static>,
+pub(crate) struct GovTestEnv {
+    pub(crate) env: Env,
+    pub(crate) contract: GovContractClient<'static>,
+    pub(crate) gov_token: TokenClient<'static>,
+    pub(crate) gov_token_admin: StellarAssetClient<'static>,
     #[allow(dead_code)]
-    iln_contract: Address,
-    rep_contract: ReputationBonusContractClient<'static>,
-    voter_a: Address,
-    voter_b: Address,
-    proposer: Address,
-    admin: Address,
+    pub(crate) iln_contract: Address,
+    pub(crate) rep_contract: ReputationBonusContractClient<'static>,
+    pub(crate) voter_a: Address,
+    pub(crate) voter_b: Address,
+    pub(crate) proposer: Address,
+    pub(crate) admin: Address,
 }
 
-fn setup() -> GovTestEnv {
+pub(crate) fn setup() -> GovTestEnv {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -309,7 +309,7 @@ fn setup() -> GovTestEnv {
     let iln_contract = env.register_contract(None, MockIln);
     let dist_contract = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
+    let contract_id = Address::generate(&env);
     let contract = GovContractClient::new(&env, &contract_id);
 
     // Issue #704: register the real reputation_bonus contract (not a mock)
@@ -319,22 +319,25 @@ fn setup() -> GovTestEnv {
     // update_config with itself (env.current_contract_address()) as the
     // caller — contracts authorize as themselves automatically for
     // cross-contract calls they make, with no separate signature needed.
-    let rep_contract_id = env.register_contract(None, ReputationBonusContract);
+    let rep_contract_id = env.register(ReputationBonusContract, (contract_id.clone(),));
     let rep_contract = ReputationBonusContractClient::new(&env, &rep_contract_id);
-    rep_contract.init(&contract_id);
     rep_contract.set_config(&RepBonusConfig {
         high_rep_threshold: 70,
         bonus_bps: 100,
         min_discount_rate_bps: 50,
     });
 
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract_id,
-        &token_addr,
-        &admin,
-        &10_000,
+    env.register_at(
+        &contract_id,
+        GovContract,
+        (
+            iln_contract.clone(),
+            dist_contract.clone(),
+            rep_contract_id.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
     );
 
     let mut ledger = env.ledger().get();
@@ -393,16 +396,9 @@ fn setup_with_recording_iln() -> GovTestEnv {
     let dist_contract = env.register_contract(None, MockIln);
     let rep_contract_id = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
+    let contract_id = Address::generate(&env);
     let contract = GovContractClient::new(&env, &contract_id);
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract_id,
-        &token_addr,
-        &admin,
-        &10_000,
-    );
+    env.register_at(&contract_id, GovContract, (iln_contract.clone(), dist_contract.clone(), rep_contract_id.clone(), token_addr.clone(), admin.clone(), 10_000_i128,));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -416,12 +412,12 @@ fn setup_with_recording_iln() -> GovTestEnv {
     env.ledger().set(ledger);
 
     GovTestEnv {
+        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
         env,
         contract,
         gov_token,
         gov_token_admin,
         iln_contract,
-        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
         voter_a,
         voter_b,
         proposer,
@@ -455,16 +451,9 @@ fn setup_with_recording_distribution() -> (GovTestEnv, Address) {
     let dist_contract = env.register_contract(None, mock_distribution::MockDistributionRecorder);
     let rep_contract_id = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
+    let contract_id = Address::generate(&env);
     let contract = GovContractClient::new(&env, &contract_id);
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract_id,
-        &token_addr,
-        &admin,
-        &10_000,
-    );
+    env.register_at(&contract_id, GovContract, (iln_contract.clone(), dist_contract.clone(), rep_contract_id.clone(), token_addr.clone(), admin.clone(), 10_000_i128,));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -478,12 +467,12 @@ fn setup_with_recording_distribution() -> (GovTestEnv, Address) {
     env.ledger().set(ledger);
 
     let t = GovTestEnv {
+        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
         env,
         contract,
         gov_token,
         gov_token_admin,
         iln_contract,
-        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
         voter_a,
         voter_b,
         proposer,
@@ -604,17 +593,29 @@ fn test_proposal_action_remove_token_stored_correctly() {
     assert_eq!(p.action_type, ProposalAction::RemoveToken(token_addr));
 }
 
+/// Issue #1447: after constructor deployment the old `initialize` entry
+/// point is absent (default build) or returns `AlreadyInitialized`
+/// (`legacy-init` build).
 #[test]
-#[should_panic]
-fn test_double_initialize_rejected() {
+fn test_initialize_cannot_run_after_constructor() {
     let t = setup();
-    let iln = Address::generate(&t.env);
-    let dist = Address::generate(&t.env);
-    let rep = Address::generate(&t.env);
-    let token = Address::generate(&t.env);
-    let admin = Address::generate(&t.env);
-    t.contract
-        .initialize(&iln, &dist, &rep, &token, &admin, &10_000);
+    let supply_before = t.contract.get_gov_token_total_supply();
+    let attacker = Address::generate(&t.env);
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "initialize"),
+        vec![
+            &t.env,
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            10_000_i128.into_val(&t.env),
+        ],
+    );
+    assert!(res.is_err());
+    assert_eq!(t.contract.get_gov_token_total_supply(), supply_before);
 }
 
 #[test]
@@ -1761,12 +1762,21 @@ fn test_non_admin_veto_fails() {
     let admin = Address::generate(&env);
     let non_admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-
+    
     // Initialize using mock_all_auths scoped to setup only.
     env.mock_all_auths();
-    contract.initialize(&iln_id, &dist_id, &rep_id, &token_addr, &admin, &10_000);
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_id.clone(),
+            dist_id.clone(),
+            rep_id.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
+    );
+    let contract = GovContractClient::new(&env, &contract_id);
 
     let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
     gov_token_admin.mint(&non_admin, &1_000);
@@ -2569,7 +2579,15 @@ fn test_upgrade_proposal_creates_and_executes() {
     });
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    // Issue #1444: upgrades wait at least MIN_UPGRADE_EXECUTION_DELAY_LEDGERS
+    // even though the configured execution delay is shorter.
     advance_ledger_sequence(&t.env, 1);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS);
 
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
@@ -2577,6 +2595,169 @@ fn test_upgrade_proposal_creates_and_executes() {
     assert_eq!(
         t.contract.get_proposal(&id).status,
         ProposalStatus::Executed
+    );
+}
+
+// ── Issue #1444: governed upgrade paths (ADR-015) ──────────────────────
+
+/// Throwaway WASM (contracts/tests/upgrade_probe) that tests upgrade onto.
+const UPGRADE_PROBE_WASM: &[u8] = include_bytes!("../../tests/fixtures/upgrade_probe.wasm");
+
+/// Create, vote through and pass (Active -> Passed) a proposal; returns its id.
+fn pass_proposal(t: &GovTestEnv, action: ProposalAction) -> u64 {
+    let id = t
+        .contract
+        .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &0_i128);
+    t.gov_token_admin.mint(&t.voter_a, &10_000);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    t.env
+        .ledger()
+        .set_timestamp(t.env.ledger().timestamp() + VOTING_PERIOD_SECS + 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    id
+}
+
+#[test]
+fn test_upgrade_storage_version_and_authority() {
+    let t = setup();
+    assert_eq!(t.contract.get_storage_version(), CURRENT_STORAGE_VERSION);
+    assert_eq!(t.contract.get_upgrade_authority(), t.contract.address);
+    assert_eq!(t.contract.migrate(), CURRENT_STORAGE_VERSION);
+}
+
+#[test]
+fn test_upgrade_governance_has_no_direct_upgrade_entry_point() {
+    let t = setup();
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    // Even with every auth mocked, there is no function to call: the only
+    // path is an executed UpgradeContract(self, ..) proposal.
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "upgrade"),
+        vec![&t.env, hash.into_val(&t.env)],
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_upgrade_contract_self_upgrade_via_timelocked_proposal() {
+    let t = setup();
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let action = ProposalAction::UpgradeContract(t.contract.address.clone(), hash);
+    let id = pass_proposal(&t, action.clone());
+
+    // Timelock: the upgrade floor applies, not the (zero) configured delay.
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_ledger_sequence(&t.env, 1);
+    t.contract.execute_proposal(&id);
+
+    // The new WASM is live from the next invocation...
+    let version: u32 = t.env.invoke_contract(
+        &t.contract.address,
+        &Symbol::new(&t.env, "probe_version"),
+        vec![&t.env],
+    );
+    assert_eq!(version, 2);
+    // ...and the old code recorded the proposal as Executed before handing
+    // over, so the new code can never execute it again.
+    let stored: Option<GovernanceProposal> = t.env.invoke_contract(
+        &t.contract.address,
+        &Symbol::new(&t.env, "persistent_get"),
+        vec![&t.env, StorageKey::Proposal(id).into_val(&t.env)],
+    );
+    let stored = stored.expect("proposal survives the upgrade");
+    assert_eq!(stored.status, ProposalStatus::Executed);
+    assert_eq!(stored.action_type, action);
+    // Instance state (protocol wiring) survives too.
+    let iln: Option<Address> = t.env.invoke_contract(
+        &t.contract.address,
+        &Symbol::new(&t.env, "instance_get"),
+        vec![&t.env, StorageKey::IlnContract.into_val(&t.env)],
+    );
+    assert_eq!(iln, Some(t.iln_contract.clone()));
+}
+
+#[test]
+fn test_upgrade_contract_upgrades_reputation_bonus_and_cannot_replay() {
+    let t = setup();
+    // setup() deploys reputation_bonus with this governance contract as
+    // admin, i.e. as its upgrade authority.
+    assert_eq!(t.rep_contract.get_upgrade_authority(), t.contract.address);
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpgradeContract(t.rep_contract.address.clone(), hash),
+    );
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
+
+    // Execute with no mocked auths: governance authorizes the cross-contract
+    // `upgrade` call as its direct invoker, nothing else is needed.
+    t.env.set_auths(&[]);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+
+    let version: u32 = t.env.invoke_contract(
+        &t.rep_contract.address,
+        &Symbol::new(&t.env, "probe_version"),
+        vec![&t.env],
+    );
+    assert_eq!(version, 2);
+    let config: Option<RepBonusConfig> = t.env.invoke_contract(
+        &t.rep_contract.address,
+        &Symbol::new(&t.env, "instance_get"),
+        vec![&t.env, reputation_bonus::config::ConfigKey::Config.into_val(&t.env)],
+    );
+    assert_eq!(config.map(|c| c.high_rep_threshold), Some(70));
+
+    // Replay: an executed proposal cannot run again.
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::ProposalAlreadyExecuted))
+    );
+}
+
+#[test]
+fn test_upgrade_contract_failure_leaves_proposal_passed() {
+    let t = setup();
+    // MockIln has no `upgrade` entry point, so the action fails and the
+    // proposal stays Passed for a retry (Issue #531 semantics).
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpgradeContract(t.iln_contract.clone(), hash),
+    );
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Ok(Ok(()))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+}
+
+#[test]
+fn test_upgrade_contract_rejected_when_governance_is_not_authority() {
+    let t = setup();
+    // A reputation_bonus whose admin is someone else: governance's call to
+    // its `upgrade` fails authorization, so nothing is swapped.
+    let other_admin = Address::generate(&t.env);
+    let foreign = t.env.register(ReputationBonusContract, (other_admin,));
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let id = pass_proposal(&t, ProposalAction::UpgradeContract(foreign.clone(), hash));
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
+    t.env.set_auths(&[]);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Ok(Ok(()))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    assert_eq!(
+        ReputationBonusContractClient::new(&t.env, &foreign).get_storage_version(),
+        reputation_bonus::config::CURRENT_STORAGE_VERSION
     );
 }
 
@@ -2967,11 +3148,19 @@ fn test_set_quadratic_voting_enabled_requires_iln_auth() {
     let rep_id = env.register_contract(None, MockIln);
     let admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-
+    
     env.mock_all_auths();
-    contract.initialize(&iln_id, &dist_id, &rep_id, &token_addr, &admin, &10_000);
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_id.clone(),
+            dist_id.clone(),
+            rep_id.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
+    );
 
     // No auths mocked on this second client — require_auth on the ILN
     // contract address must reject an arbitrary caller.
@@ -3010,16 +3199,18 @@ fn setup_with_failing_iln() -> FailingGovTestEnv {
     let dist_contract = env.register_contract(None, MockIln);
     let rep_contract = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract,
-        &token_addr,
-        &admin,
-        &11_000,
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_contract.clone(),
+            dist_contract.clone(),
+            rep_contract.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            11_000_i128,
+        ),
     );
+    let contract = GovContractClient::new(&env, &contract_id);
 
     // Issue #805: age the voter's checkpoint so the execution-path tests
     // exercise the eligible path.
@@ -3130,7 +3321,8 @@ fn test_execute_proposal_failure_emits_event() {
     let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    assert_eq!(res, Err(GovernanceError::ExecutionFailed));
+    // Issue #1007: `Ok`, so the failure event is committed.
+    assert_eq!(res, Ok(()));
     let all_events = t.env.events().all();
     assert!(
         !all_events.events().is_empty(),
@@ -3501,7 +3693,11 @@ fn test_quorum_uses_stored_total_supply_across_supply_changes() {
     ledger.timestamp += 259_201;
     t.env.ledger().set(ledger);
     let res2 = t.env.as_contract(&t.contract.address, || {
-        GovContract::execute_proposal(t.env.clone(), id2)?;
+        GovContract::execute_proposal(t.env.clone(), id2)
+    });
+    assert!(res2.is_ok());
+    advance_ledger_sequence(&t.env, 1);
+    let res2 = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id2)
     });
     assert!(res2.is_ok());
@@ -3540,43 +3736,19 @@ fn test_quadratic_sybil_split_needs_aged_checkpoint_per_address() {
     assert_eq!(p.votes_for, 70); // only the aged Sybil counted
 }
 
-// ── #844: pre-init call tests ─────────────────────────────────────
+// ── #844 / #1447: no pre-init window ──────────────────────────────
 
+/// With `__constructor`, a governance instance can no longer exist in an
+/// un-initialized state: a deployment without constructor args is
+/// rejected. The `NotInitialized` paths remain only for legacy testnet
+/// instances (see docs/initialization-hardening.md).
 #[test]
-fn test_pre_init_calls_return_not_initialized() {
+fn test_deploy_without_constructor_args_is_rejected() {
     let env = Env::default();
-    let contract_addr = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_addr);
-
-    // All admin-gated functions must return NotInitialized before initialize().
-    assert_eq!(
-        contract.try_set_min_quorum_bps(&100),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_set_min_proposal_balance(&100),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_set_gov_token_total_supply(&1000),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_set_quadratic_voting_enabled(&true),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_disable_veto_power(),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_pause(&Address::generate(&env)),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_unpause(&Address::generate(&env)),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(GovContract, ());
+    }));
+    assert!(res.is_err());
 }
 
 // ── Issue #983: Prevent delay reduction from bypassing scheduled proposals ──
@@ -3866,8 +4038,12 @@ fn test_eta_is_frozen_when_delay_is_lowered_after_passing() {
     let id = passed_proposal_with_delay(&t, 100);
     let eta = t.contract.get_proposal(&id).eta_ledger;
 
-    // Adversarial: the admin drops the delay to 0 after the proposal passed.
-    t.contract.set_execution_delay(&t.admin, &0);
+    // Adversarial: the admin tries to drop the delay after the proposal passed.
+    // The delay cannot be lowered while a proposal is scheduled.
+    assert_eq!(
+        t.contract.try_set_execution_delay(&t.admin, &0),
+        Err(Ok(GovernanceError::DelayReductionBypassesScheduled))
+    );
     assert_eq!(
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -3891,6 +4067,13 @@ fn test_eta_boundary_one_ledger_before_and_at_eta() {
 
     advance_ledgers(&t, 1);
     assert_eq!(t.env.ledger().sequence(), eta);
+    // Issue #979: the eta ledger itself is still too early.
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+
+    advance_ledgers(&t, 1);
     t.contract.execute_proposal(&id);
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
 }
@@ -3909,10 +4092,15 @@ fn test_failed_execution_retry_keeps_original_eta() {
     let id = passed_proposal_with_delay(&t, 10);
     let eta = t.contract.get_proposal(&id).eta_ledger;
     advance_ledgers(&t, 10);
-    // Raising the delay between attempts must not push a ready proposal back
-    // or pull an unready one forward.
+    // Raising the delay leaves the stored eta alone but extends the effective
+    // one: the larger delay is re-applied from the queue ledger (Issue #982).
     t.contract.set_execution_delay(&t.admin, &1_000);
     assert_eq!(t.contract.get_proposal(&id).eta_ledger, eta);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_ledgers(&t, 991);
     t.contract.execute_proposal(&id);
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
 }
@@ -4034,10 +4222,11 @@ fn test_executed_and_vetoed_proposals_cannot_be_re_executed() {
     setup_veto_multisig(&t);
 
     let executed = passed_proposal_with_delay(&t, 0);
+    advance_ledgers(&t, 1);
     t.contract.execute_proposal(&executed);
     assert_eq!(
         t.contract.try_execute_proposal(&executed),
-        Err(Ok(GovernanceError::AlreadyResolved))
+        Err(Ok(GovernanceError::ProposalAlreadyExecuted))
     );
 
     let vetoed = create_fee_proposal(&t);
@@ -4046,7 +4235,7 @@ fn test_executed_and_vetoed_proposals_cannot_be_re_executed() {
     advance_past_voting(&t);
     assert_eq!(
         t.contract.try_execute_proposal(&vetoed),
-        Err(Ok(GovernanceError::AlreadyResolved))
+        Err(Ok(GovernanceError::ProposalCancelled))
     );
     assert_eq!(
         t.contract
@@ -4065,7 +4254,7 @@ fn test_veto_during_timelock_is_terminal_and_blocks_execution() {
     advance_ledgers(&t, 1_000);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::AlreadyResolved))
+        Err(Ok(GovernanceError::ProposalCancelled))
     );
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Vetoed);
 }
@@ -4095,7 +4284,7 @@ fn test_status_rank_never_decreases_across_an_operation_sequence() {
     observe(&t);
     let _ = t.contract.try_execute_proposal(&id); // timelock
     observe(&t);
-    advance_ledgers(&t, 20);
+    advance_ledgers(&t, 21);
     let _ = t.contract.try_execute_proposal(&id); // -> Executed
     observe(&t);
     let _ = t.contract.try_veto_proposal(&t.admin, &id, &reason_hash(&t.env));
@@ -4224,23 +4413,6 @@ fn test_set_execution_delay_rejects_non_admin() {
         Err(Ok(GovernanceError::Unauthorized))
     );
     assert_eq!(t.contract.get_execution_delay(), 0);
-}
-
-#[test]
-fn test_set_execution_delay_before_initialize_does_not_install_admin() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-    let squatter = Address::generate(&env);
-
-    assert_eq!(
-        contract.try_set_execution_delay(&squatter, &99),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(contract.get_execution_delay(), 0);
-    let admin_set = env.as_contract(&contract_id, || env.storage().instance().has(&StorageKey::Admin));
-    assert!(!admin_set);
 }
 
 #[test]
@@ -4423,18 +4595,6 @@ fn test_execution_delay_can_be_lowered_while_veto_enabled() {
     assert_eq!(t.contract.get_execution_delay(), 0);
 }
 
-#[test]
-fn test_set_execution_delay_before_initialize_fails_closed() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let contract = GovContractClient::new(&env, &env.register_contract(None, GovContract));
-    let would_be_admin = Address::generate(&env);
-    assert_eq!(
-        contract.try_set_execution_delay(&would_be_admin, &0),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-}
-
 // ── Issue #982: timelock policy version persisted on proposals ───────────────
 
 #[test]
@@ -4515,7 +4675,7 @@ fn test_delay_reduction_during_voting_does_not_shorten_timelock() {
     assert_eq!(p.applied_delay, 100);
     assert_eq!(t.contract.get_proposal(&id).eta_ledger, seq + 100);
 
-    advance_env_ledgers(&t.env, 99);
+    advance_env_ledgers(&t.env, 100);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -4532,9 +4692,13 @@ fn test_delay_reduction_after_queue_does_not_shorten_timelock() {
     let t = setup();
     t.contract.set_execution_delay(&t.admin, &100);
     let id = pass_and_queue(&t);
-    t.contract.set_execution_delay(&t.admin, &0);
+    // The delay cannot be lowered while a proposal is scheduled.
+    assert_eq!(
+        t.contract.try_set_execution_delay(&t.admin, &0),
+        Err(Ok(GovernanceError::DelayReductionBypassesScheduled))
+    );
 
-    advance_env_ledgers(&t.env, 99);
+    advance_env_ledgers(&t.env, 100);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -4561,7 +4725,7 @@ fn test_veto_disablement_extends_already_queued_proposal() {
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
     );
-    advance_env_ledgers(&t.env, MIN_ACTIVE_TIMELOCK_LEDGERS - 1);
+    advance_env_ledgers(&t.env, MIN_ACTIVE_TIMELOCK_LEDGERS);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -4580,7 +4744,7 @@ fn test_delay_increase_after_queue_extends_timelock() {
     let id = pass_and_queue(&t);
     t.contract.set_execution_delay(&t.admin, &50);
 
-    advance_env_ledgers(&t.env, 49);
+    advance_env_ledgers(&t.env, 50);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -4636,7 +4800,7 @@ fn test_legacy_queued_proposal_fails_closed_to_eta_plus_delay() {
             .remove(&StorageKey::ProposalTimelockPolicy(id));
     });
 
-    advance_env_ledgers(&t.env, eta - t.env.ledger().sequence() + 19);
+    advance_env_ledgers(&t.env, eta - t.env.ledger().sequence() + 20);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
@@ -4703,6 +4867,7 @@ fn test_migration_layout_without_optional_keys_reads_defaults() {
     advance_past_voting(&t);
     t.contract.execute_proposal(&id);
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    advance_ledgers(&t, 1);
     t.contract.execute_proposal(&id);
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
 }
@@ -4716,17 +4881,14 @@ fn test_migration_reinitialize_is_rejected_and_config_unchanged() {
     let quorum_before = t.contract.get_min_quorum_bps();
     let other = Address::generate(&t.env);
 
-    assert_eq!(
-        t.contract.try_initialize(
-            &other,
-            &other,
-            &other,
-            &other,
-            &other,
-            &1,
-        ),
-        Err(Ok(GovernanceError::AlreadyInitialized))
+    // Absent in the default build, `AlreadyInitialized` under `legacy-init`.
+    let o = || other.clone().into_val(&t.env);
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "initialize"),
+        soroban_sdk::vec![&t.env, o(), o(), o(), o(), o(), 1_i128.into_val(&t.env)],
     );
+    assert!(res.is_err());
 
     assert_eq!(t.contract.get_gov_token_total_supply(), supply_before);
     assert_eq!(t.contract.get_min_quorum_bps(), quorum_before);
@@ -4871,15 +5033,15 @@ fn deploy_gov_owned_pool(
     t: &GovTestEnv,
     coverage: i128,
 ) -> (Address, InsurancePoolClient<'static>) {
-    let pool_id = t.env.register_contract(None, InsurancePool);
+    let pool_id = Address::generate(&t.env);
     let pool = InsurancePoolClient::new(&t.env, &pool_id);
-    pool.initialize(&t.contract.address, &coverage, &t.gov_token.address);
+    t.env.register_at(&pool_id, InsurancePool, (t.contract.address.clone(), coverage.clone(), t.gov_token.address.clone(), Address::generate(&t.env),));
     (pool_id, pool)
 }
 
 /// Vote a freshly created proposal to `Passed` and advance past the voting
 /// window. Returns the proposal id. Does not dispatch yet.
-fn pass_proposal(t: &GovTestEnv, action: ProposalAction, value: i128) -> u64 {
+fn pass_proposal_with_value(t: &GovTestEnv, action: ProposalAction, value: i128) -> u64 {
     let id = t
         .contract
         .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &value);
@@ -4919,7 +5081,7 @@ fn test_governance_insurance_coverage_cap_updates_configured_pool_e2e() {
         Some(pool_id.clone())
     );
 
-    let id = pass_proposal(&t, ProposalAction::UpdateInsuranceCoverageCap(new_cap), new_cap);
+    let id = pass_proposal_with_value(&t, ProposalAction::UpdateInsuranceCoverageCap(new_cap), new_cap);
 
     // Nothing changes before the timelock expires.
     assert_eq!(pool.get_coverage(), initial_cap);
@@ -4946,7 +5108,7 @@ fn test_governance_insurance_premium_rate_updates_configured_pool_e2e() {
     // Default base premium rate is 500 bps.
     assert_eq!(pool.get_base_premium_rate_bps(), 500);
 
-    let id = pass_proposal(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
+    let id = pass_proposal_with_value(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
     assert_eq!(pool.get_base_premium_rate_bps(), 500);
 
     let res = execute_past_timelock(&t, id);
@@ -4964,7 +5126,7 @@ fn test_governance_insurance_update_without_configured_pool_fails_closed() {
     let t = setup_with_recording_iln();
     // No pool ever configured.
 
-    let id = pass_proposal(
+    let id = pass_proposal_with_value(
         &t,
         ProposalAction::UpdateInsuranceCoverageCap(90_000_000),
         90_000_000,
@@ -4989,7 +5151,7 @@ fn test_governance_insurance_update_rejected_by_pool_stays_passed() {
         .register_contract(None, rejecting_insurance_pool::RejectingInsurancePool);
     t.contract.set_insurance_pool(&pool_id);
 
-    let id = pass_proposal(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
+    let id = pass_proposal_with_value(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
 
     // A rejecting pool leaves the proposal `Passed` (retryable) and returns Ok,
     // so the failure event is committed — never a partial/half-applied update.
@@ -5017,7 +5179,7 @@ fn test_governance_distribution_reward_params_routes_to_per_recipient_setters() 
     let freelancer = 2_000_000_000_i128;
     let payer = 9_876_543_i128;
 
-    let id = pass_proposal(
+    let id = pass_proposal_with_value(
         &t,
         ProposalAction::UpdateDistributionRewardParams(lp, freelancer, payer),
         lp,
@@ -5056,7 +5218,7 @@ fn test_governance_distribution_reward_params_all_or_nothing_on_rejection() {
     let freelancer = 2_000_000_000_i128;
     let payer = 9_876_543_i128;
 
-    let id = pass_proposal(
+    let id = pass_proposal_with_value(
         &t,
         ProposalAction::UpdateDistributionRewardParams(lp, freelancer, payer),
         lp,
@@ -5066,14 +5228,10 @@ fn test_governance_distribution_reward_params_all_or_nothing_on_rejection() {
     ledger.sequence_number += 1_000;
     t.env.ledger().set(ledger);
 
-    // The strict cross-contract invoke traps when a callee rejects.
-    let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        t.env.as_contract(&t.contract.address, || {
-            GovContract::execute_proposal(t.env.clone(), id)
-        })
-    }));
+    // The strict cross-contract invoke traps when a callee rejects. Go through
+    // the client so the host rolls the failed invocation back.
     assert!(
-        trapped.is_err(),
+        t.contract.try_execute_proposal(&id).is_err(),
         "a rejecting setter must trap the strict distribution execution"
     );
 

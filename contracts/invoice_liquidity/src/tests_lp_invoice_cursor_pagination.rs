@@ -49,13 +49,13 @@ fn setup() -> T {
     token_admin.mint(&lp, &(INVOICE_AMOUNT * 100));
     token_admin.mint(&lp_other, &(INVOICE_AMOUNT * 100));
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 1000));
 
     let eurc_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let xlm_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
-    contract.initialize(&admin, &usdc_addr, &eurc_id.address(), &xlm_id.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_addr.clone(), eurc_id.address(), xlm_id.address(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -100,22 +100,22 @@ fn unchanged_list_pages_are_ordered_non_overlapping_and_cover_every_invoice_once
     assert_eq!(page1.invoices.len(), 2);
     assert_eq!(page1.invoices.get(0).unwrap().id, ids[0]);
     assert_eq!(page1.invoices.get(1).unwrap().id, ids[1]);
-    assert!(page1.next_cursor.is_some());
+    assert!(page1.next_cursor.to_option().is_some());
 
     let page2 = t
         .contract
-        .list_invoices_by_lp_cursor(&t.lp, &page1.next_cursor, &2);
+        .list_invoices_by_lp_cursor(&t.lp, &page1.next_cursor.to_option(), &2);
     assert_eq!(page2.invoices.len(), 2);
     assert_eq!(page2.invoices.get(0).unwrap().id, ids[2]);
     assert_eq!(page2.invoices.get(1).unwrap().id, ids[3]);
-    assert!(page2.next_cursor.is_some());
+    assert!(page2.next_cursor.to_option().is_some());
 
     let page3 = t
         .contract
-        .list_invoices_by_lp_cursor(&t.lp, &page2.next_cursor, &2);
+        .list_invoices_by_lp_cursor(&t.lp, &page2.next_cursor.to_option(), &2);
     assert_eq!(page3.invoices.len(), 1);
     assert_eq!(page3.invoices.get(0).unwrap().id, ids[4]);
-    assert_eq!(page3.next_cursor, None, "cursor is exhausted after the last page");
+    assert_eq!(page3.next_cursor.to_option(), None, "cursor is exhausted after the last page");
 
     // Covered every invoice exactly once, in order.
     let all: std::vec::Vec<u64> = [page1, page2, page3]
@@ -135,7 +135,7 @@ fn removing_an_earlier_entry_between_pages_does_not_skip_or_repeat_later_entries
         .contract
         .list_invoices_by_lp_cursor(&t.lp, &None, &1);
     assert_eq!(page1.invoices.get(0).unwrap().id, ids[0]);
-    let cursor = page1.next_cursor.unwrap();
+    let cursor = page1.next_cursor.to_option().unwrap();
     assert_eq!(cursor.last_invoice_id, ids[0]);
 
     // Transfer away an entry that is *after* the cursor but before the next
@@ -150,7 +150,7 @@ fn removing_an_earlier_entry_between_pages_does_not_skip_or_repeat_later_entries
         .list_invoices_by_lp_cursor(&t.lp, &Some(cursor), &10);
     let remaining: std::vec::Vec<u64> = page2.invoices.iter().map(|inv| inv.id).collect();
     assert_eq!(remaining, std::vec![ids[2], ids[3]]);
-    assert_eq!(page2.next_cursor, None);
+    assert_eq!(page2.next_cursor.to_option(), None);
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn the_cursors_own_entry_disappearing_is_rejected_not_guessed() {
     let page1 = t
         .contract
         .list_invoices_by_lp_cursor(&t.lp, &None, &2);
-    let cursor = page1.next_cursor.unwrap();
+    let cursor = page1.next_cursor.to_option().unwrap();
     assert_eq!(cursor.last_invoice_id, ids[1]);
 
     // The cursor's own entry (ids[1]) is transferred away before the next
@@ -210,7 +210,7 @@ fn zero_page_size_returns_empty_and_echoes_the_cursor_back_unchanged() {
         .contract
         .list_invoices_by_lp_cursor(&t.lp, &cursor, &0);
     assert_eq!(page.invoices.len(), 0);
-    assert_eq!(page.next_cursor, cursor);
+    assert_eq!(page.next_cursor.to_option(), cursor);
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn an_above_maximum_page_size_is_clamped_not_rejected() {
         .list_invoices_by_lp_cursor(&t.lp, &None, &10_000);
     let got: std::vec::Vec<u64> = page.invoices.iter().map(|inv| inv.id).collect();
     assert_eq!(got, ids);
-    assert_eq!(page.next_cursor, None);
+    assert_eq!(page.next_cursor.to_option(), None);
 }
 
 #[test]
@@ -233,5 +233,5 @@ fn an_lp_with_no_invoices_gets_an_empty_first_page() {
         .contract
         .list_invoices_by_lp_cursor(&t.lp, &None, &10);
     assert_eq!(page.invoices.len(), 0);
-    assert_eq!(page.next_cursor, None);
+    assert_eq!(page.next_cursor.to_option(), None);
 }

@@ -50,7 +50,7 @@ fn setup() -> F {
     let lp_a = Address::generate(&env);
     let lp_b = Address::generate(&env);
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // Plenty of headroom on every actor, plus a contract buffer so the
@@ -66,7 +66,7 @@ fn setup() -> F {
     let eurc_admin = Address::generate(&env);
     let eurc_id = env.register_stellar_asset_contract_v2(eurc_admin);
 
-    contract.initialize(&admin, &xlm_id.address(), &usdc_addr, &eurc_id.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), xlm_id.address(), usdc_addr.clone(), eurc_id.address(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;
@@ -314,12 +314,16 @@ fn settlement_conserves_value_between_fee_and_lp() {
 }
 
 #[test]
-fn fee_rate_above_ten_thousand_saturates_lp_distribution_to_zero() {
+fn fee_rate_is_capped_and_at_cap_lp_distribution_is_zero() {
     let t = setup();
-    // There is no on-chain ceiling on the flat fee rate (see the doc's
-    // RR-1). A rate above 10_000 bps (100%) makes the fee exceed the settled
-    // amount, so `distribute` saturates to 0 and the LP receives nothing.
-    set_flat_fee(&t, 20_000);
+    // The flat fee rate is capped at 10_000 bps (100%). At the cap the fee
+    // equals the settled amount, so the LP receives nothing.
+    advance_ledgers(&t.env);
+    assert_eq!(
+        t.contract.try_update_fee_rate(&10_001),
+        Err(Ok(ContractError::InvalidFeeRate))
+    );
+    set_flat_fee(&t, 10_000);
     let id = submit(&t, AMOUNT);
     t.contract.fund_invoice(&t.lp_a, &id, &AMOUNT, &false);
 
@@ -327,11 +331,11 @@ fn fee_rate_above_ten_thousand_saturates_lp_distribution_to_zero() {
     let lp_before = t.token.balance(&t.lp_a);
     t.contract.mark_paid(&id, &AMOUNT);
 
-    let fee = AMOUNT * 20_000 / 10_000; // 2 * AMOUNT, paid out of the buffer
+    let fee = AMOUNT;
     assert_eq!(t.token.balance(&t.admin), admin_before + fee);
     assert_eq!(
         t.token.balance(&t.lp_a),
         lp_before,
-        "LP distribution saturates to 0"
+        "LP distribution is 0"
     );
 }

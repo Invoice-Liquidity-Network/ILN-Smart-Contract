@@ -56,11 +56,20 @@ mod tests {
         let xlm_token_addr = xlm_token.address();
 
         // Deploy the main contract
-        let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+        let contract_id = Address::generate(&env);
         let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
         // Initialize the contract
-        contract.initialize(&admin1, &usdc_token_addr, &eurc_token_addr, &xlm_token_addr);
+        env.register_at(
+            &contract_id,
+            InvoiceLiquidityContract,
+            (
+                admin1.clone(),
+                usdc_token_addr.clone(),
+                eurc_token_addr.clone(),
+                xlm_token_addr.clone(),
+            ),
+        );
 
         TestEnv {
             env,
@@ -148,7 +157,7 @@ mod tests {
         t.contract.execute_proposal(&t.admin1, &proposal_id);
 
         // Verify contract is paused
-        assert!(t.contract.is_paused());
+        assert!(t.contract.get_protocol_status().paused);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -302,7 +311,7 @@ mod tests {
         t.contract.execute_proposal(&t.admin1, &unpause_id);
 
         // Verify contract is unpaused
-        assert!(!t.contract.is_paused());
+        assert!(!t.contract.get_protocol_status().paused);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -329,7 +338,7 @@ mod tests {
         // Third signature makes it succeed
         t.contract.sign_proposal(&t.admin3, &proposal_id);
         t.contract.execute_proposal(&t.admin1, &proposal_id);
-        assert!(t.contract.is_paused());
+        assert!(t.contract.get_protocol_status().paused);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -348,7 +357,7 @@ mod tests {
 
         // Should still execute successfully
         t.contract.execute_proposal(&t.admin2, &proposal_id);
-        assert!(t.contract.is_paused());
+        assert!(t.contract.get_protocol_status().paused);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -588,12 +597,10 @@ mod tests {
             ContractError::RotationAlreadyPending
         );
 
-        // Residual risk (verified): `multisig::execute` marks the proposal
-        // Executed before the rotation-specific check runs, so the rejected
-        // proposal is consumed without scheduling anything. Signers must
-        // re-propose; no signer-set state was altered.
-        let consumed = t.contract.get_multisig_proposal(&id_b).unwrap();
-        assert_eq!(consumed.state, multisig::ProposalState::Executed);
+        // The rejected call reverts as a whole, so the proposal is not
+        // consumed and stays executable once rotation A resolves.
+        let unconsumed = t.contract.get_multisig_proposal(&id_b).unwrap();
+        assert_eq!(unconsumed.state, multisig::ProposalState::Pending);
 
         // Only rotation A remains queued.
         let pending = t.contract.get_pending_signer_rotation().unwrap();
@@ -778,11 +785,9 @@ mod tests {
         assert_eq!(cfg.signers.len(), 3);
         assert_eq!(cfg.threshold, 2);
 
-        // Residual risk (verified): the invalid proposal is consumed as
-        // Executed even though nothing was applied, so signers must
-        // re-propose a corrected configuration.
-        let consumed = t.contract.get_multisig_proposal(&id).unwrap();
-        assert_eq!(consumed.state, multisig::ProposalState::Executed);
+        // The rejected call reverts as a whole, so the proposal is not consumed.
+        let unconsumed = t.contract.get_multisig_proposal(&id).unwrap();
+        assert_eq!(unconsumed.state, multisig::ProposalState::Pending);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -1000,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stale_approval_from_removed_signer_is_still_counted() {
+    fn test_stale_approval_from_removed_signer_is_not_counted() {
         let t = setup_multisig();
         t.contract.initialize_multisig_admin(&three_signers(&t), &2);
 
@@ -1025,8 +1030,16 @@ mod tests {
         let cfg = t.contract.get_multisig_admin().unwrap();
         assert!(!signer_present(&cfg.signers, &t.admin2));
 
-        // VF-1187-2: the stale approval cast by the now-removed admin2 still
-        // counts, and any current signer may execute the proposal.
+        // VF-1187-2 (remediated): only approvals from current signers count, so
+        // the removed admin2's approval no longer carries the proposal.
+        assert_eq!(
+            t.contract.try_execute_proposal(&t.admin3, &pause_id),
+            Err(Ok(ContractError::ThresholdNotReached))
+        );
+        assert!(!t.contract.is_paused());
+
+        // A fresh approval from a current signer completes the quorum.
+        t.contract.sign_proposal(&t.admin3, &pause_id);
         t.contract.execute_proposal(&t.admin3, &pause_id);
         assert!(t.contract.is_paused());
     }

@@ -44,15 +44,17 @@ fn setup_batch_rep() -> BatchRepTestEnv {
 
     token_admin_client.mint(&payer, &(INVOICE_AMOUNT * 20));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     let xlm_admin = Address::generate(&env);
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -173,14 +175,16 @@ fn test_single_submit_and_batch_submit_produce_same_delta() {
     let payer = Address::generate(&env);
     token_admin_client.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     let xlm_admin = Address::generate(&env);
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

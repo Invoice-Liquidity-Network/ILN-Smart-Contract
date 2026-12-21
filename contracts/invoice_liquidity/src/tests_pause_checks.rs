@@ -39,6 +39,10 @@ struct CountingDistribution;
 
 #[contractimpl]
 impl CountingDistribution {
+    pub fn interface_version(_env: Env) -> u32 {
+        crate::SUPPORTED_DISTRIBUTION_INTERFACE_VERSION
+    }
+
     pub fn accrue_lp(env: Env, _lp: Address, amount_usdc_equivalent: i128) {
         let volume: i128 = env
             .storage()
@@ -138,7 +142,7 @@ fn setup_pause() -> PauseTestEnv {
     token_admin.mint(&funder, &(INVOICE_AMOUNT * 10));
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 100));
 
@@ -147,7 +151,11 @@ fn setup_pause() -> PauseTestEnv {
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(
+        &contract_id,
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+    );
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

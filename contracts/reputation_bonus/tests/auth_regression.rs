@@ -29,9 +29,9 @@ fn setup() -> (Env, ReputationBonusContractClient<'static>, Address) {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register_contract(None, ReputationBonusContract);
+    let id = Address::generate(&env);
     let client = ReputationBonusContractClient::new(&env, &id);
-    client.init(&admin);
+    env.register_at(&id, ReputationBonusContract, (admin.clone(),));
     client.set_config(&cfg(80, 200, 100));
     (env, client, admin)
 }
@@ -47,10 +47,13 @@ fn init_twice_is_rejected_and_admin_is_unchanged() {
     let (env, client, admin) = setup();
     let attacker = Address::generate(&env);
 
-    assert_eq!(
-        client.try_init(&attacker),
-        Err(Ok(ContractError::AlreadyInitialized))
+    // Absent in the default build, `AlreadyInitialized` under `legacy-init`.
+    let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &client.address,
+        &soroban_sdk::Symbol::new(&env, "init"),
+        soroban_sdk::vec![&env, soroban_sdk::IntoVal::into_val(&attacker, &env)],
     );
+    assert!(res.is_err());
 
     // The attacker did not become admin; the original admin still can.
     assert_eq!(
@@ -63,18 +66,12 @@ fn init_twice_is_rejected_and_admin_is_unchanged() {
 
 // ── set_config ───────────────────────────────────────────────────────────────
 
+/// There is no pre-init window any more (#1447): an instance cannot be
+/// created without its admin.
 #[test]
-fn set_config_before_init_is_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let id = env.register_contract(None, ReputationBonusContract);
-    let client = ReputationBonusContractClient::new(&env, &id);
-
-    assert_eq!(
-        client.try_set_config(&cfg(80, 200, 100)),
-        Err(Ok(ContractError::ConfigErrorUnauthorized))
-    );
-    assert!(client.try_get_config().is_err());
+#[should_panic]
+fn deploy_without_admin_is_rejected() {
+    Env::default().register(ReputationBonusContract, ());
 }
 
 #[test]

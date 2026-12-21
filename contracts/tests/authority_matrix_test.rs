@@ -73,27 +73,24 @@ fn setup() -> Gov {
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    let iln_id = env.register_contract(None, InvoiceLiquidityContract);
+    let iln_id = Address::generate(&env);
     let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
-    iln.initialize(&old_admin, &usdc, &Address::generate(&env), &xlm);
+    env.register_at(&iln_id, InvoiceLiquidityContract, (old_admin.clone(), usdc.clone(), Address::generate(&env), xlm.clone(),));
 
-    let dist_id = env.register_contract(None, iln_distribution::IlnDistribution);
+    let dist_id = Address::generate(&env);
     let gov_token = env
         .register_stellar_asset_contract_v2(dist_id.clone())
         .address();
-    iln_distribution::IlnDistributionClient::new(&env, &dist_id).initialize(&iln_id, &gov_token);
+    env.register_at(
+        &dist_id,
+        iln_distribution::IlnDistribution,
+        (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+    );
     StellarAssetClient::new(&env, &gov_token).mint(&old_admin, &10_000);
 
-    let gov_id = env.register_contract(None, GovContract);
+    let gov_id = Address::generate(&env);
     let gov = GovContractClient::new(&env, &gov_id);
-    gov.initialize(
-        &iln_id,
-        &dist_id,
-        &Address::generate(&env),
-        &gov_token,
-        &old_admin,
-        &20_000_i128,
-    );
+    env.register_at(&gov_id, GovContract, (iln_id.clone(), dist_id.clone(), Address::generate(&env), gov_token.clone(), old_admin.clone(), 20_000_i128,));
     gov.set_execution_delay(&old_admin, &EXECUTION_DELAY);
     gov.checkpoint_balance(&old_admin);
     advance(&env, 12, 100);
@@ -317,12 +314,12 @@ fn g2_governance_applies_a_change_only_after_vote_and_timelock() {
     let (id, eta) = g.pass_fee_proposal(400);
     assert_eq!(g.fee_rate(), 0);
 
-    g.reach(eta - 1);
+    g.reach(eta);
     assert_eq!(
         g.gov.try_execute_proposal(&id),
         Err(Ok(GovernanceError::TimelockNotExpired))
     );
-    g.reach(eta);
+    g.reach(eta + 1);
     g.gov.execute_proposal(&id);
     assert_eq!(g.fee_rate(), 400);
     assert_eq!(
@@ -337,7 +334,7 @@ fn g3_governance_cannot_push_a_parameter_past_the_contract_bound() {
     // (finding F-01). The proposal stays `Passed` and nothing changes.
     let g = setup();
     let (id, eta) = g.pass_fee_proposal(10_001);
-    g.reach(eta);
+    g.reach(eta + 1);
     g.gov.execute_proposal(&id);
     assert_eq!(g.gov.get_proposal(&id).status, ProposalStatus::Passed);
     assert_eq!(g.fee_rate(), 0);
@@ -363,7 +360,7 @@ fn g4_emergency_pause_holds_execution_without_shortening_the_timelock() {
     );
 
     g.gov.pause(&g.old_admin);
-    g.reach(eta);
+    g.reach(eta + 1);
     assert_eq!(
         g.gov.try_execute_proposal(&id),
         Err(Ok(GovernanceError::ContractPaused))
@@ -407,9 +404,9 @@ fn g5_default_claim_follows_the_rotated_insurance_pool() {
 
     // New pool: the REAL pool so its balance and `is_claimed` flag are the
     // single source of truth for the claim outcome.
-    let new_pool_id = g.env.register_contract(None, InsurancePool);
+    let new_pool_id = Address::generate(&g.env);
     let new_pool = InsurancePoolClient::new(&g.env, &new_pool_id);
-    new_pool.initialize(&g.iln.address, &COVERAGE_CAP, &g.usdc);
+    g.env.register_at(&new_pool_id, InsurancePool, (g.iln.address.clone(), COVERAGE_CAP, g.usdc.clone(), Address::generate(&g.env),));
     new_pool.deposit_premium(&funder, &PREMIUM);
     assert!(new_pool.is_enrolled(&funder));
     assert_eq!(new_pool.get_pool_balance(), PREMIUM);

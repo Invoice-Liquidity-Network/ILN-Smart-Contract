@@ -404,9 +404,9 @@ fn test_set_max_oracle_age_unauthorized() {
     let xlm_admin = Address::generate(&env);
     let xlm = env.register_stellar_asset_contract_v2(xlm_admin.clone());
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&usdc_admin, &usdc.address(), &eurc.address(), &xlm.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc.address(), eurc.address(), xlm.address(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

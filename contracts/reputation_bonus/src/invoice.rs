@@ -14,7 +14,10 @@ pub enum InvoiceStatus {
     Defaulted,
 }
 
-
+// Merged unfinished from `dev`: it calls storage readers
+// (`read_claimed`, `read_evidence`, `read_review_window`) that do not exist in
+// this crate. Compiled out until they are written.
+#[cfg(any())]
 fn evaluate_claim_gate(env: &Env, invoice_id: u64) -> ClaimStatus {   // ADAPT: id type
     let claimed = read_claimed(env, invoice_id);                      // ADAPT: your storage readers
     let evidence = read_evidence(env, invoice_id);                    // ADAPT: Option<Evidence>

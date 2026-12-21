@@ -27,7 +27,8 @@
  *     — contains `.set(`, `.remove(`, `.transfer(`, `require_admin(` or
  *     `check_rate_limit(`.
  *   - EMITS: the entrypoint body — or a resolved helper — contains
- *     `.events().publish(`.
+ *     `.events().publish(`, or publishes a `#[contractevent]` struct literal
+ *     (`SomeEvent { .. }.publish(&env)`).
  *   - Read-only views (pure `.get(` / computation) classify as non-mutating
  *     and are not required to emit.
  *   - Callee resolution is module-aware: `mod::fn(...)` resolves against
@@ -106,8 +107,12 @@ export const MUTATION_SIGNALS: ReadonlyArray<{ name: string; re: RegExp }> = [
   { name: "rate.limit", re: /\bcheck_rate_limit\s*\(/ },
 ];
 
-/** Event publication signal. */
-export const PUBLISH_RE = /\bevents\s*\(\s*\)\s*\.publish\s*\(/;
+/**
+ * Event publication signal: the legacy `env.events().publish(..)` call, or a
+ * `#[contractevent]` struct literal published with `SomeEvent { .. }.publish(&env)`.
+ */
+export const PUBLISH_RE =
+  /\bevents\s*\(\s*\)\s*\.publish\s*\(|\}\s*\.publish\s*\(\s*&?\s*\w*env\b/;
 
 /** Max helper-resolution hops (entrypoint -> helper -> helper's helper ...). */
 export const MAX_HELPER_DEPTH = 3;
@@ -469,7 +474,9 @@ export function publishesDirectly(body: string): boolean {
 /**
  * Extract topic symbol strings from every publish() call in `body`. The first
  * argument (topics tuple) is located with bracket-depth tracking so nested
- * commas — e.g. `Symbol::new(&env, "paused")` — do not truncate it.
+ * commas — e.g. `Symbol::new(&env, "paused")` — do not truncate it. A
+ * `#[contractevent]` literal has no topic string at the call site, so its
+ * struct name is reported instead.
  */
 export function publishSymbols(body: string): string[] {
   const symbols: string[] = [];
@@ -494,6 +501,17 @@ export function publishSymbols(body: string): string[] {
     const strRe = /"([^"]+)"/g;
     let sm: RegExpExecArray | null;
     while ((sm = strRe.exec(firstArg)) !== null) symbols.push(sm[1]);
+  }
+  const typedRe = /\}\s*\.publish\s*\(\s*&?\s*\w*env\b/g;
+  while ((m = typedRe.exec(body)) !== null) {
+    let depth = 0;
+    let open = m.index;
+    for (; open >= 0; open--) {
+      if (body[open] === "}") depth++;
+      else if (body[open] === "{" && --depth === 0) break;
+    }
+    const name = /([A-Za-z_]\w*)\s*$/.exec(body.slice(0, Math.max(open, 0)));
+    if (name) symbols.push(name[1]);
   }
   return symbols;
 }

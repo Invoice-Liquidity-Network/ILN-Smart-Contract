@@ -72,14 +72,14 @@ fn setup() -> QueueRaceEnv {
     }
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 100));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     // Pre-fund the contract so refunds / payouts can be serviced in-test.
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 1000));
 
     let xlm_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let eurc_addr = Address::generate(&env);
-    contract.initialize(&admin, &usdc_addr, &eurc_addr, &xlm_id.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_id.address(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = SETUP_TIMESTAMP;

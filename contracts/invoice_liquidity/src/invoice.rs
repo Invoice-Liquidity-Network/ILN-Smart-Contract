@@ -1,6 +1,5 @@
 pub use crate::storage::DataKey as StorageKey;
 use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol};
-use soroban_sdk::testutils::storage::Persistent as _;
 
 /// A nullable BytesN<32> that works with #[contracttype] derive.
 /// In Soroban SDK 21.x, `Option<BytesN<32>>` doesn't implement the required
@@ -164,7 +163,7 @@ pub struct Invoice {
 }
 
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InvoiceParams {
     pub freelancer: Address,
     pub payer: Address,
@@ -188,6 +187,32 @@ pub enum CheckOutcome {
     Failed(u32),
 }
 
+/// Issue #1357: normalized terms of an accepted submission quote.
+///
+/// `#[contracttype]` structs cannot hold an `Option` of another custom
+/// struct under `testutils`, so (like [`ReferralCode`]) this is an enum.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcceptedTerms {
+    None,
+    Present(InvoiceParams),
+}
+
+impl AcceptedTerms {
+    pub fn to_option(&self) -> Option<InvoiceParams> {
+        match self {
+            Self::None => None,
+            Self::Present(v) => Some(v.clone()),
+        }
+    }
+}
+
+impl From<Option<InvoiceParams>> for AcceptedTerms {
+    fn from(v: Option<InvoiceParams>) -> Self {
+        v.map_or(Self::None, Self::Present)
+    }
+}
+
 /// Issue #1357: read-only preflight result for `submit_invoice`'s terms.
 /// See `quote_invoice_submission`'s doc comment for what each field means
 /// and which are backed by the exact same validation `submit_invoice` runs.
@@ -200,9 +225,9 @@ pub struct InvoiceSubmissionQuote {
     pub token_check: CheckOutcome,
     pub terms_check: CheckOutcome,
     pub payer_reputation: u32,
-    /// `Some(terms)` only when every check above is `CheckOutcome::Ok` —
+    /// `Present(terms)` only when every check above is `CheckOutcome::Ok` —
     /// the exact normalized terms `submit_invoice` would accept.
-    pub accepted_terms: Option<InvoiceParams>,
+    pub accepted_terms: AcceptedTerms,
 }
 
 /// Issue #1359: read-only per-funder breakdown of `claim_yield`'s result
@@ -806,13 +831,39 @@ pub struct LpInvoiceCursor {
     pub last_invoice_id: u64,
 }
 
+/// Issue #1355: continuation cursor, or `None` when the list is exhausted.
+///
+/// `#[contracttype]` structs cannot hold an `Option` of another custom
+/// struct under `testutils`, so (like [`ReferralCode`]) this is an enum.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum NextLpInvoiceCursor {
+    None,
+    Present(LpInvoiceCursor),
+}
+
+impl NextLpInvoiceCursor {
+    pub fn to_option(&self) -> Option<LpInvoiceCursor> {
+        match self {
+            Self::None => None,
+            Self::Present(v) => Some(v.clone()),
+        }
+    }
+}
+
+impl From<Option<LpInvoiceCursor>> for NextLpInvoiceCursor {
+    fn from(v: Option<LpInvoiceCursor>) -> Self {
+        v.map_or(Self::None, Self::Present)
+    }
+}
+
 /// One page from `list_invoices_by_lp_cursor`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LpInvoicePage {
     pub invoices: soroban_sdk::Vec<Invoice>,
     /// `None` once the current list has been fully walked.
-    pub next_cursor: Option<LpInvoiceCursor>,
+    pub next_cursor: NextLpInvoiceCursor,
 }
 
 /// Current encoding version for [`LpInvoiceCursor`]. Bump together with any
@@ -856,7 +907,7 @@ pub fn list_invoices_by_lp_cursor(
     if page_size == 0 {
         return Ok(LpInvoicePage {
             invoices: soroban_sdk::Vec::new(env),
-            next_cursor: cursor,
+            next_cursor: cursor.into(),
         });
     }
     let page_size = page_size.min(MAX_LP_INVOICE_CURSOR_PAGE_SIZE);
@@ -884,7 +935,7 @@ pub fn list_invoices_by_lp_cursor(
     if start_index >= total {
         return Ok(LpInvoicePage {
             invoices: soroban_sdk::Vec::new(env),
-            next_cursor: None,
+            next_cursor: NextLpInvoiceCursor::None,
         });
     }
 
@@ -914,7 +965,7 @@ pub fn list_invoices_by_lp_cursor(
 
     Ok(LpInvoicePage {
         invoices: result,
-        next_cursor,
+        next_cursor: next_cursor.into(),
     })
 }
 
@@ -1147,12 +1198,9 @@ pub fn set_reputation(env: &Env, profile: &ReputationProfile) {
         || old_profile.invoices_paid != profile.invoices_paid
         || old_profile.invoices_defaulted != profile.invoices_defaulted
     {
-        env.events().publish(
-            (
-                Symbol::new(env, "reputation_updated"),
-                profile.address.clone(),
-            ),
-            crate::events::ReputationUpdated {
+        crate::events::ReputationUpdatedEvent {
+            address: profile.address.clone(),
+            data: crate::events::ReputationUpdated {
                 address: profile.address.clone(),
                 old_score,
                 new_score,
@@ -1160,7 +1208,8 @@ pub fn set_reputation(env: &Env, profile: &ReputationProfile) {
                 invoices_paid: profile.invoices_paid,
                 invoices_defaulted: profile.invoices_defaulted,
             },
-        );
+        }
+        .publish(env);
     }
 }
 
@@ -1538,13 +1587,18 @@ pub struct FundQueueTtlMargins {
 /// drift before it causes an upgrade rejection (Issue #1082) or a
 /// `QueueStateArchived` failure (Issue #1013), rather than finding out only
 /// when one of those checks actually fires.
+///
+/// Contracts cannot read a TTL on-chain (the SDK exposes `get_ttl` only to
+/// tests), so a deployed instance reports every field as `None`. Operators
+/// must read live TTLs through RPC `getLedgerEntries`
+/// (`liveUntilLedgerSeq`).
 pub fn get_fund_queue_ttl_margins(env: &Env, invoice_id: u64) -> FundQueueTtlMargins {
     let threshold = crate::constants::TTL_MIN_LEDGERS_BEFORE_UPGRADE as i64;
 
     let fq_key = StorageKey::FundQueue(invoice_id);
     let (fund_queue_ttl, fund_queue_margin) = if env.storage().persistent().has(&fq_key) {
-        let ttl = env.storage().persistent().get_ttl(&fq_key);
-        (Some(ttl), Some(ttl as i64 - threshold))
+        let ttl = crate::storage::persistent_ttl(env, &fq_key);
+        (ttl, ttl.map(|t| t as i64 - threshold))
     } else {
         (None, None)
     };
@@ -1552,8 +1606,8 @@ pub fn get_fund_queue_ttl_margins(env: &Env, invoice_id: u64) -> FundQueueTtlMar
     let fqoa_key = StorageKey::FundQueueOpenedAt(invoice_id);
     let (fund_queue_opened_at_ttl, fund_queue_opened_at_margin) =
         if env.storage().persistent().has(&fqoa_key) {
-            let ttl = env.storage().persistent().get_ttl(&fqoa_key);
-            (Some(ttl), Some(ttl as i64 - threshold))
+            let ttl = crate::storage::persistent_ttl(env, &fqoa_key);
+        (ttl, ttl.map(|t| t as i64 - threshold))
         } else {
             (None, None)
         };
@@ -1561,8 +1615,8 @@ pub fn get_fund_queue_ttl_margins(env: &Env, invoice_id: u64) -> FundQueueTtlMar
     let qr_key = StorageKey::QueueResolution(invoice_id);
     let (queue_resolution_ttl, queue_resolution_margin) =
         if env.storage().persistent().has(&qr_key) {
-            let ttl = env.storage().persistent().get_ttl(&qr_key);
-            (Some(ttl), Some(ttl as i64 - threshold))
+            let ttl = crate::storage::persistent_ttl(env, &qr_key);
+        (ttl, ttl.map(|t| t as i64 - threshold))
         } else {
             (None, None)
         };

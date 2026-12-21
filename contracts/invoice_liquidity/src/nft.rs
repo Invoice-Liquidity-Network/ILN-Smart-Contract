@@ -53,10 +53,17 @@
 /// who authorized the call. Do not expose `transfer_invoice_nft` /
 /// `burn_invoice_nft` as top-level entry points without adding an explicit
 /// `from` / `owner` `require_auth` (`RR-1181-1`).
-use soroban_sdk::{contracttype, Address, Env, Symbol};
+use soroban_sdk::{contracttype, Address, Env};
 
 use crate::errors::ContractError;
-use crate::events::{InvoiceNftBurned, InvoiceNftMinted, InvoiceNftTransferred};
+use crate::events::{
+    InvoiceNftBurned,
+    InvoiceNftBurnedEvent,
+    InvoiceNftMinted,
+    InvoiceNftMintedEvent,
+    InvoiceNftTransferred,
+    InvoiceNftTransferredEvent,
+};
 use crate::storage::DataKey;
 
 /// NFT Metadata: complete information about an invoice NFT
@@ -135,20 +142,18 @@ pub fn mint_invoice_nft(
         .set(&get_nft_owner_key(invoice_id), &owner);
 
     // Publish NFT minting event (Soroban SDK: publish(topics, data))
-    env.events().publish(
-        (
-            Symbol::new(env, "invoice_nft_minted"),
-            invoice_id,
-            owner.clone(),
-        ),
-        InvoiceNftMinted {
+    InvoiceNftMintedEvent {
+        invoice_id: invoice_id,
+        owner: owner.clone(),
+        data: InvoiceNftMinted {
             invoice_id,
             owner,
             amount,
             due_date,
             timestamp: env.ledger().timestamp(),
         },
-    );
+    }
+    .publish(env);
 
     Ok(())
 }
@@ -193,20 +198,18 @@ pub fn transfer_invoice_nft(
         .set(&get_nft_owner_key(invoice_id), &to);
 
     // Publish NFT transfer event (Soroban SDK: publish(topics, data))
-    env.events().publish(
-        (
-            Symbol::new(env, "invoice_nft_transferred"),
-            invoice_id,
-            from.clone(),
-            to.clone(),
-        ),
-        InvoiceNftTransferred {
+    InvoiceNftTransferredEvent {
+        invoice_id: invoice_id,
+        from: from.clone(),
+        to: to.clone(),
+        data: InvoiceNftTransferred {
             invoice_id,
             from,
             to,
             timestamp: env.ledger().timestamp(),
         },
-    );
+    }
+    .publish(env);
 
     Ok(())
 }
@@ -242,18 +245,16 @@ pub fn burn_invoice_nft(env: &Env, invoice_id: u64, owner: Address) -> Result<()
         .remove(&get_nft_owner_key(invoice_id));
 
     // Publish NFT burn event (Soroban SDK: publish(topics, data))
-    env.events().publish(
-        (
-            Symbol::new(env, "invoice_nft_burned"),
-            invoice_id,
-            owner.clone(),
-        ),
-        InvoiceNftBurned {
+    InvoiceNftBurnedEvent {
+        invoice_id: invoice_id,
+        owner: owner.clone(),
+        data: InvoiceNftBurned {
             invoice_id,
             owner,
             timestamp: env.ledger().timestamp(),
         },
-    );
+    }
+    .publish(env);
 
     Ok(())
 }

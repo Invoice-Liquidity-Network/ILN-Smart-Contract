@@ -52,9 +52,9 @@ fn setup(iln_admin_is_governance: bool) -> T {
     let voter = Address::generate(&env);
     StellarAssetClient::new(&env, &gov_token_addr).mint(&voter, &3_000);
 
-    let gov_addr = env.register_contract(None, GovContract);
+    let gov_addr = Address::generate(&env);
     let gov = GovContractClient::new(&env, &gov_addr);
-    let iln_addr = env.register_contract(None, InvoiceLiquidityContract);
+    let iln_addr = Address::generate(&env);
     let iln = InvoiceLiquidityContractClient::new(&env, &iln_addr);
 
     let iln_admin = if iln_admin_is_governance {
@@ -64,22 +64,10 @@ fn setup(iln_admin_is_governance: bool) -> T {
     };
     let usdc = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let xlm = env.register_stellar_asset_contract_v2(Address::generate(&env));
-    iln.initialize(
-        &iln_admin,
-        &usdc.address(),
-        &Address::generate(&env),
-        &xlm.address(),
-    );
+    env.register_at(&iln_addr, InvoiceLiquidityContract, (iln_admin.clone(), usdc.address(), Address::generate(&env), xlm.address(),));
 
     let gov_admin = Address::generate(&env);
-    gov.initialize(
-        &iln_addr,
-        &Address::generate(&env),
-        &Address::generate(&env),
-        &gov_token_addr,
-        &gov_admin,
-        &GOV_TOTAL_SUPPLY,
-    );
+    env.register_at(&gov_addr, GovContract, (iln_addr.clone(), Address::generate(&env), Address::generate(&env), gov_token_addr.clone(), gov_admin.clone(), GOV_TOTAL_SUPPLY,));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -129,6 +117,10 @@ fn governance_as_iln_admin_executes_without_mocked_auths() {
     let t = setup(true);
     let id = pass_proposal(&t, ProposalAction::UpdateFeeRate(250), 250);
 
+    // Issue #979: executable strictly after the eta ledger.
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1;
+    t.env.ledger().set(ledger);
     t.gov.execute_proposal(&id);
 
     assert_eq!(t.gov.get_proposal(&id).status, ProposalStatus::Executed);
@@ -154,6 +146,10 @@ fn governance_not_iln_admin_cannot_execute_and_emits_failure_event() {
     let id = pass_proposal(&t, ProposalAction::UpdateFeeRate(250), 250);
     let eta = t.gov.get_proposal(&id).eta_ledger;
 
+    // Issue #979: executable strictly after the eta ledger.
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1;
+    t.env.ledger().set(ledger);
     t.gov.execute_proposal(&id);
 
     assert!(
@@ -171,6 +167,10 @@ fn governance_not_iln_admin_cannot_execute_and_emits_failure_event() {
 fn rejected_execution_can_be_retried_without_side_effects() {
     let t = setup(false);
     let id = pass_proposal(&t, ProposalAction::UpdateFeeRate(250), 250);
+    // Issue #979: executable strictly after the eta ledger.
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1;
+    t.env.ledger().set(ledger);
     for _ in 0..3 {
         t.gov.execute_proposal(&id);
         assert_eq!(t.gov.get_proposal(&id).status, ProposalStatus::Passed);
@@ -204,7 +204,7 @@ fn rejected_proposal_never_calls_iln() {
 }
 
 /// Ledger boundary: with an execution delay, execution at `eta - 1` is refused
-/// and at `eta` succeeds, under real (unmocked) cross-contract auth.
+/// and after `eta` succeeds, under real (unmocked) cross-contract auth.
 #[test]
 fn execution_delay_boundary_with_real_cross_contract_auth() {
     let t = setup(true);
@@ -213,7 +213,7 @@ fn execution_delay_boundary_with_real_cross_contract_auth() {
     let eta = t.gov.get_proposal(&id).eta_ledger;
 
     let mut ledger = t.env.ledger().get();
-    ledger.sequence_number = eta - 1;
+    ledger.sequence_number = eta;
     t.env.ledger().set(ledger.clone());
     assert_eq!(
         t.gov.try_execute_proposal(&id),
@@ -221,7 +221,7 @@ fn execution_delay_boundary_with_real_cross_contract_auth() {
     );
     assert_eq!(fee_rate(&t), 0);
 
-    ledger.sequence_number = eta;
+    ledger.sequence_number = eta + 1;
     t.env.ledger().set(ledger);
     t.gov.execute_proposal(&id);
     assert_eq!(fee_rate(&t), 250);

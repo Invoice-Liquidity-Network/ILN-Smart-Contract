@@ -53,15 +53,17 @@ fn setup() -> TestEnv {
     token_admin.mint(&funder, &1_000_000_000_000);
     token_admin.mint(&payer, &1_000_000_000_000);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     let xlm_admin = Address::generate(&env);
     let xlm_address = env.register_stellar_asset_contract_v2(xlm_admin).address();
 
     let eurc_address = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     TestEnv {
         env,
@@ -75,7 +77,7 @@ fn setup() -> TestEnv {
 }
 
 fn submit_standard_invoice(t: &TestEnv) -> u64 {
-    let due_date = t.env.ledger().timestamp() + DUE_DATE_OFFSET;
+    let due_date = t.env.ledger().timestamp() + 60 * 60 * 24 * 364;
     t.contract.submit_invoice(
         &t.freelancer,
         &t.payer,
@@ -525,14 +527,14 @@ fn queue_entries(t: &TestEnv, id: u64) -> std::vec::Vec<(Address, u32)> {
 }
 
 /// Fill `id`'s queue to exactly `MAX_FUND_QUEUE_LEN` with *distinct, strictly
-/// descending* scores (`100, 98, …, 2`), returning the LPs in queue order
+/// descending* scores (`99, 97, …, 1`), returning the LPs in queue order
 /// (head first). Unlike `fill_fund_queue_to_max`, positions are meaningful
 /// here: a joiner's `insert_pos` is the first index whose score is below it.
 fn fill_fund_queue_distinct_descending(t: &TestEnv, id: u64) -> std::vec::Vec<Address> {
     let mut lps = std::vec::Vec::new();
     for i in 0..MAX_FUND_QUEUE_LEN {
         let lp = Address::generate(&t.env);
-        set_lp_score_direct(t, &lp, 100 - 2 * i);
+        set_lp_score_direct(t, &lp, 99 - 2 * i);
         t.contract.join_fund_queue(&lp, &id);
         lps.push(lp);
     }
@@ -553,14 +555,14 @@ fn test_1057_head_insert_lands_at_index_zero_and_displaces_tail() {
 
     // Above every retained entry => insert at index 0, evicting only the tail.
     let joiner = Address::generate(&t.env);
-    set_lp_score_direct(&t, &joiner, 101);
+    set_lp_score_direct(&t, &joiner, 100);
     t.contract.join_fund_queue(&joiner, &id);
 
     let q = queue_entries(&t, id);
     assert_eq!(
         q.len() as u32, MAX_FUND_QUEUE_LEN, "a displacing join keeps the bound");
     assert_eq!(q[0].0, joiner, "a top score must land at the head");
-    assert_eq!(q[0].1, 101);
+    assert_eq!(q[0].1, 100);
     assert_eq!(
         q[1].0, original[0],
         "the displaced ordering must shift every retained entry down one"
@@ -568,7 +570,7 @@ fn test_1057_head_insert_lands_at_index_zero_and_displaces_tail() {
     assert_eq!(
         q[MAX_FUND_QUEUE_LEN as usize - 1].0,
         original[MAX_FUND_QUEUE_LEN as usize - 2],
-        "only the old tail (score 2) may be displaced"
+        "only the old tail (score 1) may be displaced"
     );
     for pair in q.windows(2) {
         assert!(
@@ -584,18 +586,18 @@ fn test_1057_middle_score_insert_lands_in_sorted_position() {
     let id = submit_standard_invoice(&t);
     let original = fill_fund_queue_distinct_descending(&t, id);
 
-    // Score 51 slots between the 52 at index 24 and the 50 at index 25.
+    // Score 50 slots between the 51 at index 24 and the 49 at index 25.
     let joiner = Address::generate(&t.env);
-    set_lp_score_direct(&t, &joiner, 51);
+    set_lp_score_direct(&t, &joiner, 50);
     t.contract.join_fund_queue(&joiner, &id);
 
     let q = queue_entries(&t, id);
     assert_eq!(
         q.len() as u32, MAX_FUND_QUEUE_LEN);
-    assert_eq!(q[24].1, 52, "the preceding entry keeps the next-higher score");
-    assert_eq!(q[25].0, joiner, "score 51 must land at index 25");
-    assert_eq!(q[25].1, 51);
-    assert_eq!(q[26].1, 50, "the following entry is the next-lower score");
+    assert_eq!(q[24].1, 51, "the preceding entry keeps the next-higher score");
+    assert_eq!(q[25].0, joiner, "score 50 must land at index 25");
+    assert_eq!(q[25].1, 50);
+    assert_eq!(q[26].1, 49, "the following entry is the next-lower score");
     for pair in q.windows(2) {
         assert!(pair[0].1 > pair[1].1, "queue must stay strictly descending");
     }
@@ -610,12 +612,12 @@ fn test_1057_middle_score_insert_lands_in_sorted_position() {
 fn test_1057_admission_boundary_tail_plus_one_is_admitted() {
     let t = setup();
     let id = submit_standard_invoice(&t);
-    let _ = fill_fund_queue_distinct_descending(&t, id); // tail score is 2
+    let _ = fill_fund_queue_distinct_descending(&t, id); // tail score is 1
 
     // Exactly one point above the tail: admitted (a strict win), and it lands
     // in the freed tail slot at index MAX - 1.
     let joiner = Address::generate(&t.env);
-    set_lp_score_direct(&t, &joiner, 3);
+    set_lp_score_direct(&t, &joiner, 2);
     t.contract.join_fund_queue(&joiner, &id);
 
     let q = queue_entries(&t, id);
@@ -625,7 +627,7 @@ fn test_1057_admission_boundary_tail_plus_one_is_admitted() {
         "score == tail + 1 must be admitted, keeping the bound"
     );
     assert_eq!(q[MAX_FUND_QUEUE_LEN as usize - 1].0, joiner);
-    assert_eq!(q[MAX_FUND_QUEUE_LEN as usize - 1].1, 3);
+    assert_eq!(q[MAX_FUND_QUEUE_LEN as usize - 1].1, 2);
 }
 
 #[test]
@@ -635,10 +637,10 @@ fn test_1057_admission_boundary_tail_score_is_rejected() {
     let _ = fill_fund_queue_distinct_descending(&t, id);
     let full = queue_entries(&t, id);
 
-    // Equal to the tail score (2): the bound requires a *strict* win, so this
+    // Equal to the tail score (1): the bound requires a *strict* win, so this
     // must be rejected and must leave the queue byte-identical.
     let latecomer = Address::generate(&t.env);
-    set_lp_score_direct(&t, &latecomer, 2);
+    set_lp_score_direct(&t, &latecomer, 1);
     let res = t.contract.try_join_fund_queue(&latecomer, &id);
     assert_eq!(res, Err(Ok(ContractError::QueueFull)));
 
@@ -657,7 +659,7 @@ fn test_1057_displacing_head_insert_requires_lp_authorization() {
     let original = fill_fund_queue_distinct_descending(&t, id);
 
     let joiner = Address::generate(&t.env);
-    set_lp_score_direct(&t, &joiner, 101);
+    set_lp_score_direct(&t, &joiner, 100);
     // Replace the permissive all-auths mode with an explicit, empty list so
     // `require_lp` -> `joiner.require_auth()` genuinely fails.
     t.env.mock_auths(&[]);
@@ -692,7 +694,7 @@ fn test_1057_displacing_insert_does_not_reset_queue_opened_at() {
     // `resolve_fund_queue`'s maturity gate by re-joining.
     advance_ledgers(&t.env, 50);
     let joiner = Address::generate(&t.env);
-    set_lp_score_direct(&t, &joiner, 101);
+    set_lp_score_direct(&t, &joiner, 100);
     t.contract.join_fund_queue(&joiner, &id);
 
     assert_eq!(

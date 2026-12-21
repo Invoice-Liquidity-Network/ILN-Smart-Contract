@@ -23,6 +23,7 @@ the narrative.
 
 | Instruction | Inferred gate | Source |
 | ----------- | ------------- | ------ |
+| `__constructor` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `add_identity_oracle` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `add_price_source` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `add_token` | Admin; rate-limited | `contracts/invoice_liquidity/src/lib.rs` |
@@ -47,24 +48,35 @@ the narrative.
 | `get_circuit_recovery_state` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_config` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_contract_stats` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_fee_recipient_address` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_fee_tiers` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_fund_queue_ttl_margins` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_funder_yield_breakdown` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_funding_allocation` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_identity_oracles` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_identity_quorum` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_initialization_state` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_insurance_pool` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_invoice` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_invoice_count` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_invoice_lifecycle_timestamps` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_invoices_batch` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_max_oracle_age` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_max_price_deviation_bps` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_migration_status` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_multisig_admin` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_multisig_proposal` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_oracle_for_token` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_oracle_health` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_oracle_price_source_health` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_oracle_status` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_outstanding_principal` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_pending_payout` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_pending_refund_breakdown` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_pending_signer_rotation` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_price_oracle` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_price_sources` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_price_with_provenance` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_protocol_status` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_recent_admin_actions` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_referral_stats` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
@@ -74,6 +86,7 @@ the narrative.
 | `get_top_payers` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_twap_price` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_twap_window` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `get_upgrade_authority` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_verified_price` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `get_version` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `initialize` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
@@ -83,6 +96,8 @@ the narrative.
 | `is_twap_enabled` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `join_fund_queue` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `list_invoices_by_lp` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `list_invoices_by_lp_cursor` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `list_invoices_by_payer` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `list_invoices_by_submitter` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `lp_score` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `mark_paid` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
@@ -91,6 +106,7 @@ the narrative.
 | `min_payer_reputation` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `pause` | Admin | `contracts/invoice_liquidity/src/lib.rs` |
 | `payer_score` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `preview_token_conversion` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `propose_pause` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `propose_remove_token` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `propose_rotate_signer` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
@@ -100,6 +116,8 @@ the narrative.
 | `propose_update_multisig` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `query_nft_metadata` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `query_nft_owner` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `quote_invoice_submission` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
+| `quote_settlement` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `record_twap_sample` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `recover_fund_queue` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `register_oracle` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
@@ -116,6 +134,7 @@ the narrative.
 | `resolve_fund_queue` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `set_admin` | Admin; rate-limited | `contracts/invoice_liquidity/src/lib.rs` |
 | `set_distribution_contract` | Admin; rate-limited | `contracts/invoice_liquidity/src/lib.rs` |
+| `set_fee_recipient` | Admin; rate-limited | `contracts/invoice_liquidity/src/lib.rs` |
 | `set_identity_quorum` | Anyone | `contracts/invoice_liquidity/src/lib.rs` |
 | `set_insurance_pool` | Admin; rate-limited | `contracts/invoice_liquidity/src/lib.rs` |
 | `set_max_invoice_amount` | Admin; rate-limited | `contracts/invoice_liquidity/src/lib.rs` |
@@ -146,6 +165,7 @@ the narrative.
 
 | Instruction | Inferred gate | Source |
 | ----------- | ------------- | ------ |
+| `__constructor` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `cast_vote` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
 | `checkpoint_balance` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
 | `compute_eta` | Anyone | `contracts/iln_governance/src/lib.rs` |
@@ -157,10 +177,12 @@ the narrative.
 | `execute_proposal` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_applied_vote_weight` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_delegate` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_delegation_path` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_eligible_checkpoint` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_execution_delay` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_execution_nonce` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_gov_token_total_supply` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_insurance_pool_contract` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_max_delegation_depth` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_max_scheduled_eta` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_min_proposal_balance` | Anyone | `contracts/iln_governance/src/lib.rs` |
@@ -171,8 +193,13 @@ the narrative.
 | `get_proposal_deposit` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_proposal_deposit_sink` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_proposal_eta` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_proposal_execution_delay` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_proposal_proposer` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_proposal_timelock_policy` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_storage_version` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_timelock_policy_version` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_timelock_status` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `get_upgrade_authority` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_veto_approvals` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_veto_disable_record` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `get_veto_reason_hash` | Anyone | `contracts/iln_governance/src/lib.rs` |
@@ -189,9 +216,11 @@ the narrative.
 | `is_quadratic_voting_enabled` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `is_veto_power_enabled` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `list_proposals` | Anyone | `contracts/iln_governance/src/lib.rs` |
+| `migrate` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `pause` | Anyone | `contracts/iln_governance/src/lib.rs` |
 | `set_execution_delay` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
 | `set_gov_token_total_supply` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
+| `set_insurance_pool` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
 | `set_max_delegation_depth` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
 | `set_min_proposal_balance` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
 | `set_min_proposal_deposit` | Caller (require_auth) | `contracts/iln_governance/src/lib.rs` |
@@ -206,23 +235,36 @@ the narrative.
 
 | Instruction | Inferred gate | Source |
 | ----------- | ------------- | ------ |
+| `__constructor` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `accrue_lp` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `accrue_settlement` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `claim_tokens` | Caller (require_auth) | `contracts/iln_distribution/src/lib.rs` |
 | `get_accrual` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `get_accrual_breakdown` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `get_freelancer_reward_rate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `get_lp_reward_rate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `get_payer_reward_rate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `get_rate_checkpoint` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `get_rate_checkpoint_count` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `get_reward_balance` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `get_storage_version` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `get_upgrade_authority` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `init_rate_checkpoints` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `initialize` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `interface_version` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `migrate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `set_freelancer_reward_rate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `set_lp_reward_rate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 | `set_payer_reward_rate` | Anyone | `contracts/iln_distribution/src/lib.rs` |
+| `set_upgrade_authority` | Caller (require_auth) | `contracts/iln_distribution/src/lib.rs` |
+| `upgrade` | Caller (require_auth) | `contracts/iln_distribution/src/lib.rs` |
 | `verify_mint_authority` | Anyone | `contracts/iln_distribution/src/lib.rs` |
 
 ## `insurance_pool`
 
 | Instruction | Inferred gate | Source |
 | ----------- | ------------- | ------ |
+| `__constructor` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `calculate_premium_amount` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `calculate_premium_rate_bps` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `cancel_admin_transfer` | Admin | `contracts/insurance_pool/src/lib.rs` |
@@ -251,13 +293,16 @@ the narrative.
 | `get_review_window_seconds` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `get_risk_multiplier_denominator` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `get_risk_multiplier_numerator` | Anyone | `contracts/insurance_pool/src/lib.rs` |
+| `get_storage_version` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `get_tiered_coverage` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `get_token_address` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `get_total_reserve` | Anyone | `contracts/insurance_pool/src/lib.rs` |
+| `get_upgrade_authority` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `increment_default_count` | Admin | `contracts/insurance_pool/src/lib.rs` |
 | `initialize` | Caller (require_auth) | `contracts/insurance_pool/src/lib.rs` |
 | `is_claimed` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `is_solvency_circuit_open` | Anyone | `contracts/insurance_pool/src/lib.rs` |
+| `migrate` | Anyone | `contracts/insurance_pool/src/lib.rs` |
 | `propose_admin_transfer` | Admin | `contracts/insurance_pool/src/lib.rs` |
 | `propose_coverage_change` | Admin | `contracts/insurance_pool/src/lib.rs` |
 | `propose_risk_multiplier` | Admin | `contracts/insurance_pool/src/lib.rs` |
@@ -272,18 +317,25 @@ the narrative.
 | `set_reputation_contract` | Admin | `contracts/insurance_pool/src/lib.rs` |
 | `set_review_window_seconds` | Admin | `contracts/insurance_pool/src/lib.rs` |
 | `set_risk_multiplier` | Admin | `contracts/insurance_pool/src/lib.rs` |
+| `set_upgrade_authority` | Caller (require_auth) | `contracts/insurance_pool/src/lib.rs` |
 | `submit_claim_evidence` | Admin | `contracts/insurance_pool/src/lib.rs` |
 | `top_up_backstop` | Admin | `contracts/insurance_pool/src/lib.rs` |
+| `upgrade` | Caller (require_auth) | `contracts/insurance_pool/src/lib.rs` |
 
 ## `reputation_bonus`
 
 | Instruction | Inferred gate | Source |
 | ----------- | ------------- | ------ |
+| `__constructor` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
 | `get_config` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
 | `get_reputation` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
+| `get_storage_version` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
+| `get_upgrade_authority` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
 | `handle_default` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
 | `init` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
 | `mark_paid` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
-| `set_config` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
+| `migrate` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
+| `set_config` | Admin | `contracts/reputation_bonus/src/lib.rs` |
 | `submit_invoice` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
 | `update_config` | Anyone | `contracts/reputation_bonus/src/lib.rs` |
+| `upgrade` | Caller (require_auth) | `contracts/reputation_bonus/src/lib.rs` |

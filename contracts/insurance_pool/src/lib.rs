@@ -20,10 +20,15 @@
 #[cfg(test)]
 extern crate std;
 
+// Not wired into any entry point yet, and it needs a heap allocator, which the
+// contract WASM does not provide. Compiled for its tests only.
+#[cfg(test)]
 mod claim_prioritization;
 mod insurance_interface;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod tests_event_snapshots;
 #[cfg(test)]
 mod tests_custody;
 
@@ -32,8 +37,8 @@ pub use insurance_interface::{
 };
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, BytesN, Env, IntoVal, Symbol, Val,
+    contract, contractevent, contracterror, contractimpl, contracttype, panic_with_error, token,
+    Address, BytesN, ContractExecutable, Env, IntoVal, Symbol, Val,
 };
 
 /// Minimum defaults on a single (lp, payer) pair before the collusion
@@ -48,6 +53,10 @@ pub const COLLUSION_PAIR_SHARE_FLAG_BPS: u32 = 5_000;
 
 /// Timelock delay (in seconds) enforced between proposing and executing an
 /// admin action, and before which a proposal may be cancelled (Issue #542).
+/// Issue #1444: storage schema version written by this code. Bump it, and
+/// add a step to `migrate`, whenever the storage layout changes.
+pub const CURRENT_STORAGE_VERSION: u32 = 1;
+
 pub const TIMELOCK_DELAY_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
 
 /// Seconds in an average month, used to monthly-ize historical claim data
@@ -144,6 +153,11 @@ pub enum DataKey {
     BalanceCap,
     /// Ledger timestamp the pool was initialized at (Issue #pool-health).
     InitializedAt,
+    /// Issue #1444: storage schema version (see `CURRENT_STORAGE_VERSION`).
+    StorageVersion,
+    /// Issue #1444: the only address allowed to replace this contract's
+    /// WASM — the governance contract in production (ADR-015).
+    UpgradeAuthority,
     /// Count of distinct LPs currently enrolled (Issue #pool-health) — since
     /// Soroban storage can't be iterated, this running counter is
     /// maintained alongside the per-LP `Enrolled` flag rather than derived.
@@ -219,6 +233,14 @@ pub struct SolvencyCircuitTripped {
     pub reserve: i128,
 }
 
+/// Issue #1448: on-chain event for [`SolvencyCircuitTripped`]. Topics `("solv_trip")`, data
+/// the `SolvencyCircuitTripped` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["solv_trip"], data_format = "single-value")]
+pub struct SolvencyCircuitTrippedEvent {
+    pub data: SolvencyCircuitTripped,
+}
+
 /// Payload of the `solvency_reset` event (Issue #826), emitted when a
 /// governance action resumes claim payouts after a circuit trip.
 #[contracttype]
@@ -228,6 +250,14 @@ pub struct SolvencyCircuitReset {
     pub ratio_bps: u32,
     /// Liquid reserve (pool `Balance`) observed at the reset.
     pub reserve: i128,
+}
+
+/// Issue #1448: on-chain event for [`SolvencyCircuitReset`]. Topics `("solv_rst")`, data
+/// the `SolvencyCircuitReset` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["solv_rst"], data_format = "single-value")]
+pub struct SolvencyCircuitResetEvent {
+    pub data: SolvencyCircuitReset,
 }
 
 /// On-chain evidence attached to a defaulted invoice's claim (Issue #828).
@@ -253,6 +283,18 @@ pub struct PairDefaultRecorded {
     pub pair_count: u32,
 }
 
+/// Issue #1448: on-chain event for [`PairDefaultRecorded`]. Topics `("pair_def", lp, payer)`, data
+/// the `PairDefaultRecorded` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["pair_def"], data_format = "single-value")]
+pub struct PairDefaultRecordedEvent {
+    #[topic]
+    pub lp: Address,
+    #[topic]
+    pub payer: Address,
+    pub data: PairDefaultRecorded,
+}
+
 /// Payload of the `backstop_topup` event (Issue #827).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -263,48 +305,290 @@ pub struct BackstopTopUp {
     pub backstop_balance: i128,
 }
 
+/// Issue #1448: on-chain event for [`BackstopTopUp`]. Topics `("back_top", from)`, data
+/// the `BackstopTopUp` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["back_top"], data_format = "single-value")]
+pub struct BackstopTopUpEvent {
+    #[topic]
+    pub from: Address,
+    pub data: BackstopTopUp,
+}
+
+// ── Issue #1448: scalar-payload events ─────────────────────────────────
+// Each mirrors a pre-#[contractevent] `publish` call byte for byte: the
+// prefix topic is the old symbol, `#[topic]` fields follow in the old
+// order, and the data format reproduces the old data value (a single
+// value, a tuple as `vec`, or `()` as an empty single-value, i.e. Void).
+
+/// Pool created. Topics `("init", admin)`, data `coverage`.
+#[contractevent(topics = ["init"], data_format = "single-value")]
+pub struct PoolInitialized {
+    #[topic]
+    pub admin: Address,
+    pub coverage: i128,
+}
+
+/// Timelocked coverage change proposed. Topics `("cov_prop")`, data
+/// `(new_coverage, eta)`.
+#[contractevent(topics = ["cov_prop"], data_format = "vec")]
+pub struct CoverageChangeProposed {
+    pub new_coverage: i128,
+    pub eta: u64,
+}
+
+/// Coverage change applied. Topics `("cov_exec")`, data `new_coverage`.
+#[contractevent(topics = ["cov_exec"], data_format = "single-value")]
+pub struct CoverageChangeExecuted {
+    pub new_coverage: i128,
+}
+
+/// Pending coverage change cancelled. Topics `("cov_cncl")`, no data.
+#[contractevent(topics = ["cov_cncl"], data_format = "single-value")]
+pub struct CoverageChangeCancelled {}
+
+/// Admin transfer proposed. Topics `("adm_prop", new_admin)`, data `eta`.
+#[contractevent(topics = ["adm_prop"], data_format = "single-value")]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub new_admin: Address,
+    pub eta: u64,
+}
+
+/// Admin transfer applied. Topics `("adm_exec")`, data `new_admin`.
+#[contractevent(topics = ["adm_exec"], data_format = "single-value")]
+pub struct AdminTransferExecuted {
+    pub new_admin: Address,
+}
+
+/// Pending admin transfer cancelled. Topics `("adm_cncl")`, no data.
+#[contractevent(topics = ["adm_cncl"], data_format = "single-value")]
+pub struct AdminTransferCancelled {}
+
+/// Governance set coverage. Topics `("cov_gov")`, data
+/// `(old_coverage, new_coverage)`.
+#[contractevent(topics = ["cov_gov"], data_format = "vec")]
+pub struct CoverageSetByGovernance {
+    pub old_coverage: i128,
+    pub new_coverage: i128,
+}
+
+/// Governance set the premium rate. Topics `("prem_gov")`, data
+/// `(old_rate, rate)`.
+#[contractevent(topics = ["prem_gov"], data_format = "vec")]
+pub struct PremiumRateSetByGovernance {
+    pub old_rate: i128,
+    pub rate: i128,
+}
+
+/// Balance cap set. Topics `("cap_set")`, data `cap`.
+#[contractevent(topics = ["cap_set"], data_format = "single-value")]
+pub struct BalanceCapSet {
+    pub cap: i128,
+}
+
+/// Minimum reserve ratio set. Topics `("resv_min")`, data `bps`.
+#[contractevent(topics = ["resv_min"], data_format = "single-value")]
+pub struct MinReserveRatioSet {
+    pub bps: u32,
+}
+
+/// Backstop funding share set. Topics `("back_bps")`, data `bps`.
+#[contractevent(topics = ["back_bps"], data_format = "single-value")]
+pub struct BackstopFundingBpsSet {
+    pub bps: u32,
+}
+
+/// Claim evidence recorded. Topics `("evidence", invoice_id)`, data the
+/// `ClaimEvidence` record.
+#[contractevent(topics = ["evidence"], data_format = "single-value")]
+pub struct ClaimEvidenceSubmitted {
+    #[topic]
+    pub invoice_id: u64,
+    pub evidence: ClaimEvidence,
+}
+
+/// Claim review window set. Topics `("rev_wnd")`, data `seconds`.
+#[contractevent(topics = ["rev_wnd"], data_format = "single-value")]
+pub struct ReviewWindowSet {
+    pub seconds: u64,
+}
+
+/// LP enrolled. Topics `("enrolled", lp)`, no data.
+#[contractevent(topics = ["enrolled"], data_format = "single-value")]
+pub struct LpEnrolled {
+    #[topic]
+    pub lp: Address,
+}
+
+/// Premium deposited. Topics `("premium", lp)`, data `amount`.
+#[contractevent(topics = ["premium"], data_format = "single-value")]
+pub struct PremiumDeposited {
+    #[topic]
+    pub lp: Address,
+    pub amount: i128,
+}
+
+/// Claim paid out. Topics `("claimed", invoice_id)`, data `payout`.
+#[contractevent(topics = ["claimed"], data_format = "single-value")]
+pub struct ClaimPaid {
+    #[topic]
+    pub invoice_id: u64,
+    pub payout: i128,
+}
+
+/// Issue #1444: the contract's WASM was replaced. The new code takes effect
+/// when the invocation that called `upgrade` completes.
+#[contractevent(topics = ["upgraded"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub authority: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub storage_version: u32,
+}
+
+/// Issue #1444: `migrate` moved storage to a newer schema version.
+#[contractevent(topics = ["migrated"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMigrated {
+    pub from_version: u32,
+    pub to_version: u32,
+}
+
+/// Issue #1444: the upgrade authority was handed to a new address.
+#[contractevent(topics = ["upg_auth"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeAuthorityChanged {
+    #[topic]
+    pub old_authority: Address,
+    pub new_authority: Address,
+}
+
+/// Issue #1448: published under the `"rm_prop"` topic.
+#[contractevent(topics = ["rm_prop"], data_format = "vec")]
+pub struct RiskMultiplierProposed {
+    pub numerator: i128,
+    pub denominator: i128,
+    pub eta: u64,
+}
+
+/// Issue #1448: published under the `"rm_exec"` topic.
+#[contractevent(topics = ["rm_exec"], data_format = "vec")]
+pub struct RiskMultiplierExecuted {
+    pub old_numerator: i128,
+    pub old_denominator: i128,
+    pub numerator: i128,
+    pub denominator: i128,
+}
+
+/// Issue #1448: published under the `"rm_cncl"` topic; no data.
+#[contractevent(topics = ["rm_cncl"], data_format = "single-value")]
+pub struct RiskMultiplierCancelled {}
+
 #[contract]
 pub struct InsurancePool;
 
 #[contractimpl]
 impl InsurancePool {
-/// Initialise the pool.
-///
-/// # Arguments
-/// * `env` — host environment
-/// * `admin` — see signature
-/// * `coverage` — see signature
-/// * `token` — see signature
-///
-/// # Returns
-/// * `Ok(...)` on success; see Errors
-///
-/// # Errors
-/// * Authorization / validation errors as defined by this contract
-///
-/// Access: Caller (require_auth)
-pub fn initialize(
+    /// Issue #1447: one-time initialization, run atomically with deployment.
+    ///
+    /// * `admin` — authorised to file claims (in production, the liquidity
+    ///   contract address acting on a confirmed default).
+    /// * `coverage` — flat per-claim compensation cap (in token stroops).
+    /// * `token` — address of the token contract for real transfers (Issue #527).
+    /// * `upgrade_authority` — the only address allowed to `upgrade` this
+    ///   contract (Issue #1444); the governance contract in production.
+    ///
+    /// Unlike the old `initialize`, this does not call `admin.require_auth()`:
+    /// that only proved the named admin consented, it never stopped a
+    /// front-runner from initializing with their own admin. Running inside
+    /// the deployment closes that window, and it lets a contract (the ILN
+    /// core) be named as admin, which cannot co-sign a deploy transaction.
+    pub fn __constructor(
         env: Env,
         admin: Address,
         coverage: i128,
         token: Address,
+        upgrade_authority: Address,
     ) -> Result<(), InsuranceError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(InsuranceError::AlreadyInitialized);
-        }
-        if coverage <= 0 {
-            return Err(InsuranceError::InvalidAmount);
-        }
-        admin.require_auth();
-        let storage = env.storage().instance();
-        storage.set(&DataKey::Admin, &admin);
-        storage.set(&DataKey::Balance, &0i128);
-        storage.set(&DataKey::Coverage, &coverage);
-        storage.set(&DataKey::TokenAddress, &token);
-        storage.set(&DataKey::InitializedAt, &env.ledger().timestamp());
+        Self::init_state(&env, admin, coverage, token, upgrade_authority)
+    }
 
-        env.events()
-            .publish((symbol_short!("init"), admin), coverage);
+    // ── Issue #1444: governed upgrade path (ADR-015) ──────────────
+
+    /// Replace this contract's WASM. Only the upgrade authority (the
+    /// governance contract, through a timelocked proposal) may call it.
+    /// Storage is untouched; call `migrate` afterwards to apply any schema
+    /// change shipped with the new code.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), InsuranceError> {
+        let authority = Self::get_upgrade_authority(env.clone())?;
+        authority.require_auth();
+        ContractUpgraded {
+            authority,
+            new_wasm_hash: new_wasm_hash.clone(),
+            storage_version: Self::get_storage_version(env.clone()),
+        }
+        .publish(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+        Ok(())
+    }
+
+    /// Move storage forward to `CURRENT_STORAGE_VERSION` of the running
+    /// code. Idempotent and argument-free, so it is safe for anyone to
+    /// call: it can only apply the migration that governance approved by
+    /// approving the WASM. Returns the resulting version.
+    pub fn migrate(env: Env) -> u32 {
+        let from_version = Self::get_storage_version(env.clone());
+        if from_version >= CURRENT_STORAGE_VERSION {
+            return from_version;
+        }
+        // Add per-version migration steps here as the schema evolves.
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        StorageMigrated {
+            from_version,
+            to_version: CURRENT_STORAGE_VERSION,
+        }
+        .publish(&env);
+        CURRENT_STORAGE_VERSION
+    }
+
+    /// Storage schema version of this instance. Instances created before
+    /// Issue #1444 have no version key and report 1.
+    pub fn get_storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// The address allowed to call `upgrade`.
+    pub fn get_upgrade_authority(env: Env) -> Result<Address, InsuranceError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::UpgradeAuthority)
+            .ok_or(InsuranceError::NotInitialized)
+    }
+
+    /// Hand the upgrade authority to `new_authority` (e.g. a redeployed
+    /// governance contract). Only the current authority may call it.
+    pub fn set_upgrade_authority(
+        env: Env,
+        new_authority: Address,
+    ) -> Result<(), InsuranceError> {
+        let old_authority = Self::get_upgrade_authority(env.clone())?;
+        old_authority.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::UpgradeAuthority, &new_authority);
+        UpgradeAuthorityChanged {
+            old_authority,
+            new_authority,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -490,8 +774,8 @@ pub fn propose_risk_multiplier(
         storage.set(&DataKey::PendingRiskMultiplierDenominator, &denominator);
         storage.set(&DataKey::RiskMultiplierEta, &eta);
 
-        env.events()
-            .publish((symbol_short!("rm_prop"),), (numerator, denominator, eta));
+        RiskMultiplierProposed { numerator: numerator, denominator: denominator, eta: eta }
+.publish(&env);
         Ok(eta)
     }
 
@@ -523,10 +807,8 @@ pub fn execute_risk_multiplier(env: Env) -> Result<(), InsuranceError> {
         storage.remove(&DataKey::PendingRiskMultiplierDenominator);
         storage.remove(&DataKey::RiskMultiplierEta);
 
-        env.events().publish(
-            (symbol_short!("rm_exec"),),
-            (old_num, old_den, numerator, denominator),
-        );
+        RiskMultiplierExecuted { old_numerator: old_num, old_denominator: old_den, numerator: numerator, denominator: denominator }
+.publish(&env);
         Ok(())
     }
 
@@ -551,7 +833,8 @@ pub fn cancel_risk_multiplier(env: Env) -> Result<(), InsuranceError> {
         storage.remove(&DataKey::PendingRiskMultiplierNumerator);
         storage.remove(&DataKey::PendingRiskMultiplierDenominator);
         storage.remove(&DataKey::RiskMultiplierEta);
-        env.events().publish((symbol_short!("rm_cncl"),), ());
+        RiskMultiplierCancelled {}
+.publish(&env);
         Ok(())
     }
 
@@ -777,8 +1060,7 @@ pub fn propose_coverage_change(env: Env, new_coverage: i128) -> Result<u64, Insu
         storage.set(&DataKey::PendingCoverage, &new_coverage);
         storage.set(&DataKey::CoverageEta, &eta);
 
-        env.events()
-            .publish((symbol_short!("cov_prop"),), (new_coverage, eta));
+        CoverageChangeProposed { new_coverage, eta }.publish(&env);
         Ok(eta)
     }
 
@@ -802,8 +1084,7 @@ pub fn execute_coverage_change(env: Env) -> Result<(), InsuranceError> {
         storage.remove(&DataKey::PendingCoverage);
         storage.remove(&DataKey::CoverageEta);
 
-        env.events()
-            .publish((symbol_short!("cov_exec"),), new_coverage);
+        CoverageChangeExecuted { new_coverage }.publish(&env);
         Ok(())
     }
 
@@ -827,7 +1108,7 @@ pub fn cancel_coverage_change(env: Env) -> Result<(), InsuranceError> {
         }
         storage.remove(&DataKey::PendingCoverage);
         storage.remove(&DataKey::CoverageEta);
-        env.events().publish((symbol_short!("cov_cncl"),), ());
+        CoverageChangeCancelled {}.publish(&env);
         Ok(())
     }
 
@@ -856,8 +1137,7 @@ pub fn propose_admin_transfer(env: Env, new_admin: Address) -> Result<u64, Insur
         storage.set(&DataKey::PendingAdmin, &new_admin);
         storage.set(&DataKey::AdminEta, &eta);
 
-        env.events()
-            .publish((symbol_short!("adm_prop"), new_admin), eta);
+        AdminTransferProposed { new_admin, eta }.publish(&env);
         Ok(eta)
     }
 
@@ -900,8 +1180,7 @@ pub fn execute_admin_transfer(env: Env) -> Result<(), InsuranceError> {
         storage.remove(&DataKey::PendingAdmin);
         storage.remove(&DataKey::AdminEta);
 
-        env.events()
-            .publish((symbol_short!("adm_exec"),), new_admin);
+        AdminTransferExecuted { new_admin }.publish(&env);
         Ok(())
     }
 
@@ -925,7 +1204,7 @@ pub fn cancel_admin_transfer(env: Env) -> Result<(), InsuranceError> {
         }
         storage.remove(&DataKey::PendingAdmin);
         storage.remove(&DataKey::AdminEta);
-        env.events().publish((symbol_short!("adm_cncl"),), ());
+        AdminTransferCancelled {}.publish(&env);
         Ok(())
     }
 
@@ -982,8 +1261,11 @@ pub fn set_coverage_via_governance(env: Env, new_coverage: i128) -> Result<(), I
             .instance()
             .set(&DataKey::Coverage, &new_coverage);
 
-        env.events()
-            .publish((symbol_short!("cov_gov"),), (old_coverage, new_coverage));
+        CoverageSetByGovernance {
+            old_coverage,
+            new_coverage,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1020,8 +1302,11 @@ pub fn set_premium_rate_via_governance(
             .instance()
             .set(&DataKey::BasePremiumRateBps, &rate_bps);
 
-        env.events()
-            .publish((symbol_short!("prem_gov"),), (old_rate as i128, rate_bps as i128));
+        PremiumRateSetByGovernance {
+            old_rate: old_rate as i128,
+            rate: rate_bps as i128,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1055,7 +1340,7 @@ pub fn set_balance_cap(env: Env, cap: i128) -> Result<(), InsuranceError> {
         } else {
             env.storage().instance().set(&DataKey::BalanceCap, &cap);
         }
-        env.events().publish((symbol_short!("cap_set"),), cap);
+        BalanceCapSet { cap }.publish(&env);
         Ok(())
     }
 
@@ -1137,7 +1422,7 @@ pub fn set_min_reserve_ratio_bps(env: Env, bps: u32) -> Result<(), InsuranceErro
         env.storage()
             .instance()
             .set(&DataKey::MinReserveRatioBps, &bps);
-        env.events().publish((symbol_short!("resv_min"),), bps);
+        MinReserveRatioSet { bps }.publish(&env);
         Ok(())
     }
 
@@ -1214,10 +1499,13 @@ pub fn reset_solvency_circuit(env: Env) -> Result<(), InsuranceError> {
         env.storage()
             .instance()
             .remove(&DataKey::SolvencyCircuitOpenFlag);
-        env.events().publish(
-            (symbol_short!("solv_rst"),),
-            SolvencyCircuitReset { ratio_bps, reserve },
-        );
+        SolvencyCircuitResetEvent {
+            data: SolvencyCircuitReset {
+                ratio_bps,
+                reserve,
+            },
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1266,10 +1554,13 @@ pub fn reset_solvency_circuit(env: Env) -> Result<(), InsuranceError> {
         env.storage()
             .instance()
             .set(&DataKey::SolvencyCircuitOpenFlag, &true);
-        env.events().publish(
-            (symbol_short!("solv_trip"),),
-            SolvencyCircuitTripped { ratio_bps, reserve },
-        );
+        SolvencyCircuitTrippedEvent {
+            data: SolvencyCircuitTripped {
+                ratio_bps,
+                reserve,
+            },
+        }
+        .publish(env);
     }
 
     // ── Issue #827: protocol capital backstop ────────────────────────────
@@ -1299,7 +1590,7 @@ pub fn set_backstop_funding_bps(env: Env, bps: u32) -> Result<(), InsuranceError
         env.storage()
             .instance()
             .set(&DataKey::BackstopFundingBps, &bps);
-        env.events().publish((symbol_short!("back_bps"),), bps);
+        BackstopFundingBpsSet { bps }.publish(&env);
         Ok(())
     }
 
@@ -1349,14 +1640,15 @@ pub fn get_backstop_balance(env: Env) -> i128 {
             &amount,
         );
 
-        env.events().publish(
-            (symbol_short!("back_top"), from.clone()),
-            BackstopTopUp {
+        BackstopTopUpEvent {
+            from: from.clone(),
+            data: BackstopTopUp {
                 from,
                 amount,
                 backstop_balance: new_backstop,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1395,8 +1687,11 @@ pub fn submit_claim_evidence(
         env.storage()
             .persistent()
             .set(&DataKey::ClaimEvidence(invoice_id), &evidence.clone());
-        env.events()
-            .publish((symbol_short!("evidence"), invoice_id), evidence);
+        ClaimEvidenceSubmitted {
+            invoice_id,
+            evidence,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1426,7 +1721,7 @@ pub fn set_review_window_seconds(env: Env, seconds: u64) -> Result<(), Insurance
         env.storage()
             .instance()
             .set(&DataKey::ReviewWindowSeconds, &seconds);
-        env.events().publish((symbol_short!("rev_wnd"),), seconds);
+        ReviewWindowSet { seconds }.publish(&env);
         Ok(())
     }
 
@@ -1507,14 +1802,16 @@ pub fn record_pair_default(
             &new_pair_count,
         );
 
-        env.events().publish(
-            (symbol_short!("pair_def"), lp.clone(), payer.clone()),
-            PairDefaultRecorded {
+        PairDefaultRecordedEvent {
+            lp: lp.clone(),
+            payer: payer.clone(),
+            data: PairDefaultRecorded {
                 lp,
                 payer,
                 pair_count: new_pair_count,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1593,6 +1890,54 @@ pub fn get_pair_collusion_flag(env: Env, lp: Address, payer: Address) -> bool {
     }
 }
 
+impl InsurancePool {
+    fn init_state(
+        env: &Env,
+        admin: Address,
+        coverage: i128,
+        token: Address,
+        upgrade_authority: Address,
+    ) -> Result<(), InsuranceError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(InsuranceError::AlreadyInitialized);
+        }
+        if coverage <= 0 {
+            return Err(InsuranceError::InvalidAmount);
+        }
+        let storage = env.storage().instance();
+        storage.set(&DataKey::Admin, &admin);
+        storage.set(&DataKey::Balance, &0i128);
+        storage.set(&DataKey::Coverage, &coverage);
+        storage.set(&DataKey::TokenAddress, &token);
+        storage.set(&DataKey::InitializedAt, &env.ledger().timestamp());
+        storage.set(&DataKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        storage.set(&DataKey::UpgradeAuthority, &upgrade_authority);
+
+        PoolInitialized { admin, coverage }.publish(env);
+        Ok(())
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `initialize` entry point,
+/// kept so instances deployed before constructors existed can still be
+/// brought up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Returns `AlreadyInitialized` once the constructor has run.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl InsurancePool {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        coverage: i128,
+        token: Address,
+    ) -> Result<(), InsuranceError> {
+        admin.require_auth();
+        // Pre-#1444 signature: the admin doubles as upgrade authority until
+        // `set_upgrade_authority` hands it to governance.
+        Self::init_state(&env, admin.clone(), coverage, token, admin)
+    }
+}
+
 #[contractimpl]
 impl InsurancePoolInterface for InsurancePool {
     fn interface_version(_env: Env) -> u32 {
@@ -1602,7 +1947,7 @@ impl InsurancePoolInterface for InsurancePool {
     fn enroll(env: Env, lp: Address) {
         lp.require_auth();
         Self::mark_enrolled(&env, &lp);
-        env.events().publish((symbol_short!("enrolled"), lp), ());
+        LpEnrolled { lp }.publish(&env);
     }
 
     fn is_enrolled(env: Env, lp: Address) -> bool {
@@ -1669,14 +2014,15 @@ impl InsurancePoolInterface for InsurancePool {
             env.storage()
                 .instance()
                 .set(&DataKey::BackstopBalance, &new_backstop);
-            env.events().publish(
-                (symbol_short!("back_top"), lp.clone()),
-                BackstopTopUp {
+            BackstopTopUpEvent {
+                from: lp.clone(),
+                data: BackstopTopUp {
                     from: lp.clone(),
                     amount: backstop_share,
                     backstop_balance: new_backstop,
                 },
-            );
+            }
+            .publish(&env);
         }
 
         // Transfer tokens from LP to pool (checks-effects-interactions pattern).
@@ -1688,7 +2034,7 @@ impl InsurancePoolInterface for InsurancePool {
             &amount,
         );
 
-        env.events().publish((symbol_short!("premium"), lp), amount);
+        PremiumDeposited { lp, amount }.publish(&env);
     }
 
     fn claim(env: Env, invoice_id: u64, lp: Address) -> i128 {
@@ -1749,8 +2095,11 @@ impl InsurancePoolInterface for InsurancePool {
                 &payout,
             );
 
-            env.events()
-                .publish((symbol_short!("claimed"), invoice_id), payout);
+            ClaimPaid {
+                invoice_id,
+                payout,
+            }
+            .publish(&env);
 
             // Issue #826: trip the sticky breaker if this payout dropped the
             // reserve ratio to/below the minimum. Must run last, before this

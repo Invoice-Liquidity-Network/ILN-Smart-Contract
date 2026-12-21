@@ -21,13 +21,13 @@ struct Dist {
 fn setup() -> Dist {
     let env = Env::default();
     env.mock_all_auths();
-    let dist_id = env.register_contract(None, IlnDistribution);
+    let dist_id = Address::generate(&env);
     let client = IlnDistributionClient::new(&env, &dist_id);
     let gov_token = env
         .register_stellar_asset_contract_v2(dist_id.clone())
         .address();
     let iln = Address::generate(&env);
-    client.initialize(&iln, &gov_token);
+    env.register_at(&dist_id, IlnDistribution, (iln.clone(), gov_token.clone(), Address::generate(&env),));
     Dist {
         gov_token: TokenClient::new(&env, &gov_token),
         env,

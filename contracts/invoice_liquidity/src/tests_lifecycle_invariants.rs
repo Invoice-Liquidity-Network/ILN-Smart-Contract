@@ -113,9 +113,9 @@ fn setup_with_reserve(reserve: i128) -> Ctx {
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    client.initialize(&admin, &token, &Address::generate(&env), &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token.clone(), Address::generate(&env), xlm.clone(),));
 
     for lp in lps.iter() {
         sac.mint(lp, &(10 * AMOUNT));
@@ -894,13 +894,13 @@ fn auth_reinitialize_cannot_replace_admin() {
     let id = ctx.funded();
     ctx.client.dispute_invoice(&id, &hash(&ctx.env, 1));
     let attacker = Address::generate(&ctx.env);
-    let res = ctx.client.try_initialize(
-        &attacker,
-        &ctx.token,
-        &Address::generate(&ctx.env),
-        &Address::generate(&ctx.env),
+    // Absent in the default build, `AlreadyInitialized` under `legacy-init`.
+    let res = ctx.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &ctx.client.address,
+        &Symbol::new(&ctx.env, "initialize"),
+        soroban_sdk::vec![&ctx.env, soroban_sdk::IntoVal::into_val(&attacker, &ctx.env), soroban_sdk::IntoVal::into_val(&ctx.token, &ctx.env), soroban_sdk::IntoVal::into_val(&Address::generate(&ctx.env), &ctx.env), soroban_sdk::IntoVal::into_val(&Address::generate(&ctx.env), &ctx.env)],
     );
-    assert_eq!(res, Err(Ok(ContractError::AlreadyInitialized)));
+    assert!(res.is_err());
 
     // The original admin still controls dispute resolution.
     ctx.client.resolve_dispute(&id, &hash(&ctx.env, 2), &2);

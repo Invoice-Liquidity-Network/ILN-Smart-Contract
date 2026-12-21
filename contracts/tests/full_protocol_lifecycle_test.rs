@@ -149,57 +149,50 @@ impl Protocol {
             .register_stellar_asset_contract_v2(Address::generate(&env))
             .address();
         let eurc_addr = Address::generate(&env);
-        let iln_id = env.register(InvoiceLiquidityContract, ());
+        let iln_id = Address::generate(&env);
         let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
-        iln.initialize(&admin, &token_id, &eurc_addr, &xlm_addr);
+        env.register_at(&iln_id, InvoiceLiquidityContract, (admin.clone(), token_id.clone(), eurc_addr.clone(), xlm_addr.clone(),));
 
         // ── 3. iln_distribution ──────────────────────────────────────────
         // The governance token's SAC must be administered by the distribution
         // contract itself (`initialize` enforces it, Issue #861), so the
         // distribution contract is registered before the token it administers.
-        let dist_id = env.register(IlnDistribution, ());
+        let dist_id = Address::generate(&env);
         let gov_token_addr = env
             .register_stellar_asset_contract_v2(dist_id.clone())
             .address();
         StellarAssetClient::new(&env, &gov_token_addr).mint(&voter, &VOTER_GOV_MINT);
         let dist = IlnDistributionClient::new(&env, &dist_id);
-        dist.initialize(&iln_id, &gov_token_addr);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_addr.clone(), Address::generate(&env),));
 
         advance_ledger(&env, ADVANCE_DISTRIBUTION.0, ADVANCE_DISTRIBUTION.1);
         iln.set_distribution_contract(&dist_id);
 
         // ── 4. reputation_bonus ──────────────────────────────────────────
-        let rep_id = env.register(ReputationBonusContract, ());
+        let rep_id = Address::generate(&env);
         let rep = ReputationBonusContractClient::new(&env, &rep_id);
 
         // ── 2. iln_governance ────────────────────────────────────────────
-        let governance_id = env.register(GovContract, ());
+        let governance_id = Address::generate(&env);
         let governance = GovContractClient::new(&env, &governance_id);
-        governance.initialize(
-            &iln_id,
-            &dist_id,
-            &rep_id,
-            &gov_token_addr,
-            &admin,
-            &GOV_TOTAL_SUPPLY,
-        );
+        env.register_at(&governance_id, GovContract, (iln_id.clone(), dist_id.clone(), rep_id.clone(), gov_token_addr.clone(), admin.clone(), GOV_TOTAL_SUPPLY,));
 
         // Issue #805: checkpoint the voter and age it past the holding period.
         governance.checkpoint_balance(&voter);
         advance_ledger(&env, ADVANCE_HOLDING.0, ADVANCE_HOLDING.1);
 
         // reputation_bonus's admin is governance's own address (Issue #704).
-        rep.init(&governance_id);
+        env.register_at(&rep_id, ReputationBonusContract, (governance_id.clone(),));
         rep.set_config(&RepBonusConfig {
-            high_rep_threshold: 700,
+            high_rep_threshold: 70,
             bonus_bps: 100,
             min_discount_rate_bps: 50,
         });
 
         // ── 5. insurance_pool (wired; LP enrolls later via `enroll_lp`) ──
-        let pool_id = env.register(InsurancePool, ());
+        let pool_id = Address::generate(&env);
         let pool = InsurancePoolClient::new(&env, &pool_id);
-        pool.initialize(&iln_id, &COVERAGE_CAP, &token_id);
+        env.register_at(&pool_id, InsurancePool, (iln_id.clone(), COVERAGE_CAP, token_id.clone(), Address::generate(&env),));
         advance_ledger(&env, ADVANCE_POOL.0, ADVANCE_POOL.1);
         iln.set_insurance_pool(&pool_id);
 
@@ -284,7 +277,7 @@ impl Protocol {
     fn propose(&self) -> u64 {
         let id = self.governance.create_proposal(
             &self.voter,
-            &ProposalAction::UpdateReputationBonusParams(800, 150, 75),
+            &ProposalAction::UpdateReputationBonusParams(80, 150, 75),
             &dummy_hash(&self.env),
             &7_500_000_i128,
         );
@@ -374,7 +367,7 @@ fn test_full_protocol_lifecycle_across_all_five_contracts() {
         p.governance.get_proposal(&proposal_id).status,
         ProposalStatus::Executed
     );
-    assert_eq!(p.rep_config(), (800, 150, 75));
+    assert_eq!(p.rep_config(), (80, 150, 75));
 
     assert!(
         p.pool.is_enrolled(&p.lp),
@@ -432,7 +425,7 @@ fn fixture_initial_state_is_pinned_and_testnet_independent() {
     }
     assert_eq!(p.pool.get_pool_balance(), 0);
     assert!(!p.pool.is_enrolled(&p.lp));
-    assert_eq!(p.rep_config(), (700, 100, 50));
+    assert_eq!(p.rep_config(), (70, 100, 50));
 }
 
 /// Running a whole journey in one fixture must not change a sibling fixture,
@@ -452,14 +445,14 @@ fn fixtures_share_no_state_and_reset_deterministically() {
     dirty.pass(gov_id);
     dirty.execute(gov_id);
     assert!(dirty.dist.get_accrual(&dirty.lp) > 0);
-    assert_eq!(dirty.rep_config(), (800, 150, 75));
+    assert_eq!(dirty.rep_config(), (80, 150, 75));
 
     // A sibling built before the dirty run is untouched by it.
     assert_eq!(before.balances(), pristine_balances);
     assert_eq!(before.iln.get_invoice_count(), 0);
     assert_eq!(before.dist.get_accrual(&before.lp), 0);
     assert_eq!(before.pool.get_pool_balance(), 0);
-    assert_eq!(before.rep_config(), (700, 100, 50));
+    assert_eq!(before.rep_config(), (70, 100, 50));
     assert_eq!(
         (before.env.ledger().timestamp(), before.env.ledger().sequence()),
         pristine_ledger
@@ -473,7 +466,7 @@ fn fixtures_share_no_state_and_reset_deterministically() {
         pristine_ledger
     );
     assert_eq!(after.iln.get_invoice_count(), 0);
-    assert_eq!(after.rep_config(), (700, 100, 50));
+    assert_eq!(after.rep_config(), (70, 100, 50));
     // Deterministic ids: the first invoice is numbered identically everywhere.
     assert_eq!(after.submit(), dirty_id);
     assert_eq!(before.submit(), dirty_id);
@@ -564,7 +557,7 @@ fn early_governance_execution_is_rejected_then_succeeds_after_window() {
         p.governance.get_proposal(&proposal_id).status,
         ProposalStatus::Active
     );
-    assert_eq!(p.rep_config(), (700, 100, 50), "parameters unchanged");
+    assert_eq!(p.rep_config(), (70, 100, 50), "parameters unchanged");
     assert_eq!(p.balances(), balances, "payment token untouched");
 
     p.pass(proposal_id);
@@ -573,5 +566,5 @@ fn early_governance_execution_is_rejected_then_succeeds_after_window() {
         p.governance.get_proposal(&proposal_id).status,
         ProposalStatus::Executed
     );
-    assert_eq!(p.rep_config(), (800, 150, 75));
+    assert_eq!(p.rep_config(), (80, 150, 75));
 }

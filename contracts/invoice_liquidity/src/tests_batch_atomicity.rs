@@ -41,14 +41,14 @@ fn setup() -> T {
     let usdc = env.register_stellar_asset_contract_v2(usdc_admin.clone()).address();
     StellarAssetClient::new(&env, &usdc).mint(&Address::generate(&env), &INVOICE_AMOUNT);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
     let eurc = Address::generate(&env);
-    contract.initialize(&usdc_admin, &usdc, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

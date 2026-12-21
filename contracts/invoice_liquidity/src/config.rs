@@ -1,4 +1,4 @@
-use crate::events::ParameterUpdated;
+use crate::events::{ParameterUpdated, ParameterUpdatedEvent};
 use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 #[contracttype]
@@ -87,19 +87,17 @@ pub fn update_config(
 
     let emit = |param_name: &str, old_value: i128, new_value: i128| {
         let pn = Symbol::new(env, param_name);
-        env.events().publish(
-            (
-                Symbol::new(env, "parameter_updated"),
-                pn.clone(),
-                caller.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: caller.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value,
                 updated_by: caller.clone(),
             },
-        );
+        }
+        .publish(env);
     };
 
     // Stable audit identifiers for each numeric protocol parameter.

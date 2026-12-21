@@ -1,5 +1,4 @@
 use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol};
-use soroban_sdk::testutils::storage::Persistent as _;
 
 use crate::config::Config;
 use crate::invoice::{
@@ -1169,6 +1168,21 @@ pub fn get_total_paid(env: &Env) -> u64 {
         .unwrap_or(0)
 }
 
+/// Remaining TTL of a persistent entry, or `None` where it cannot be read.
+///
+/// soroban-sdk exposes `get_ttl` only under `testutils`; there is no host
+/// function for it, so a deployed contract always gets `None`.
+#[cfg(test)]
+pub(crate) fn persistent_ttl(env: &Env, key: &DataKey) -> Option<u32> {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    Some(env.storage().persistent().get_ttl(key))
+}
+
+#[cfg(not(test))]
+pub(crate) fn persistent_ttl(_env: &Env, _key: &DataKey) -> Option<u32> {
+    None
+}
+
 // ----------------------------------------------------------------
 // Issue #1082: Pre-upgrade TTL field validation
 // ----------------------------------------------------------------
@@ -1203,6 +1217,10 @@ pub fn get_total_paid(env: &Env) -> u64 {
 /// the function returns `Err(ContractError::UpgradeRemovesTtlFields)` and the
 /// upgrade is rejected **fail-closed** — the WASM swap is never executed.
 ///
+/// On-chain, TTLs cannot be read, so the guard extends each sampled entry to
+/// `TTL_MIN_LEDGERS_BEFORE_UPGRADE` instead of rejecting; the same minimum
+/// holds after the upgrade either way.
+///
 /// ## Remediation
 ///
 /// Before retrying the upgrade the admin should call `save_invoice` for the
@@ -1228,57 +1246,31 @@ pub fn validate_ttl_fields_pre_upgrade(
     let sample_start = last_id.saturating_sub(TTL_UPGRADE_SAMPLE_SIZE.saturating_sub(1));
 
     // Iterate sample_start ..= last_id
-    let mut id = last_id;
-    loop {
-        // --- InvoiceCore(id) ---
-        let core_key = DataKey::InvoiceCore(id);
-        if env.storage().persistent().has(&core_key) {
-            let ttl = env.storage().persistent().get_ttl(&core_key);
-            if ttl < TTL_MIN_LEDGERS_BEFORE_UPGRADE {
-                return Err(crate::errors::ContractError::UpgradeRemovesTtlFields);
+    for id in (sample_start..=last_id).rev() {
+        for key in [
+            DataKey::InvoiceCore(id),
+            DataKey::InvoiceMetadata(id),
+            DataKey::FundQueue(id),
+            DataKey::FundQueueOpenedAt(id),
+            DataKey::QueueResolution(id),
+        ] {
+            if !env.storage().persistent().has(&key) {
+                continue;
+            }
+            match persistent_ttl(env, &key) {
+                Some(ttl) if ttl < TTL_MIN_LEDGERS_BEFORE_UPGRADE => {
+                    return Err(crate::errors::ContractError::UpgradeRemovesTtlFields);
+                }
+                Some(_) => {}
+                // On-chain the TTL is unreadable: guarantee the minimum
+                // instead of checking it. A no-op when it is already met.
+                None => env.storage().persistent().extend_ttl(
+                    &key,
+                    TTL_MIN_LEDGERS_BEFORE_UPGRADE,
+                    TTL_MIN_LEDGERS_BEFORE_UPGRADE,
+                ),
             }
         }
-
-        // --- InvoiceMetadata(id) ---
-        let meta_key = DataKey::InvoiceMetadata(id);
-        if env.storage().persistent().has(&meta_key) {
-            let ttl = env.storage().persistent().get_ttl(&meta_key);
-            if ttl < TTL_MIN_LEDGERS_BEFORE_UPGRADE {
-                return Err(crate::errors::ContractError::UpgradeRemovesTtlFields);
-            }
-        }
-
-        // --- FundQueue(id) ---
-        let fq_key = DataKey::FundQueue(id);
-        if env.storage().persistent().has(&fq_key) {
-            let ttl = env.storage().persistent().get_ttl(&fq_key);
-            if ttl < TTL_MIN_LEDGERS_BEFORE_UPGRADE {
-                return Err(crate::errors::ContractError::UpgradeRemovesTtlFields);
-            }
-        }
-
-        // --- FundQueueOpenedAt(id) ---
-        let fqoa_key = DataKey::FundQueueOpenedAt(id);
-        if env.storage().persistent().has(&fqoa_key) {
-            let ttl = env.storage().persistent().get_ttl(&fqoa_key);
-            if ttl < TTL_MIN_LEDGERS_BEFORE_UPGRADE {
-                return Err(crate::errors::ContractError::UpgradeRemovesTtlFields);
-            }
-        }
-
-        // --- QueueResolution(id) ---
-        let qr_key = DataKey::QueueResolution(id);
-        if env.storage().persistent().has(&qr_key) {
-            let ttl = env.storage().persistent().get_ttl(&qr_key);
-            if ttl < TTL_MIN_LEDGERS_BEFORE_UPGRADE {
-                return Err(crate::errors::ContractError::UpgradeRemovesTtlFields);
-            }
-        }
-
-        if id == sample_start {
-            break;
-        }
-        id -= 1;
     }
 
     Ok(())

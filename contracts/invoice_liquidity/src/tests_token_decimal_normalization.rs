@@ -137,9 +137,9 @@ fn setup() -> T {
     }
     usdc_sac.mint(&admin, &(AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &usdc, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;

@@ -1,0 +1,29 @@
+[package]
+license = "MIT"
+name = "upgrade_probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Issue #1444: a throwaway WASM that upgrade tests swap a contract onto.
+# Built separately (`make upgrade-probe`) and committed as
+# contracts/tests/fixtures/upgrade_probe.wasm so `cargo test` needs no
+# wasm toolchain. Kept outside the main workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = "29.0.1"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

@@ -118,3 +118,11 @@ test("the 18 exemptions audited in Issue #858/#54 are present", () => {
     assert.ok(key in EXEMPTIONS, `missing exemption: ${key}`);
   }
 });
+
+test("recognises #[contractevent] struct literals", () => {
+  const body =
+    "{ TokenAddedEvent { token: t.clone(), data: TokenAdded { token: t } }\n.publish(&env); }";
+  assert.ok(publishesDirectly(body));
+  assert.deepEqual(publishSymbols(body), ["TokenAddedEvent"]);
+  assert.ok(!publishesDirectly("let x = Foo { a: 1 }; client.publish(&other);"));
+});

@@ -78,12 +78,12 @@ fn setup() -> PauseEnv {
     token_admin.mint(&lp_a, &(INVOICE_AMOUNT * 100));
     token_admin.mint(&lp_b, &(INVOICE_AMOUNT * 100));
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     // Fund the contract so funded paths can service refunds / payouts.
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 1000));
 
-    contract.initialize(&admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = SETUP_TIMESTAMP;
@@ -607,9 +607,9 @@ fn test_multisig_pause_then_unpause_recovers() {
     let tok_id = env.register_stellar_asset_contract_v2(admin.clone());
     let tok = tok_id.address();
 
-    let cid = env.register(InvoiceLiquidityContract, ());
+    let cid = Address::generate(&env);
     let client = InvoiceLiquidityContractClient::new(&env, &cid);
-    client.initialize(&admin, &tok, &tok, &tok);
+    env.register_at(&cid, InvoiceLiquidityContract, (admin.clone(), tok.clone(), tok.clone(), tok.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = SETUP_TIMESTAMP;

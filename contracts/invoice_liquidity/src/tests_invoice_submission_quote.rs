@@ -40,7 +40,7 @@ fn valid_terms_return_all_ok_and_the_exact_accepted_terms() {
     assert_eq!(quote.terms_check, CheckOutcome::Ok);
     assert_eq!(quote.payer_reputation, crate::constants::DEFAULT_PAYER_SCORE);
 
-    let terms = quote.accepted_terms.expect("all checks passed");
+    let terms = quote.accepted_terms.to_option().expect("all checks passed");
     assert_eq!(terms.freelancer, t.freelancer);
     assert_eq!(terms.payer, t.payer);
     assert_eq!(terms.amount, AMOUNT);
@@ -63,7 +63,7 @@ fn a_quoted_acceptance_reconciles_with_a_real_submission() {
         &t.token.address,
         &ReferralCode::None,
     );
-    assert!(quote.accepted_terms.is_some(), "sanity: the quote accepted these terms");
+    assert!(quote.accepted_terms.to_option().is_some(), "sanity: the quote accepted these terms");
 
     // The same terms, submitted for real, must actually succeed —
     // the quote and submit_invoice must never disagree.
@@ -91,12 +91,12 @@ fn quote_requires_no_authorization() {
     let xlm_admin = Address::generate(&env);
     let xlm = env.register_stellar_asset_contract_v2(xlm_admin).address();
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // initialize() itself needs admin auth — mock only for this one call.
     env.mock_all_auths();
-    contract.initialize(&admin, &usdc, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
     env.set_auths(&[]);
 
     let freelancer = Address::generate(&env);
@@ -139,7 +139,7 @@ fn self_invoice_is_flagged_without_affecting_independent_checks() {
     assert_eq!(quote.volume_check, CheckOutcome::Ok);
     assert_eq!(quote.token_check, CheckOutcome::Ok);
     assert_eq!(quote.terms_check, CheckOutcome::Ok);
-    assert!(quote.accepted_terms.is_none());
+    assert!(quote.accepted_terms.to_option().is_none());
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn zero_discount_rate_fails_only_the_discount_check() {
     assert_eq!(quote.self_invoice_check, CheckOutcome::Ok);
     assert_eq!(quote.volume_check, CheckOutcome::Ok);
     assert_eq!(quote.token_check, CheckOutcome::Ok);
-    assert!(quote.accepted_terms.is_none());
+    assert!(quote.accepted_terms.to_option().is_none());
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn amount_below_the_token_decimal_floor_fails_the_terms_check() {
     assert_eq!(quote.self_invoice_check, CheckOutcome::Ok);
     assert_eq!(quote.discount_check, CheckOutcome::Ok);
     assert_eq!(quote.token_check, CheckOutcome::Ok);
-    assert!(quote.accepted_terms.is_none());
+    assert!(quote.accepted_terms.to_option().is_none());
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn a_due_date_too_soon_fails_the_terms_check() {
         quote.terms_check,
         CheckOutcome::Failed(ContractError::DueDateTooSoon as u32)
     );
-    assert!(quote.accepted_terms.is_none());
+    assert!(quote.accepted_terms.to_option().is_none());
 }
 
 #[test]
@@ -234,5 +234,5 @@ fn an_unapproved_token_fails_the_token_check() {
         quote.token_check,
         CheckOutcome::Failed(ContractError::Unauthorized as u32)
     );
-    assert!(quote.accepted_terms.is_none());
+    assert!(quote.accepted_terms.to_option().is_none());
 }

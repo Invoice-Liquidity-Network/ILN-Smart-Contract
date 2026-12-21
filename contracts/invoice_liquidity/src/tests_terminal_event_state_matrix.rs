@@ -59,13 +59,13 @@ fn setup() -> Fx {
     token_admin.mint(&funder, &(INVOICE_AMOUNT * 20));
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 20));
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 100));
 
     let eurc_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let xlm_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
-    contract.initialize(&admin, &usdc_addr, &eurc_id.address(), &xlm_id.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_addr.clone(), eurc_id.address(), xlm_id.address(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = SETUP_TIMESTAMP;

@@ -24,11 +24,14 @@ struct Pool {
 fn setup() -> Pool {
     let env = Env::default();
     env.mock_all_auths();
-    let client = InsurancePoolClient::new(&env, &env.register_contract(None, InsurancePool));
     let token_addr = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    client.initialize(&Address::generate(&env), &COVERAGE, &token_addr);
+    let pool_id = env.register(
+        InsurancePool,
+        (Address::generate(&env), COVERAGE, token_addr.clone(), Address::generate(&env)),
+    );
+    let client = InsurancePoolClient::new(&env, &pool_id);
     Pool {
         lp: Address::generate(&env),
         token: TokenClient::new(&env, &token_addr),

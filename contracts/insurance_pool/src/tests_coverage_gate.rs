@@ -51,7 +51,7 @@ fn setup_gate() -> GateEnv {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register_contract(None, InsurancePool);
+    let contract_id = Address::generate(&env);
     let client = InsurancePoolClient::new(&env, &contract_id);
 
     let admin = Address::generate(&env);
@@ -63,7 +63,7 @@ fn setup_gate() -> GateEnv {
     let token = TokenClient::new(&env, &token_address);
     let token_admin = StellarAssetClient::new(&env, &token_address);
 
-    client.initialize(&admin, &COVERAGE, &token_address);
+    env.register_at(&contract_id, InsurancePool, (admin.clone(), COVERAGE, token_address.clone(), Address::generate(&env),));
 
     GateEnv {
         env,

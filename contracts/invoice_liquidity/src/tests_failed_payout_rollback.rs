@@ -172,14 +172,14 @@ fn setup() -> T {
     let payer = Address::generate(&env);
     let lp = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // The mock occupies the USDC bootstrap slot so every transfer for the
     // invoice under test routes through FailingTransferToken.
     let eurc = Address::generate(&env);
     let xlm = Address::generate(&env);
-    contract.initialize(&admin, &token, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token.clone(), eurc.clone(), xlm.clone(),));
 
     mock.mint(&payer, &(AMOUNT * 10));
     mock.mint(&lp, &(AMOUNT * 10));
@@ -432,7 +432,7 @@ fn dispute_upheld_refund_failure_leaves_invoice_disputed() {
 
     expect_trap(|| {
         t.contract
-            .resolve_dispute(&t.admin, &id, &reason_hash(&t.env), &1u32)
+            .resolve_dispute(&id, &reason_hash(&t.env), &1u32)
     });
 
     assert_eq!(

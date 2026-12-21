@@ -84,7 +84,7 @@ Severity follows [SECURITY.md](../SECURITY.md#severity-levels). "Open" means a m
 | F-09 | Low | `set_admin` is single-step: a mistyped address permanently loses admin control. | Open. Consider propose/accept. |
 | F-10 | Low | `insurance_pool.claim` pays whichever `lp` the admin passes and trusts the ILN contract to have checked enrollment and default. Pool setters gated by the pool admin are unreachable while the admin is the ILN contract, which never forwards them. | Open. Admin-trusted; document deployment. |
 | F-11 | Low | `set_distribution_contract` has no rate limit, and ILN notifies distribution with a non-`try` call. Pointing it at a reverting contract blocks funding and settlement until it is reset. | Open. Admin-trusted. |
-| F-12 | Info | The #1082 pre-upgrade TTL guard calls `get_ttl`, which soroban-sdk only provides under `testutils`. A release WASM build of `invoice_liquidity` therefore does not compile. | Open (build blocker for `make build`). |
+| F-12 | Info | The #1082 pre-upgrade TTL guard calls `get_ttl`, which soroban-sdk only provides under `testutils`. A release WASM build of `invoice_liquidity` therefore did not compile. | Fixed: release builds extend the sampled entries to the minimum TTL instead of reading it. |
 
 ## 5. Reserved for professional audit
 

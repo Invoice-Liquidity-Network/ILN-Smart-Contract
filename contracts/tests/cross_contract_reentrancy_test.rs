@@ -288,9 +288,9 @@ fn world() -> World {
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    let iln_id = env.register(InvoiceLiquidityContract, ());
+    let iln_id = Address::generate(&env);
     let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
-    iln.initialize(&admin, &token_id, &Address::generate(&env), &xlm);
+    env.register_at(&iln_id, InvoiceLiquidityContract, (admin.clone(), token_id.clone(), Address::generate(&env), xlm.clone(),));
     token.mint(&iln_id, &RESERVE);
 
     World {

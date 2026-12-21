@@ -170,11 +170,16 @@ mod tests {
         let eurc = Address::generate(&env);
         let xlm = Address::generate(&env);
 
-        let contract_id = env.register(InvoiceLiquidityContract, ());
+        let contract_id = Address::generate(&env);
         let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &usdc, &eurc, &xlm);
+        env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
 
-        // Pre-migration state: schema version defaults to 1
+        // A constructor-deployed instance already starts at the current version;
+        // drop the marker to reproduce a pre-versioning (v1) deployment.
+        assert_eq!(client.get_storage_version(), CURRENT_STORAGE_VERSION);
+        env.as_contract(&contract_id, || {
+            env.storage().instance().remove(&DataKey::StorageVersion);
+        });
         assert_eq!(client.get_storage_version(), 1);
 
         // Seed a legacy monolithic invoice (v1 format: DataKey::Invoice(100))
@@ -275,12 +280,12 @@ mod tests {
         let eurc = Address::generate(&env);
         let xlm = Address::generate(&env);
 
-        let contract_id = env.register(InvoiceLiquidityContract, ());
+        let contract_id = Address::generate(&env);
         let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
         // Issue #1162: `initialize` now requires the admin to authorize, so
         // satisfy that call before switching to the imposter-only mock below.
         env.mock_all_auths();
-        client.initialize(&admin, &usdc, &eurc, &xlm);
+        env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
 
         let imposter = Address::generate(&env);
         env.mock_auths(&[MockAuth {
@@ -313,9 +318,9 @@ mod tests {
         let eurc = Address::generate(&env);
         let xlm = Address::generate(&env);
 
-        let contract_id = env.register(InvoiceLiquidityContract, ());
+        let contract_id = Address::generate(&env);
         let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &usdc, &eurc, &xlm);
+        env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
 
         // Protocol paused during upgrade
         client.pause();
@@ -330,6 +335,15 @@ mod tests {
         client.unpause();
         assert_eq!(client.is_paused(), false);
     }
+}
+
+/// A deployed contract whose storage the raw `storage::*` helpers can act on.
+#[cfg(test)]
+fn bare_contract(env: &soroban_sdk::Env) -> soroban_sdk::Address {
+    use soroban_sdk::testutils::Address as _;
+    env.mock_all_auths();
+    let a = || soroban_sdk::Address::generate(env);
+    env.register(crate::InvoiceLiquidityContract, (a(), a(), a(), a()))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -385,6 +399,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_succeeds_with_no_invoices() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         // NextInvoiceId defaults to 1 — nothing written.
         let result = validate_ttl_fields_pre_upgrade(&env);
         assert!(
@@ -392,12 +407,14 @@ mod ttl_upgrade_guard {
             "guard must pass when no invoices exist; got {:?}",
             result
         );
+        });
     }
 
     /// All invoices have fresh TTLs set by `save_invoice` → guard passes.
     #[test]
     fn test_ttl_guard_succeeds_when_all_ttls_are_healthy() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         // Write 5 invoices with full TTLs.
         for id in 1..=5u64 {
             write_invoice_with_full_ttl(&env, id);
@@ -409,12 +426,14 @@ mod ttl_upgrade_guard {
             "guard must pass when all TTLs are ≥ threshold; got {:?}",
             result
         );
+        });
     }
 
     /// Exactly TTL_UPGRADE_SAMPLE_SIZE invoices, all with full TTLs → passes.
     #[test]
     fn test_ttl_guard_succeeds_at_full_sample_window() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let n = TTL_UPGRADE_SAMPLE_SIZE as u64;
         for id in 1..=n {
             write_invoice_with_full_ttl(&env, id);
@@ -427,6 +446,7 @@ mod ttl_upgrade_guard {
             n,
             result
         );
+        });
     }
 
     /// More invoices than the sample window — only the most-recent window is
@@ -434,6 +454,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_only_samples_recent_window() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         // Write TTL_UPGRADE_SAMPLE_SIZE + 10 invoices; all have full TTLs.
         let extra = TTL_UPGRADE_SAMPLE_SIZE as u64 + 10;
         for id in 1..=extra {
@@ -446,6 +467,7 @@ mod ttl_upgrade_guard {
             "guard must pass — all recent entries healthy; got {:?}",
             result
         );
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -457,6 +479,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_rejects_when_invoice_core_ttl_below_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         // Write a healthy invoice first…
         write_invoice_with_full_ttl(&env, 1);
 
@@ -489,6 +512,7 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "guard must reject upgrade when InvoiceCore TTL < threshold"
         );
+        });
     }
 
     /// InvoiceMetadata for the most-recent invoice has a TTL below the
@@ -496,6 +520,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_rejects_when_invoice_metadata_ttl_below_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         let invoice = make_invoice(&env, id);
 
@@ -524,6 +549,7 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "guard must reject upgrade when InvoiceMetadata TTL < threshold"
         );
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -534,6 +560,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_rejects_when_fund_queue_ttl_below_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
 
         // Write a healthy invoice.
@@ -555,12 +582,14 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "guard must reject upgrade when FundQueue TTL < threshold"
         );
+        });
     }
 
     /// FundQueueOpenedAt entry has a TTL below the threshold → guard rejects.
     #[test]
     fn test_ttl_guard_rejects_when_fund_queue_opened_at_ttl_below_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         write_invoice_with_full_ttl(&env, id);
 
@@ -579,12 +608,14 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "guard must reject upgrade when FundQueueOpenedAt TTL < threshold"
         );
+        });
     }
 
     /// QueueResolution entry has a TTL below the threshold → guard rejects.
     #[test]
     fn test_ttl_guard_rejects_when_queue_resolution_ttl_below_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         write_invoice_with_full_ttl(&env, id);
 
@@ -602,6 +633,7 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "guard must reject upgrade when QueueResolution TTL < threshold"
         );
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -613,6 +645,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_passes_at_exact_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         let invoice = make_invoice(&env, id);
 
@@ -643,12 +676,14 @@ mod ttl_upgrade_guard {
             "guard must pass when TTL == threshold (boundary inclusive); got {:?}",
             result
         );
+        });
     }
 
     /// TTL is exactly one ledger below the threshold → rejected.
     #[test]
     fn test_ttl_guard_rejects_one_ledger_below_threshold() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         let invoice = make_invoice(&env, id);
 
@@ -678,6 +713,7 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "guard must reject when TTL == threshold - 1"
         );
+        });
     }
 
     /// Only the oldest invoice (outside the sample window) has a low TTL —
@@ -685,6 +721,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_ignores_invoices_outside_sample_window() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
 
         // Write TTL_UPGRADE_SAMPLE_SIZE + 1 invoices; the very first one
         // gets a dangerously low TTL, but it will be outside the window.
@@ -713,6 +750,7 @@ mod ttl_upgrade_guard {
             "guard must pass when the low-TTL entry is outside the sample window; got {:?}",
             result
         );
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -723,12 +761,14 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_is_idempotent() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_invoice_with_full_ttl(&env, 1);
 
         let r1 = validate_ttl_fields_pre_upgrade(&env);
         let r2 = validate_ttl_fields_pre_upgrade(&env);
         assert!(r1.is_ok(), "first call should pass; got {:?}", r1);
         assert!(r2.is_ok(), "second call should pass; got {:?}", r2);
+        });
     }
 
     /// All keys in every checked category are simultaneously below the
@@ -736,6 +776,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_rejects_with_correct_error_variant_for_multiple_bad_entries() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
 
         // Write 3 invoices all with low-TTL cores.
         for id in 1..=3u64 {
@@ -763,6 +804,7 @@ mod ttl_upgrade_guard {
             Err(ContractError::UpgradeRemovesTtlFields),
             "multiple bad entries must produce UpgradeRemovesTtlFields"
         );
+        });
     }
 
     /// After refreshing a previously low-TTL entry the guard passes —
@@ -770,6 +812,7 @@ mod ttl_upgrade_guard {
     #[test]
     fn test_ttl_guard_passes_after_remediation_refresh() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         let invoice = make_invoice(&env, id);
 
@@ -809,6 +852,7 @@ mod ttl_upgrade_guard {
             "guard must pass after TTL is refreshed; got {:?}",
             post
         );
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -964,16 +1008,19 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_safe_with_no_invoices() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let result = check_rollback_safety(&env);
         assert!(result.is_ok(), "empty storage must be rollback-safe");
         let report = result.unwrap();
         assert_report(&report, 0, 0, 0, 0, true);
+        });
     }
 
     /// All invoices in split format (both halves present) → safe.
     #[test]
     fn test_rollback_safe_all_split_format() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         for id in 1..=5u64 {
             write_split_invoice(&env, id);
         }
@@ -981,12 +1028,14 @@ mod rollback_rehearsal {
         assert!(result.is_ok(), "all-split storage must be rollback-safe");
         let report = result.unwrap();
         assert_report(&report, 5, 5, 0, 0, true);
+        });
     }
 
     /// All invoices in legacy monolithic format → safe (old WASM can read them).
     #[test]
     fn test_rollback_safe_all_legacy_format() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         for id in 1..=5u64 {
             write_legacy_invoice(&env, id);
         }
@@ -994,12 +1043,14 @@ mod rollback_rehearsal {
         assert!(result.is_ok(), "all-legacy storage must be rollback-safe");
         let report = result.unwrap();
         assert_report(&report, 5, 0, 5, 0, true);
+        });
     }
 
     /// Mixed legacy + split (all complete) → safe.
     #[test]
     fn test_rollback_safe_mixed_legacy_and_split() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         // IDs 1, 3, 5: legacy; IDs 2, 4: split.
         write_legacy_invoice(&env, 1);
         write_split_invoice(&env, 2);
@@ -1011,12 +1062,14 @@ mod rollback_rehearsal {
         assert!(result.is_ok(), "mixed complete storage must be rollback-safe");
         let report = result.unwrap();
         assert_report(&report, 5, 2, 3, 0, true);
+        });
     }
 
     /// Exactly ROLLBACK_SAMPLE_SIZE invoices, all split → safe.
     #[test]
     fn test_rollback_safe_at_full_sample_window() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let n = ROLLBACK_SAMPLE_SIZE as u64;
         for id in 1..=n {
             write_split_invoice(&env, id);
@@ -1028,6 +1081,7 @@ mod rollback_rehearsal {
         assert_eq!(report.split_format_count, n as u32);
         assert_eq!(report.orphaned_count, 0);
         assert!(report.rollback_safe);
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -1038,6 +1092,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_unsafe_orphaned_core() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_split_invoice(&env, 1); // healthy split
         write_orphaned_core(&env, 2); // missing metadata half
 
@@ -1047,12 +1102,14 @@ mod rollback_rehearsal {
             Err(ContractError::RollbackUnsafe),
             "orphaned core must trigger RollbackUnsafe"
         );
+        });
     }
 
     /// An orphaned InvoiceMetadata (missing core) → RollbackUnsafe.
     #[test]
     fn test_rollback_unsafe_orphaned_metadata() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_split_invoice(&env, 1); // healthy split
         write_orphaned_metadata(&env, 2); // missing core half
 
@@ -1062,6 +1119,7 @@ mod rollback_rehearsal {
             Err(ContractError::RollbackUnsafe),
             "orphaned metadata must trigger RollbackUnsafe"
         );
+        });
     }
 
     /// Multiple orphaned entries → RollbackUnsafe with correct orphaned_count.
@@ -1071,6 +1129,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_unsafe_multiple_orphaned_entries() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_orphaned_core(&env, 1);
         write_orphaned_core(&env, 2);
         write_orphaned_metadata(&env, 3);
@@ -1081,12 +1140,14 @@ mod rollback_rehearsal {
             Err(ContractError::RollbackUnsafe),
             "any orphaned entry must produce RollbackUnsafe"
         );
+        });
     }
 
     /// A single orphaned core in an otherwise-healthy set → still RollbackUnsafe.
     #[test]
     fn test_rollback_unsafe_single_bad_in_large_set() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         for id in 1..=10u64 {
             write_split_invoice(&env, id);
         }
@@ -1104,6 +1165,7 @@ mod rollback_rehearsal {
         );
         // Suppress unused variable warning from the meta_key assignment above.
         let _ = meta_key;
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -1115,6 +1177,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_orphan_outside_sample_window_not_detected() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
 
         // Write ROLLBACK_SAMPLE_SIZE + 1 invoices.
         // Invoice 1 will be outside the window.
@@ -1139,24 +1202,28 @@ mod rollback_rehearsal {
         assert_eq!(report.invoices_checked, ROLLBACK_SAMPLE_SIZE as u32);
         assert_eq!(report.orphaned_count, 0);
         assert!(report.rollback_safe);
+        });
     }
 
     /// Exactly one invoice — the boundary case for the sample window lower bound.
     #[test]
     fn test_rollback_safe_exactly_one_split_invoice() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_split_invoice(&env, 1);
 
         let result = check_rollback_safety(&env);
         assert!(result.is_ok(), "single split invoice must be safe");
         let report = result.unwrap();
         assert_report(&report, 1, 1, 0, 0, true);
+        });
     }
 
     /// Exactly one invoice that is orphaned.
     #[test]
     fn test_rollback_unsafe_exactly_one_orphaned_invoice() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_orphaned_core(&env, 1);
 
         let result = check_rollback_safety(&env);
@@ -1165,6 +1232,7 @@ mod rollback_rehearsal {
             Err(ContractError::RollbackUnsafe),
             "single orphaned invoice must fail"
         );
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -1175,6 +1243,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_safety_is_idempotent() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_split_invoice(&env, 1);
         write_split_invoice(&env, 2);
 
@@ -1183,12 +1252,14 @@ mod rollback_rehearsal {
         assert!(r1.is_ok(), "first call must pass; got {:?}", r1);
         assert!(r2.is_ok(), "second call must pass; got {:?}", r2);
         assert_eq!(r1.unwrap(), r2.unwrap(), "results must be identical");
+        });
     }
 
     /// check_rollback_safety is read-only — no storage is modified.
     #[test]
     fn test_rollback_safety_does_not_modify_storage() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         write_split_invoice(&env, 1);
 
         // Read state before.
@@ -1215,6 +1286,7 @@ mod rollback_rehearsal {
 
         assert_eq!(has_core_before, has_core_after);
         assert_eq!(has_meta_before, has_meta_after);
+        });
     }
 
     /// After repairing an orphaned entry (re-saving the full invoice),
@@ -1222,6 +1294,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_safety_passes_after_orphan_repaired() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
 
         // Write an orphaned core.
         let id = 1u64;
@@ -1254,6 +1327,7 @@ mod rollback_rehearsal {
         let report = post.unwrap();
         assert_eq!(report.orphaned_count, 0);
         assert!(report.rollback_safe);
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -1264,6 +1338,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_report_counters_are_accurate() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         // 3 split (both halves), 2 legacy, 0 orphaned.
         write_split_invoice(&env, 1);
         write_split_invoice(&env, 2);
@@ -1275,6 +1350,7 @@ mod rollback_rehearsal {
         assert!(result.is_ok());
         let report = result.unwrap();
         assert_report(&report, 5, 3, 2, 0, true);
+        });
     }
 
     /// An invoice with BOTH a legacy key AND split keys counts as legacy
@@ -1282,6 +1358,7 @@ mod rollback_rehearsal {
     #[test]
     fn test_rollback_invoice_with_both_legacy_and_split_keys_counted_as_legacy() {
         let env = Env::default();
+        env.as_contract(&super::bare_contract(&env), || {
         let id = 1u64;
         let invoice = make_invoice(&env, id);
 
@@ -1316,6 +1393,7 @@ mod rollback_rehearsal {
         assert_eq!(report.split_format_count, 0);
         assert_eq!(report.orphaned_count, 0);
         assert!(report.rollback_safe);
+        });
     }
 
     // ──────────────────────────────────────────────────────────────────────

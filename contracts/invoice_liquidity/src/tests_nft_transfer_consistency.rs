@@ -41,10 +41,10 @@ fn test_nft_transfer_does_not_change_reputation_attribution() {
 
     // Transfer NFT to a new address (simulating LP exit)
     let new_holder = Address::generate(&t.env);
-    crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), new_holder.clone()).unwrap();
+    t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), new_holder.clone())).unwrap();
 
     // Verify NFT owner changed
-    let owner_after = get_invoice_nft_owner(&t.env, id).unwrap();
+    let owner_after = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
     assert_eq!(owner_after, new_holder);
 
     // Verify reputation is unchanged — it belongs to the payer, not the NFT holder
@@ -88,7 +88,7 @@ fn test_nft_owner_follows_lead_lp_after_queue_resolution() {
 
     // First LP funds partially
     t.contract.fund_invoice(&t.funder, &id, &third, &false);
-    let first_owner = get_invoice_nft_owner(&t.env, id).unwrap();
+    let first_owner = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
     assert_eq!(first_owner, t.funder, "First LP should own the NFT");
 
     // Second LP joins with more — becomes lead LP
@@ -107,7 +107,7 @@ fn test_nft_owner_follows_lead_lp_after_queue_resolution() {
     t.contract.resolve_fund_queue(&id);
 
     // NFT should now be owned by the lead LP (funder2, who contributed more)
-    let second_owner = get_invoice_nft_owner(&t.env, id).unwrap();
+    let second_owner = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
     assert_eq!(
         second_owner, funder2,
         "NFT should transfer to lead LP after queue resolution"
@@ -133,13 +133,13 @@ fn test_nft_metadata_preserved_across_transfer() {
     t.contract
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
-    let metadata_before = get_invoice_nft_metadata(&t.env, id).unwrap();
+    let metadata_before = t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap();
 
     // Transfer
     let new_holder = Address::generate(&t.env);
-    crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), new_holder.clone()).unwrap();
+    t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), new_holder.clone())).unwrap();
 
-    let metadata_after = get_invoice_nft_metadata(&t.env, id).unwrap();
+    let metadata_after = t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap();
 
     // Owner changed, everything else preserved
     assert_eq!(metadata_after.owner, new_holder);
@@ -172,11 +172,11 @@ fn test_nft_transfer_does_not_affect_escrow_funder() {
 
     // Transfer NFT
     let new_holder = Address::generate(&t.env);
-    crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), new_holder.clone()).unwrap();
+    t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), new_holder.clone())).unwrap();
 
     // The invoice's funder field should still be the original funder
     // (escrow accounting uses Invoice.funder, not NFT owner)
-    let invoice = load_invoice(&t.env, id);
+    let invoice = t.contract.get_invoice(&id);
     assert_eq!(
         invoice.funder,
         Some(t.funder.clone()),
@@ -207,7 +207,7 @@ fn test_nft_unauthorized_transfer_rejected() {
     let new_holder = Address::generate(&t.env);
 
     // Attempt transfer from wrong owner — should fail
-    let result = crate::nft::transfer_invoice_nft(&t.env, id, fake_owner, new_holder);
+    let result = t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, fake_owner, new_holder));
     assert_eq!(
         result,
         Err(ContractError::Unauthorized),
@@ -267,11 +267,11 @@ fn test_nft_transfer_replay_from_stale_owner_rejected() {
     let holder_c = Address::generate(&t.env);
 
     // First transfer: funder -> holder_b succeeds.
-    crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), holder_b.clone()).unwrap();
-    assert_eq!(get_invoice_nft_owner(&t.env, id).unwrap(), holder_b);
+    t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), holder_b.clone())).unwrap();
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), holder_b);
 
     // Replay with the *stale* owner (funder) must be rejected.
-    let replay = crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), holder_c.clone());
+    let replay = t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), holder_c.clone()));
     assert_eq!(
         replay,
         Err(ContractError::Unauthorized),
@@ -280,12 +280,12 @@ fn test_nft_transfer_replay_from_stale_owner_rejected() {
 
     // The replay had no effect: ownership stays with holder_b, and holder_c
     // received nothing.
-    assert_eq!(get_invoice_nft_owner(&t.env, id).unwrap(), holder_b);
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), holder_b);
     assert_eq!(
-        get_invoice_nft_metadata(&t.env, id).unwrap().owner,
+        t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap().owner,
         holder_b
     );
-    assert_ne!(get_invoice_nft_owner(&t.env, id).unwrap(), holder_c);
+    assert_ne!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), holder_c);
 }
 
 /// A rejected (unauthorized) transfer must leave both the owner index and the
@@ -308,20 +308,20 @@ fn test_nft_rejected_transfer_leaves_state_unchanged() {
     t.contract
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
-    let owner_before = get_invoice_nft_owner(&t.env, id).unwrap();
-    let metadata_before = get_invoice_nft_metadata(&t.env, id).unwrap();
+    let owner_before = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
+    let metadata_before = t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap();
     assert_eq!(owner_before, t.funder);
 
     // Attempt transfer from an address that is not the owner.
     let imposter = Address::generate(&t.env);
     let target = Address::generate(&t.env);
-    let res = crate::nft::transfer_invoice_nft(&t.env, id, imposter, target);
+    let res = t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, imposter, target));
     assert_eq!(res, Err(ContractError::Unauthorized));
 
     // Owner index and metadata are untouched (no partial update).
-    assert_eq!(get_invoice_nft_owner(&t.env, id).unwrap(), owner_before);
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), owner_before);
     assert_eq!(
-        get_invoice_nft_metadata(&t.env, id).unwrap(),
+        t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap(),
         metadata_before,
         "metadata must be unchanged after a rejected transfer"
     );
@@ -352,18 +352,18 @@ fn test_nft_transfer_chain_maintains_owner_index_consistency() {
     let holder_c = Address::generate(&t.env);
 
     // Hop 1: funder -> holder_b.
-    crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), holder_b.clone()).unwrap();
-    assert_eq!(get_invoice_nft_owner(&t.env, id).unwrap(), holder_b);
+    t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, t.funder.clone(), holder_b.clone())).unwrap();
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), holder_b);
     assert_eq!(
-        get_invoice_nft_metadata(&t.env, id).unwrap().owner,
+        t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap().owner,
         holder_b
     );
 
     // Hop 2: holder_b -> holder_c.
-    crate::nft::transfer_invoice_nft(&t.env, id, holder_b.clone(), holder_c.clone()).unwrap();
-    assert_eq!(get_invoice_nft_owner(&t.env, id).unwrap(), holder_c);
+    t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, holder_b.clone(), holder_c.clone())).unwrap();
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), holder_c);
     assert_eq!(
-        get_invoice_nft_metadata(&t.env, id).unwrap().owner,
+        t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap().owner,
         holder_c
     );
 }
@@ -391,7 +391,7 @@ fn test_nft_transfer_emits_exactly_one_event_on_lead_lp_change() {
     // First LP funds partially.
     t.contract
         .fund_invoice(&t.funder, &id, &half_amount, &false);
-    let owner_before = get_invoice_nft_owner(&t.env, id).unwrap();
+    let owner_before = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
     assert_eq!(owner_before, t.funder);
 
     // Second LP joins the queue and wins on resolution.
@@ -424,14 +424,14 @@ fn test_nft_transfer_emits_exactly_one_event_on_lead_lp_change() {
     );
 
     // The transfer really happened, and index + metadata agree afterwards.
-    let owner_after = get_invoice_nft_owner(&t.env, id).unwrap();
+    let owner_after = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
     assert_ne!(
         owner_before, owner_after,
         "NFT owner should have changed after LP queue resolution"
     );
     assert_eq!(owner_after, funder2);
     assert_eq!(
-        get_invoice_nft_metadata(&t.env, id).unwrap().owner,
+        t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap().owner,
         funder2
     );
 }
@@ -461,12 +461,12 @@ fn test_nft_self_transfer_observed_behaviour_rr1182_1() {
     t.contract
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
-    let owner = get_invoice_nft_owner(&t.env, id).unwrap();
-    let res = crate::nft::transfer_invoice_nft(&t.env, id, owner.clone(), owner.clone());
+    let owner = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
+    let res = t.env.as_contract(&t.contract.address, || crate::nft::transfer_invoice_nft(&t.env, id, owner.clone(), owner.clone()));
     assert!(
         res.is_ok(),
         "RR-1182-1: self-transfer is currently accepted (no-op)"
     );
-    assert_eq!(get_invoice_nft_owner(&t.env, id).unwrap(), owner);
-    assert_eq!(get_invoice_nft_metadata(&t.env, id).unwrap().owner, owner);
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap(), owner);
+    assert_eq!(t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap().owner, owner);
 }

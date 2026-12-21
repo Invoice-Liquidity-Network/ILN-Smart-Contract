@@ -113,10 +113,10 @@ fn setup_benchmark_env() -> BaseBenchEnv {
     let xlm_admin = Address::generate(&env);
     let xlm = env.register_stellar_asset_contract_v2(xlm_admin);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     let eurc_address = Address::generate(&env);
-    contract.initialize(&usdc_admin, &usdc.address(), &eurc_address, &xlm.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc.address(), eurc_address.clone(), xlm.address(),));
 
     let freelancer = Address::generate(&env);
     let payer = Address::generate(&env);
@@ -587,9 +587,9 @@ fn setup_multi_token() -> MultiTokenBenchEnv {
     let eurc = env.register_stellar_asset_contract_v2(eurc_admin);
 
     let admin = usdc_admin.clone();
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &usdc.address(), &eurc.address(), &xlm.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.address(), eurc.address(), xlm.address(),));
 
     let freelancer = Address::generate(&env);
     let payer = Address::generate(&env);
@@ -2239,6 +2239,9 @@ fn benchmark_oracle_circuit_auto_recovery() {
     // Trip the breaker: three stale observations (timestamp 0, far outside the
     // window) through the same permissionless keeper path.
     oracle_client.set_timestamp(&0);
+    let mut info = bench.env.ledger().get();
+    info.sequence_number += 100;
+    bench.env.ledger().set(info);
     for _ in 0..crate::oracle_registry::MAX_CONSECUTIVE_STALE_QUERIES {
         bench
             .contract

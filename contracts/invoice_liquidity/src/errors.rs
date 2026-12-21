@@ -225,4 +225,9 @@ pub enum ContractError {
     /// Issue #1359: `get_funder_yield_breakdown` was called with an address
     /// that never appears in the invoice's recorded funder list.
     NotAFunder = 87,
+    /// Issue #1166: initialization left authority or bootstrap-token state
+    /// incomplete; returning it rolls the whole initialization back.
+    InitializationInconsistent = 88,
+    /// Issue #1390: the fee recipient cannot be this contract itself.
+    InvalidFeeRecipient = 89,
 }

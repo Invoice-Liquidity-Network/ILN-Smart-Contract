@@ -25,7 +25,7 @@
 extern crate alloc;
 
 use alloc::{vec, vec::Vec};
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address};
 
 /// Payout prioritization strategy for claims exceeding pool balance.
 #[contracttype]
@@ -126,6 +126,10 @@ fn calculate_risk_weighted(
 ///
 /// ## Invariant P2 Enforcement
 /// Total allocated across all claims never exceeds pool_balance.
+///
+/// Host-side only (uses `std::vec::Vec`); the contract itself pays claims one
+/// at a time through `calculate_payout`.
+#[cfg(test)]
 pub fn allocate_payouts(
     claims: &[PendingClaim],
     strategy: PayoutStrategy,
@@ -188,6 +192,7 @@ pub enum ClaimPrioritizationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::Env;
     use soroban_sdk::testutils::Address as _;
 
     fn make_claim(premiums: i128, default_count: i32) -> PendingClaim {

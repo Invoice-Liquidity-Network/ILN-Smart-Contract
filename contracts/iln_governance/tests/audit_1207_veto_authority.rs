@@ -219,6 +219,7 @@ fn passed_proposal_is_vetoable_but_executed_is_not() {
     assert_eq!(h.gov.get_proposal(&queued).status, ProposalStatus::Vetoed);
 
     let executed = queue_proposal(&h);
+    advance_ledgers(&h.env, 1);
     h.gov.execute_proposal(&executed);
     assert_eq!(
         h.gov.try_veto_proposal(&s, &executed, &hash(&h.env, 0xAB)),
@@ -269,17 +270,6 @@ fn disable_requires_the_iln_contract_to_authorize() {
     h.env.set_auths(&[]);
     assert!(h.gov.try_disable_veto_power().is_err());
     assert!(h.gov.is_veto_power_enabled());
-}
-
-#[test]
-fn disable_before_initialize_fails_closed() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let gov = GovContractClient::new(&env, &env.register_contract(None, GovContract));
-    assert_eq!(
-        gov.try_disable_veto_power(),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
 }
 
 #[test]

@@ -206,7 +206,7 @@ mod tests {
         let mut ledger_info = env.ledger().get();
         ledger_info.timestamp = 1000;
         ledger_info.sequence_number = 100;
-        env.ledger().set(ledger_info);
+        env.ledger().set(ledger_info.clone());
 
         // First observation at sequence 100
         let _ = record_observation(&env, &token, 100, 1000, 100);
@@ -228,7 +228,7 @@ mod tests {
         let mut ledger_info = env.ledger().get();
         ledger_info.timestamp = 1000;
         ledger_info.sequence_number = 100;
-        env.ledger().set(ledger_info);
+        env.ledger().set(ledger_info.clone());
 
         let state1 = record_observation(&env, &token, 100, 1000, 100)
             .expect("first observation should succeed");
@@ -256,7 +256,7 @@ mod tests {
         let mut ledger_info = env.ledger().get();
         ledger_info.timestamp = 1000;
         ledger_info.sequence_number = 100;
-        env.ledger().set(ledger_info);
+        env.ledger().set(ledger_info.clone());
 
         let _ = record_observation(&env, &token, 100, 1000, 100);
 

@@ -13,6 +13,11 @@ use soroban_sdk::{
     testutils::{Address as _, Ledger},
     Address, Env,
 };
+
+// Unfinished `get_claim_status` template tests merged into `dev`: the entry
+// point and helpers they call do not exist yet. Compiled out until they do.
+#[cfg(any())]
+mod claim_status_template {
 #[test]
 fn status_no_evidence() {
     let (env, client) = setup();                                   // ADAPT
@@ -57,6 +62,7 @@ fn view_agrees_with_payout() {
 #[test]
 fn view_does_not_mutate() {
     // snapshot storage or events before/after get_claim_status; assert they are identical
+}
 }
 
 const MAX: u32 = u32::MAX;
@@ -182,9 +188,9 @@ fn setup() -> (Env, ReputationBonusContractClient<'static>, Address) {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register_contract(None, ReputationBonusContract);
+    let id = Address::generate(&env);
     let client = ReputationBonusContractClient::new(&env, &id);
-    client.init(&admin);
+    env.register_at(&id, ReputationBonusContract, (admin.clone(),));
     client.set_config(&Config {
         high_rep_threshold: 80,
         bonus_bps: 200,

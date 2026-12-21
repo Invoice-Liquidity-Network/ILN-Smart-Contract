@@ -53,14 +53,14 @@ fn setup() -> F {
     let payer = Address::generate(&env);
     let lp = Address::generate(&env);
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     six_a_admin.mint(&payer, &(AMOUNT * 100));
     six_a_admin.mint(&lp, &(AMOUNT * 100));
     six_a_admin.mint(&contract.address, &(AMOUNT * 100));
 
-    contract.initialize(&admin, &token_six_a, &token_six_b, &token_seven);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token_six_a.clone(), token_six_b.clone(), token_seven.clone(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;

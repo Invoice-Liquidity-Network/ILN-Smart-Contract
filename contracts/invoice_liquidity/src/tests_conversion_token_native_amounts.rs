@@ -72,9 +72,9 @@ fn setup() -> T {
     let freelancer = Address::generate(&env);
     let payer = Address::generate(&env);
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &token_six_a, &token_six_b, &token_seven);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token_six_a.clone(), token_six_b.clone(), token_seven.clone(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;

@@ -86,21 +86,6 @@ fn proposer_must_authorize_creation() {
     assert!(res.is_err(), "creation without proposer auth must fail");
 }
 
-#[test]
-fn creation_before_initialize_fails_closed() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let gov = GovContractClient::new(&env, &env.register_contract(None, GovContract));
-    let who = Address::generate(&env);
-    let res = gov.try_create_proposal(
-        &who,
-        &ProposalAction::UpdateFeeRate(200),
-        &hash(&env, 1),
-        &200_i128,
-    );
-    assert_eq!(res, Err(Ok(GovernanceError::NotInitialized)));
-}
-
 // ── Threshold configuration (finding: non-positive gate) ─────────────────────
 
 #[test]

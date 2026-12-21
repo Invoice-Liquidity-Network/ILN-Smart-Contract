@@ -6,7 +6,7 @@
 use invoice_liquidity::{
     DataKey, InvoiceLiquidityContract, InvoiceLiquidityContractClient, ReferralCode,
 };
-use soroban_sdk::{testutils::Address as _, token::StellarAssetClient, Address, Env};
+use soroban_sdk::{testutils::{storage::Persistent as _, Address as _}, token::StellarAssetClient, Address, Env};
 
 const AMOUNT: i128 = 1_000_000_000;
 /// `save_invoice` extends to 2_000_000 when below 1_000_000 (storage.rs).
@@ -25,7 +25,7 @@ struct Fixture {
 fn setup() -> Fixture {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
@@ -33,7 +33,7 @@ fn setup() -> Fixture {
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    client.initialize(&Address::generate(&env), &token, &token, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (Address::generate(&env), token.clone(), token.clone(), xlm.clone(),));
 
     let lp = Address::generate(&env);
     StellarAssetClient::new(&env, &token).mint(&lp, &(AMOUNT * 10));
@@ -51,7 +51,7 @@ fn setup() -> Fixture {
 }
 
 fn submit(f: &Fixture) -> u64 {
-    let due = f.env.ledger().timestamp() + 1_000;
+    let due = f.env.ledger().timestamp() + 172_800;
     f.client.submit_invoice(
         &f.freelancer,
         &f.payer,

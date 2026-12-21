@@ -60,14 +60,14 @@ fn setup() -> T {
         sac.mint(who, &(AMOUNT * 10));
     }
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // EURC's bootstrap address is deliberately not a contract in this fixture
     // (`initialize` never probes it); XLM is a second SAC.
     let eurc = Address::generate(&env);
     let xlm = new_sac(&env);
-    contract.initialize(&admin, &token, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token.clone(), eurc.clone(), xlm.clone(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;

@@ -64,9 +64,9 @@ fn setup() -> TestEnv {
     let xlm_admin = Address::generate(&env);
     let xlm = env.register_stellar_asset_contract_v2(xlm_admin).address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &token, &eurc, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token.clone(), eurc.clone(), xlm.clone(),));
 
     // Treasury reserve so LP refunds (cancel / default / upheld dispute) can be
     // covered after the LP's contribution has already been forwarded to the

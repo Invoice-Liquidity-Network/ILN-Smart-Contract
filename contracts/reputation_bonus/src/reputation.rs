@@ -8,7 +8,7 @@
 //! scores apply only to invoices submitted via `reputation_bonus`.
 //! See `docs/adr/ADR-011-reputation-state-source-of-truth.md`.
 
-use soroban_sdk::{contracttype, symbol_short, Address, Env, Symbol};
+use soroban_sdk::{contractevent, contracttype, Address, Env};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,7 +24,18 @@ pub enum ReputationKey {
     Reputation(Address),
 }
 
-const REPUTATION_UPDATED: Symbol = symbol_short!("REP_UPD");
+/// Issue #1448: a reputation profile was rewritten. Topics
+/// `("REP_UPD", address)`, data `(invoices_submitted, invoices_paid,
+/// invoices_defaulted, score)`, matching the pre-`#[contractevent]` tuple.
+#[contractevent(topics = ["REP_UPD"], data_format = "vec")]
+pub struct ReputationUpdated {
+    #[topic]
+    pub address: Address,
+    pub invoices_submitted: u32,
+    pub invoices_paid: u32,
+    pub invoices_defaulted: u32,
+    pub score: u32,
+}
 
 impl ReputationScore {
     pub fn new() -> Self {
@@ -60,22 +71,18 @@ pub fn read_reputation(env: &Env, address: &Address) -> ReputationScore {
         .unwrap_or_default()
 }
 
-// env.events().publish() is deprecated in favour of #[contractevent];
-// migrating this crate is out of scope here.
-#[allow(deprecated)]
 pub fn write_reputation(env: &Env, address: &Address, mut reputation: ReputationScore) {
     reputation.recalculate_score();
     env.storage()
         .persistent()
         .set(&ReputationKey::Reputation(address.clone()), &reputation);
 
-    env.events().publish(
-        (REPUTATION_UPDATED, address.clone()),
-        (
-            reputation.invoices_submitted,
-            reputation.invoices_paid,
-            reputation.invoices_defaulted,
-            reputation.score,
-        ),
-    );
+    ReputationUpdated {
+        address: address.clone(),
+        invoices_submitted: reputation.invoices_submitted,
+        invoices_paid: reputation.invoices_paid,
+        invoices_defaulted: reputation.invoices_defaulted,
+        score: reputation.score,
+    }
+    .publish(env);
 }

@@ -42,7 +42,9 @@ use crate::constants::FUND_QUEUE_TTL_THRESHOLD;
 
 const INVOICE_AMOUNT: i128 = 1_000_000_000;
 const DISCOUNT_RATE: u32 = 300;
-const DUE_DATE_OFFSET: u64 = 60 * 60 * 24 * 30; // 30 days
+// Long enough that the invoice outlives the TTL-scale ledger jumps below
+// (joins on an overdue invoice are rejected, Issue #1021).
+const DUE_DATE_OFFSET: u64 = 60 * 60 * 24 * 364;
 
 // Stays well under MAX_FUND_QUEUE_LEN (50) so every scheduled join succeeds
 // on its own merits — this file is about TTL renewal timing, not queue
@@ -70,7 +72,7 @@ fn setup_renewal_env(
     let payer = Address::generate(env);
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 100));
 
@@ -79,7 +81,7 @@ fn setup_renewal_env(
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(env);
 
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -95,7 +97,8 @@ fn setup_renewal_env(
 fn advance_ledgers(env: &Env, delta: u32) {
     let mut info = env.ledger().get();
     info.sequence_number = info.sequence_number.saturating_add(delta);
-    info.timestamp = info.timestamp.saturating_add(u64::from(delta) * 5);
+    // TTLs count ledgers. The clock stays put: 40 renewals would otherwise
+    // outrun the 365-day maximum due date and make the invoice overdue.
     env.ledger().set(info);
 }
 

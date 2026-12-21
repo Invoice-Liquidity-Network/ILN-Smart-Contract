@@ -104,11 +104,11 @@ fn setup() -> DistTestEnv {
     token_admin.mint(&funder, &(INVOICE_AMOUNT * 10));
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 100));
 
-    contract.initialize(&admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone(),));
 
     let mut ledger_info = env.ledger().get();
     ledger_info.timestamp = 1_700_000_000;

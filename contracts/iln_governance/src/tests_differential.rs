@@ -145,16 +145,9 @@ fn diff_setup() -> DifferEnv {
     let iln_id = env.register_contract(None, DifferMockIln);
     let iln = DifferMockIlnClient::new(&env, &iln_id);
 
-    let gov_id = env.register_contract(None, GovContract);
+    let gov_id = Address::generate(&env);
     let gov = GovContractClient::new(&env, &gov_id);
-    gov.initialize(
-        &iln_id,
-        &Address::generate(&env),
-        &Address::generate(&env),
-        &token_addr,
-        &admin,
-        &GOV_TOTAL_SUPPLY,
-    );
+    env.register_at(&gov_id, GovContract, (iln_id.clone(), Address::generate(&env), Address::generate(&env), token_addr.clone(), admin.clone(), GOV_TOTAL_SUPPLY,));
     gov.set_min_quorum_bps(&MIN_QUORUM_BPS);
 
     let mut ledger = env.ledger().get();
@@ -310,10 +303,9 @@ fn differential_failed_execution_is_not_finalised() {
     assert_eq!(h.gov.get_proposal(&id).status, ProposalStatus::Passed);
 
     // Passed -> attempted execution fails; status must NOT advance.
-    assert_eq!(
-        h.gov.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::ExecutionFailed))
-    );
+    // Issue #1007: the call returns `Ok` so the failure event is committed.
+    age_ledger(&h);
+    assert_eq!(h.gov.try_execute_proposal(&id), Ok(Ok(())));
     assert_eq!(
         h.gov.get_proposal(&id).status,
         ProposalStatus::Passed,
@@ -328,7 +320,7 @@ fn differential_failed_execution_is_not_finalised() {
     // Re-execution of a settled proposal is rejected.
     assert_eq!(
         h.gov.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::AlreadyResolved))
+        Err(Ok(GovernanceError::ProposalAlreadyExecuted))
     );
 }
 

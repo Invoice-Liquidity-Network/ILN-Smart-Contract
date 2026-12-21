@@ -39,7 +39,7 @@ fn setup() -> F {
     let lp_a = Address::generate(&env);
     let lp_b = Address::generate(&env);
 
-    let contract_id = env.register(InvoiceLiquidityContract, ());
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     token_admin.mint(&payer, &(AMOUNT * 100));
@@ -51,7 +51,7 @@ fn setup() -> F {
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let eurc_admin = Address::generate(&env);
     let eurc_id = env.register_stellar_asset_contract_v2(eurc_admin);
-    contract.initialize(&admin, &usdc_addr, &eurc_id.address(), &xlm_id.address());
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_addr.clone(), eurc_id.address(), xlm_id.address(),));
 
     let mut info = env.ledger().get();
     info.timestamp = 1_700_000_000;

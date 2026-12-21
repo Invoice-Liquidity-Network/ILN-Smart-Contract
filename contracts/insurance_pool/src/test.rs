@@ -14,6 +14,7 @@ struct Setup {
     token_admin: StellarAssetClient<'static>,
     admin: Address,
     lp: Address,
+    upgrade_authority: Address,
 }
 
 const COVERAGE: i128 = 1_000_000_000; // flat per-claim cap (100 units @ 1e7)
@@ -22,9 +23,7 @@ fn setup() -> Setup {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register_contract(None, InsurancePool);
-    let client = InsurancePoolClient::new(&env, &contract_id);
-
+    
     let admin = Address::generate(&env);
     let lp = Address::generate(&env);
 
@@ -35,7 +34,17 @@ fn setup() -> Setup {
     let token_client = TokenClient::new(&env, &token_address);
     let token_admin = StellarAssetClient::new(&env, &token_address);
 
-    client.initialize(&admin, &COVERAGE, &token_address);
+    let upgrade_authority = Address::generate(&env);
+    let contract_id = env.register(
+        InsurancePool,
+        (
+            admin.clone(),
+            COVERAGE,
+            token_address.clone(),
+            upgrade_authority.clone(),
+        ),
+    );
+    let client = InsurancePoolClient::new(&env, &contract_id);
 
     Setup {
         env,
@@ -44,6 +53,7 @@ fn setup() -> Setup {
         token_admin,
         admin,
         lp,
+        upgrade_authority,
     }
 }
 
@@ -179,14 +189,41 @@ fn initialize_sets_coverage_and_zero_balance() {
     assert_eq!(s.client.get_token_address(), s.token_client.address.clone());
 }
 
+/// Issue #1447: after constructor deployment the old `initialize` entry
+/// point is absent (default build) or returns `AlreadyInitialized`
+/// (`legacy-init` build); either way a front-runner cannot take admin.
 #[test]
-fn initialize_is_single_shot() {
+fn initialize_cannot_run_after_constructor() {
+    use soroban_sdk::IntoVal;
     let s = setup();
     let other = Address::generate(&s.env);
-    let res = s
-        .client
-        .try_initialize(&other, &COVERAGE, &s.token_client.address);
-    assert_eq!(res, Err(Ok(InsuranceError::AlreadyInitialized)));
+    let res = s.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &s.client.address,
+        &soroban_sdk::Symbol::new(&s.env, "initialize"),
+        soroban_sdk::vec![
+            &s.env,
+            other.into_val(&s.env),
+            (COVERAGE * 2).into_val(&s.env),
+            s.token_client.address.into_val(&s.env),
+        ],
+    );
+    assert!(res.is_err());
+    assert_eq!(s.client.get_coverage(), COVERAGE);
+}
+
+#[test]
+fn constructor_rejects_non_positive_coverage() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(
+            InsurancePool,
+            (admin.clone(), 0_i128, token.clone(), admin.clone()),
+        );
+    }));
+    assert!(res.is_err(), "zero coverage must abort the deployment");
 }
 
 #[test]
@@ -413,33 +450,6 @@ fn admin_transfer_without_pending_admin_signature_keeps_current_admin() {
     s.env.mock_all_auths();
     s.client.cancel_admin_transfer();
     assert_eq!(s.client.get_pending_admin(), None);
-}
-
-#[test]
-fn initialize_requires_admin_auth_and_rejects_reinitialization() {
-    let env = Env::default();
-    let contract_id = env.register_contract(None, InsurancePool);
-    let client = InsurancePoolClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-    let token = env
-        .register_stellar_asset_contract_v2(Address::generate(&env))
-        .address();
-
-    // No signature from `admin`: initialization fails and writes nothing.
-    assert!(client.try_initialize(&admin, &COVERAGE, &token).is_err());
-    assert_eq!(
-        client.try_get_token_address(),
-        Err(Ok(InsuranceError::NotInitialized))
-    );
-
-    env.mock_all_auths();
-    client.initialize(&admin, &COVERAGE, &token);
-
-    let other = Address::generate(&env);
-    assert_eq!(
-        client.try_initialize(&other, &COVERAGE, &token),
-        Err(Ok(InsuranceError::AlreadyInitialized))
-    );
 }
 
 // ── Governance-controlled parameter updates ────────────────────────────────
@@ -1583,6 +1593,113 @@ fn pair_collusion_heuristic_flags_concentration_then_relaxes() {
     assert!(!s.client.get_pair_collusion_flag(&s.lp, &payer_a));
 }
 
+// ── Issue #1444: governed upgrade path ─────────────────────────────────
+
+/// Throwaway WASM (contracts/tests/upgrade_probe) that tests upgrade onto.
+const UPGRADE_PROBE_WASM: &[u8] = include_bytes!("../../tests/fixtures/upgrade_probe.wasm");
+
+/// Authorize exactly one `fn_name(args)` call on the pool by `who`.
+fn auth_only(s: &Setup, who: &Address, fn_name: &str, args: soroban_sdk::Vec<soroban_sdk::Val>) {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    s.env.mock_auths(&[MockAuth {
+        address: who,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name,
+            args,
+            sub_invokes: &[],
+        },
+    }]);
+}
+
+fn probe_call<T: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>(
+    s: &Setup,
+    fn_name: &str,
+    args: soroban_sdk::Vec<soroban_sdk::Val>,
+) -> T {
+    s.env
+        .invoke_contract(&s.client.address, &soroban_sdk::Symbol::new(&s.env, fn_name), args)
+}
+
+#[test]
+fn upgrade_storage_version_and_authority_set_by_constructor() {
+    let s = setup();
+    assert_eq!(s.client.get_storage_version(), CURRENT_STORAGE_VERSION);
+    assert_eq!(s.client.get_upgrade_authority(), s.upgrade_authority);
+    // Nothing to migrate on a fresh instance; idempotent.
+    assert_eq!(s.client.migrate(), CURRENT_STORAGE_VERSION);
+    assert_eq!(s.client.migrate(), CURRENT_STORAGE_VERSION);
+}
+
+#[test]
+fn upgrade_rejects_callers_other_than_upgrade_authority() {
+    use soroban_sdk::IntoVal;
+    let s = setup();
+    let hash = s.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let args = soroban_sdk::vec![&s.env, hash.into_val(&s.env)];
+
+    let attacker = Address::generate(&s.env);
+    auth_only(&s, &attacker, "upgrade", args.clone());
+    assert!(s.client.try_upgrade(&hash).is_err());
+
+    // The pool admin (the ILN core in production) is not the upgrade
+    // authority either.
+    auth_only(&s, &s.admin, "upgrade", args);
+    assert!(s.client.try_upgrade(&hash).is_err());
+    assert_eq!(s.client.get_coverage(), COVERAGE, "old code still running");
+}
+
+#[test]
+fn upgrade_by_authority_preserves_pool_state() {
+    use soroban_sdk::IntoVal;
+    let s = setup();
+    s.token_admin.mint(&s.lp, &600);
+    s.client.deposit_premium(&s.lp, &600);
+    let balance = s.client.get_pool_balance();
+    assert!(balance > 0);
+
+    let hash = s.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    auth_only(
+        &s,
+        &s.upgrade_authority,
+        "upgrade",
+        soroban_sdk::vec![&s.env, hash.into_val(&s.env)],
+    );
+    s.client.upgrade(&hash);
+
+    // The probe is now executing, reading the pool's storage unchanged.
+    let version: u32 = probe_call(&s, "probe_version", soroban_sdk::vec![&s.env]);
+    assert_eq!(version, 2);
+    let key = |k: DataKey| soroban_sdk::vec![&s.env, k.into_val(&s.env)];
+    let coverage: Option<i128> = probe_call(&s, "instance_get", key(DataKey::Coverage));
+    assert_eq!(coverage, Some(COVERAGE));
+    let stored_balance: Option<i128> = probe_call(&s, "instance_get", key(DataKey::Balance));
+    assert_eq!(stored_balance, Some(balance));
+    let premiums: Option<i128> =
+        probe_call(&s, "persistent_get", key(DataKey::Premiums(s.lp.clone())));
+    assert_eq!(premiums, Some(600));
+    let authority: Option<Address> =
+        probe_call(&s, "instance_get", key(DataKey::UpgradeAuthority));
+    assert_eq!(authority, Some(s.upgrade_authority.clone()));
+    // LP funds stayed with the contract address across the upgrade.
+    assert_eq!(s.token_client.balance(&s.client.address), 600);
+}
+
+#[test]
+fn upgrade_authority_rotation_requires_current_authority() {
+    use soroban_sdk::IntoVal;
+    let s = setup();
+    let new_authority = Address::generate(&s.env);
+    let args = soroban_sdk::vec![&s.env, new_authority.into_val(&s.env)];
+
+    auth_only(&s, &s.admin, "set_upgrade_authority", args.clone());
+    assert!(s.client.try_set_upgrade_authority(&new_authority).is_err());
+
+    auth_only(&s, &s.upgrade_authority, "set_upgrade_authority", args);
+    s.client.set_upgrade_authority(&new_authority);
+    assert_eq!(s.client.get_upgrade_authority(), new_authority);
+}
+
 // ── Issue #1194: enrollment / premium / claim authorization ───────────
 //
 // Unlike `setup()`, these tests deliberately do NOT call `mock_all_auths()`,
@@ -1602,7 +1719,7 @@ struct NoMockSetup {
 /// up without enabling `mock_all_auths()` for the whole test.
 fn setup_no_mock_auths() -> NoMockSetup {
     let env = Env::default();
-    let contract_id = env.register_contract(None, InsurancePool);
+    let contract_id = Address::generate(&env);
     let client = InsurancePoolClient::new(&env, &contract_id);
 
     let admin = Address::generate(&env);
@@ -1622,7 +1739,7 @@ fn setup_no_mock_auths() -> NoMockSetup {
             sub_invokes: &[],
         },
     }]);
-    client.initialize(&admin, &COVERAGE, &token_address);
+    env.register_at(&contract_id, InsurancePool, (admin.clone(), COVERAGE, token_address.clone(), Address::generate(&env),));
 
     NoMockSetup {
         env,

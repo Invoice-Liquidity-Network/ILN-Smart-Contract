@@ -46,13 +46,13 @@ struct Dist {
 fn setup() -> Dist {
     let env = Env::default();
     env.mock_all_auths();
-    let dist_id = env.register_contract(None, IlnDistribution);
+    let dist_id = Address::generate(&env);
     let client = IlnDistributionClient::new(&env, &dist_id);
     let gov_token = env
         .register_stellar_asset_contract_v2(dist_id.clone())
         .address();
     let iln = Address::generate(&env);
-    client.initialize(&iln, &gov_token);
+    env.register_at(&dist_id, IlnDistribution, (iln.clone(), gov_token.clone(), Address::generate(&env),));
     Dist {
         gov_token: TokenClient::new(&env, &gov_token),
         env,
@@ -236,10 +236,12 @@ fn failed_reinitialize_does_not_rebind_authority() {
     let new_iln = Address::generate(&d.env);
     let lp = Address::generate(&d.env);
 
-    assert!(d
-        .client
-        .try_initialize(&new_iln, &d.gov_token.address)
-        .is_err());
+    let res = d.env.try_invoke_contract::<(), soroban_sdk::Error>(
+            &d.client.address,
+            &soroban_sdk::Symbol::new(&d.env, "initialize"),
+            soroban_sdk::vec![&d.env, new_iln.into_val(&d.env), d.gov_token.address.into_val(&d.env)],
+        );
+    assert!(res.is_err());
     assert!(d.client.verify_mint_authority());
 
     // The would-be new ILN cannot accrue; the original one still can.

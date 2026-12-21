@@ -60,7 +60,7 @@ fn layout_doc_states_current_storage_version() {
 fn new_invoices_use_only_the_split_keys() {
     let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
     let token = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
@@ -68,9 +68,9 @@ fn new_invoices_use_only_the_split_keys() {
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    client.initialize(&Address::generate(&env), &token, &token, &xlm);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (Address::generate(&env), token.clone(), token.clone(), xlm.clone(),));
 
-    let due = env.ledger().timestamp() + 1_000;
+    let due = env.ledger().timestamp() + 172_800;
     let id = client.submit_invoice(
         &Address::generate(&env),
         &Address::generate(&env),

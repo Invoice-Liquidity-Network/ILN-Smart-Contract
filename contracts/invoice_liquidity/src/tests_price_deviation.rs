@@ -91,7 +91,7 @@ fn setup_env_no_mock_auths() -> (Env, InvoiceLiquidityContractClient<'static>) {
     let xlm_contract = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_address = xlm_contract.address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // mock_all_auths() is used only to get past initialize()'s own auth
@@ -99,7 +99,7 @@ fn setup_env_no_mock_auths() -> (Env, InvoiceLiquidityContractClient<'static>) {
     // specific, restricted list, which replaces (not adds to) this mode —
     // so require_auth() genuinely enforces the caller from that point on.
     env.mock_all_auths();
-    client.initialize(&admin, &token_address, &token_address, &xlm_address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), token_address.clone(), token_address.clone(), xlm_address.clone(),));
 
     (env, client)
 }
