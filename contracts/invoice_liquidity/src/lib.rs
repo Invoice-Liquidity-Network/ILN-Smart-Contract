@@ -3359,20 +3359,13 @@ data: FundQueueRecovered {
             let token = token_client(&env, &invoice.token);
             let contract_address = env.current_contract_address();
 
-            // Handle token precision if needed
-            let normalized_fund_amount = if is_xlm_token(&env, &invoice.token) {
-                normalize_xlm_amount(fund_amount)
-            } else if is_eurc_token(&env, &invoice.token) {
-                normalize_eurc_amount(fund_amount)
-            } else {
-                normalize_usdc_amount(fund_amount)
-            };
-
-            let fund_discount = normalized_fund_amount
+            // Issue #1443: amounts are in the token's native precision; the
+            // transfer and the accounting below both use `fund_amount`.
+            let fund_discount = fund_amount
                 .checked_mul(discount_rate_as_i128(invoice.discount_rate))
                 .unwrap_or(0)
                 / 10_000;
-            let cost = normalized_fund_amount.saturating_sub(fund_discount);
+            let cost = fund_amount.saturating_sub(fund_discount);
 
             // Issue #1072: a frozen funder gets a typed error rather than an
             // opaque transfer trap. If this funding completes the invoice, the
@@ -3879,15 +3872,6 @@ data: FundQueueRecovered {
             let token = token_client(&env, &invoice.token);
             let contract_address = env.current_contract_address();
 
-            // Handle token precision if needed
-            let normalized_amount = if is_xlm_token(&env, &invoice.token) {
-                normalize_xlm_amount(amount)
-            } else if is_eurc_token(&env, &invoice.token) {
-                normalize_eurc_amount(amount)
-            } else {
-                normalize_usdc_amount(amount)
-            };
-
             // CEI: state update before external call
             invoice.amount_paid = invoice
                 .amount_paid
@@ -3903,7 +3887,8 @@ data: FundQueueRecovered {
             token_safety::require_authorized(&env, &invoice.token, &invoice.payer)?;
 
             // Payer sends partial/full amount to the contract
-            token.transfer(&invoice.payer, &contract_address, &normalized_amount);
+            // Issue #1443: the same `amount` recorded in `amount_paid` above.
+            token.transfer(&invoice.payer, &contract_address, &amount);
 
             // If not fully paid, save and emit partial event
             if invoice.amount_paid < invoice.amount {
@@ -5494,8 +5479,15 @@ fn ten_pow(exp: u32) -> i128 {
 }
 
 // ----------------------------------------------------------------
-// XLM PRECISION HANDLING
+// Legacy per-asset volume attribution
 // ----------------------------------------------------------------
+// Issue #1443: these matchers only route `add_volume`'s legacy
+// `TotalVolumeXlm/Usdc/Eurc` counters. They play no part in token precision:
+// amounts are always in the token's native precision, and the governance
+// decimals registry (`get_token_decimals`) is the only precision source. The
+// `Config::*_sac_address` fields they read are legacy, slated for removal in
+// a follow-up storage migration.
+
 /// Check if a token address is the XLM SAC address
 fn is_xlm_token(env: &Env, token: &Address) -> bool {
     if let Some(config) = crate::storage::get_config(env) {
@@ -5505,10 +5497,6 @@ fn is_xlm_token(env: &Env, token: &Address) -> bool {
     }
 }
 
-/// Convert amount from XLM precision (7 decimals) to contract precision
-fn normalize_xlm_amount(amount: i128) -> i128 {
-    amount
-}
 
 /// Check if a token address is the USDC address
 fn is_usdc_token(env: &Env, token: &Address) -> bool {
@@ -5519,10 +5507,6 @@ fn is_usdc_token(env: &Env, token: &Address) -> bool {
     }
 }
 
-/// Convert amount from USDC precision (6 decimals) to contract precision
-fn normalize_usdc_amount(amount: i128) -> i128 {
-    amount
-}
 
 /// Check if a token address is the EURC address
 fn is_eurc_token(env: &Env, token: &Address) -> bool {
@@ -5533,10 +5517,6 @@ fn is_eurc_token(env: &Env, token: &Address) -> bool {
     }
 }
 
-/// Convert amount from EURC precision (6 decimals) to contract precision
-fn normalize_eurc_amount(amount: i128) -> i128 {
-    amount
-}
 
 /// Referral accounting (audited; see docs/referral-audit.md).
 ///

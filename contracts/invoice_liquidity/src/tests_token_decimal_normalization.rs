@@ -7,8 +7,9 @@
 //! invariants are declared in `token_safety.rs` (INV-DN1..INV-DN6).
 //!
 //! The central invariant is INV-DN3: the contract carries amounts in the
-//! token's **native precision** and its `normalize_*` helpers are identity
-//! functions, so base units transferred equal base units accounted.
+//! token's **native precision** — `fund_invoice` and `mark_paid` transfer and
+//! account the same amount variable (Issue #1443 removed the former no-op
+//! per-asset precision helpers), so base units transferred equal base units accounted.
 #![cfg(test)]
 
 use super::*;
@@ -29,8 +30,7 @@ fn discount(amount: i128) -> i128 {
 
 // ----------------------------------------------------------------
 // A minimal SEP-41 token with a configurable `decimals()`, used to model a
-// custom (non-USDC/EURC/XLM) asset — the `else` branch of the normalizer
-// ladder. `register_stellar_asset_contract_v2` always reports 7, so a mock is
+// custom (non-USDC/EURC/XLM) approved asset. `register_stellar_asset_contract_v2` always reports 7, so a mock is
 // the only way to exercise a custom token through the real `add_token` gate.
 // ----------------------------------------------------------------
 
@@ -198,54 +198,59 @@ fn assert_submit_invalid_amount(t: &T, token: &Address, amount: i128) {
 }
 
 // ================================================================
-// INV-DN1 / INV-DN3 — the normalizers are identity
+// INV-DN3 / INV-DN6 — one amount for transfer and accounting
 // ================================================================
 
-/// All three `normalize_*` helpers return their argument unchanged, for every
-/// representable amount. This is the property that makes "native precision
-/// passthrough" true; it is asserted directly rather than assumed.
+/// Issue #1443: fund and settle (partially, then fully) in a 6-decimal token
+/// (bootstrap USDC), a 7-decimal token (bootstrap XLM) and a third approved
+/// token added via `add_token`, asserting exact balance deltas. Transferred
+/// base units always equal the accounted amounts — the property that holds
+/// because `fund_invoice`/`mark_paid` use one amount variable for both.
 #[test]
-fn normalizers_are_identity_for_every_amount() {
-    for v in [
-        0_i128,
-        1,
-        999_999,
-        1_000_000,
-        10_000_000,
-        AMOUNT,
-        i128::MAX,
-    ] {
-        assert_eq!(normalize_xlm_amount(v), v);
-        assert_eq!(normalize_eurc_amount(v), v);
-        assert_eq!(normalize_usdc_amount(v), v);
-    }
-}
-
-/// The class matchers resolve purely by `Config` SAC address: the bootstrap
-/// tokens match their own slot, and an arbitrary token matches none (so it
-/// takes the `else` → `normalize_usdc_amount` branch, INV-DN2).
-#[test]
-fn token_class_matchers_select_by_config_address() {
+fn fund_and_settle_balance_deltas_match_accounting_for_every_token_class() {
     let t = setup();
-    let custom = Address::generate(&t.env);
 
-    t.env.as_contract(&t.contract.address, || {
-        assert!(is_usdc_token(&t.env, &t.usdc));
-        assert!(!is_usdc_token(&t.env, &t.xlm));
+    let third = t.env.register_contract(None, NormalizeToken);
+    let third_client = NormalizeTokenClient::new(&t.env, &third);
+    third_client.set_decimals(&6);
+    for who in [&t.admin, &t.payer, &t.lp] {
+        third_client.mint(who, &(AMOUNT * 10));
+    }
+    t.contract.add_token(&third, &6);
 
-        assert!(is_xlm_token(&t.env, &t.xlm));
-        assert!(!is_xlm_token(&t.env, &t.usdc));
+    let xlm_sac = StellarAssetClient::new(&t.env, &t.xlm);
+    for who in [&t.payer, &t.lp] {
+        xlm_sac.mint(who, &(AMOUNT * 10));
+    }
 
-        assert!(is_eurc_token(&t.env, &t.eurc));
-        assert!(!is_eurc_token(&t.env, &t.usdc));
+    for (token, decimals) in [(t.usdc.clone(), 6u32), (t.xlm.clone(), 7), (third, 6)] {
+        assert_eq!(t.contract.get_token_decimals(&token), Some(decimals));
+        let tc = TokenClient::new(&t.env, &token);
+        let id = submit_for(&t, &token, AMOUNT);
 
-        // A token that is none of the three configured SACs falls through the
-        // ladder; because every branch is identity, the result is unchanged.
-        assert!(!is_usdc_token(&t.env, &custom));
-        assert!(!is_xlm_token(&t.env, &custom));
-        assert!(!is_eurc_token(&t.env, &custom));
-        assert_eq!(normalize_usdc_amount(AMOUNT), AMOUNT);
-    });
+        let (lp0, fr0) = (tc.balance(&t.lp), tc.balance(&t.freelancer));
+        t.contract.fund_invoice(&t.lp, &id, &AMOUNT, &false);
+        let cost = AMOUNT - discount(AMOUNT);
+        assert_eq!(lp0 - tc.balance(&t.lp), cost, "LP cost, {decimals}dp");
+        assert_eq!(tc.balance(&t.freelancer) - fr0, cost, "payout, {decimals}dp");
+        assert_eq!(t.contract.get_invoice(&id).amount_funded, AMOUNT);
+        let volume = t
+            .env
+            .as_contract(&t.contract.address, || get_token_volume(&t.env, &token));
+        assert_eq!(volume, AMOUNT, "volume, {decimals}dp");
+
+        let half = AMOUNT / 2;
+        let payer0 = tc.balance(&t.payer);
+        t.contract.mark_paid(&id, &half);
+        assert_eq!(payer0 - tc.balance(&t.payer), half, "partial, {decimals}dp");
+        assert_eq!(t.contract.get_invoice(&id).amount_paid, half);
+
+        t.contract.mark_paid(&id, &(AMOUNT - half));
+        assert_eq!(payer0 - tc.balance(&t.payer), AMOUNT, "full, {decimals}dp");
+        let invoice = t.contract.get_invoice(&id);
+        assert_eq!(invoice.amount_paid, AMOUNT);
+        assert_eq!(invoice.status, InvoiceStatus::Paid);
+    }
 }
 
 // ================================================================
@@ -341,12 +346,12 @@ fn settlement_transfers_exactly_amount_in_native_units() {
 }
 
 // ================================================================
-// INV-DN2 — custom tokens take the identity `else` branch
+// INV-DN2 — custom tokens are not rescaled
 // ================================================================
 
 /// A custom 7-decimal token that is neither USDC, EURC nor XLM is accepted via
-/// `add_token` and its amounts pass through the `else` branch unchanged: the
-/// LP and freelancer move exactly `amount - discount` base units.
+/// `add_token` and its amounts are not rescaled: the LP and freelancer move
+/// exactly `amount - discount` base units.
 #[test]
 fn custom_token_amount_is_not_rescaled() {
     let t = setup();

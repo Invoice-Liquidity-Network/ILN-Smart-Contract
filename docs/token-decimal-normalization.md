@@ -7,7 +7,7 @@ bounded review, not a claim that a defect exists. Verified observations are
 separated from residual risk in [§6](#6-verified-findings-vs-residual-risk).
 
 - **Scope file:** [`contracts/invoice_liquidity/src/token_safety.rs`](../contracts/invoice_liquidity/src/token_safety.rs)
-  (decimals registration/validation) and the normalizers/call sites in
+  (decimals registration/validation) and the funding/settlement call sites in
   `contracts/invoice_liquidity/src/lib.rs`.
 - **Compatibility:** no API, storage key or error-variant change is introduced
   by this review. Everything below describes behavior that already ships.
@@ -39,29 +39,39 @@ separated from residual risk in [§6](#6-verified-findings-vs-residual-risk).
 
 ---
 
-## 2. The normalizers
+## 2. Single precision source (Issue #1443)
 
-Three helper functions exist in `lib.rs`, selected by token identity:
+The governance-managed decimals registry (`add_token(token, decimals)`,
+`get_token_decimals`, `audit_token_decimals`) is the **only** source of token
+precision in the contract.
 
-| Selector | Matcher | Normalizer | Definition |
-| --- | --- | --- | --- |
-| XLM | `is_xlm_token` (`lib.rs:4293`) | `normalize_xlm_amount` (`lib.rs:4302`) | `amount` |
-| EURC | `is_eurc_token` (`lib.rs:4321`) | `normalize_eurc_amount` (`lib.rs:4330`) | `amount` |
-| default | fallthrough | `normalize_usdc_amount` (`lib.rs:4316`) | `amount` |
+Before Issue #1443, `fund_invoice` and `mark_paid` branched on whether the
+invoice token was the configured XLM, EURC or USDC address and called a
+per-asset "normalize" helper. Each helper returned its input unchanged despite
+a doc comment promising a decimal conversion, and the transferred amount was
+computed from the "normalized" value while accounting used the raw value.
+That dead layer has been removed:
 
-`is_xlm_token` / `is_eurc_token` / `is_usdc_token` compare the address against
-`Config::xlm_sac_address` / `eurc_sac_address` / `usdc_sac_address`
-respectively, returning `false` when no config is set.
+**INV-DN1 (no rescaling):** amounts are stored, accounted and transferred in the
+token's **native precision**. No scaling, shifting or truncation occurs, and
+registered decimals are never used to rescale an amount.
 
-**INV-DN1 (identity):** all three normalizers are the identity function. No
-scaling, shifting or truncation occurs. Amounts are therefore stored, accounted
-and transferred in the token's **native precision**; registered decimals are
-never used to rescale an amount.
+**INV-DN2 (one amount variable):** in `fund_invoice` the transferred `cost` and
+the recorded `amount_funded`, funder contribution, outstanding principal and
+`add_volume` all derive from `fund_amount`; in `mark_paid` the payer transfers
+exactly the `amount` added to `amount_paid` and subtracted from outstanding
+principal.
 
-**INV-DN2 (selection is observationally inert today):** because every branch is
-identity, the `is_xlm_token` → `else if is_eurc_token` → `else` ladder produces
-the same result regardless of which branch is taken. Note the `else` branch
-covers **both** USDC and every custom token; see [RR-2](#6-verified-findings-vs-residual-risk).
+If the protocol ever needs cross-decimal normalization (for example a
+USD-denominated cap or distribution accrual), it must be computed from
+`get_token_decimals(token)` in one checked helper and applied to the transfer
+and every accounting write alike.
+
+The `is_xlm_token` / `is_usdc_token` / `is_eurc_token` matchers remain only to
+attribute the legacy `TotalVolumeXlm/Usdc/Eurc` counters in `add_volume`. The
+`Config::xlm_sac_address` / `usdc_sac_address` / `eurc_sac_address` fields they
+read are **legacy**; removing them changes the on-chain `Config` layout and is
+left to a follow-up storage migration.
 
 ---
 
@@ -98,15 +108,15 @@ with a hardcoded 6-decimal floor was removed in Issue #1051.
 | `update_invoice` | same floor; stored as-is | floor only |
 | `submit_invoices_batch` | same floor per item; stored as-is | floor only |
 | `convert_invoice_token` | target token must be approved; amount unchanged | no |
-| `fund_invoice` | transfer `cost = normalized(fund_amount) - discount`; ledger fields, funder list and `add_volume` record raw `fund_amount` | no (identity) |
-| `mark_paid` | transfer `normalized(amount)`; `amount_paid` records raw `amount` | no (identity) |
+| `fund_invoice` | transfer `cost = fund_amount - discount`; ledger fields, funder list and `add_volume` record the same `fund_amount` | no |
+| `mark_paid` | transfer `amount`; `amount_paid` records the same `amount` | no |
 | `token_safety::transfer_out_strict` / `pay_or_escrow` / `claim_pending` | transfer the exact `amount` argument | no |
 | `add_token` | fee-on-transfer probe at fixed `1_000_000`; validates `declared == decimals()` | validation only |
 
 **INV-DN3 (accounting parity):** along every funding, settlement and payout
 path, the number of base units moved equals the number of base units recorded.
-This holds *because* the normalizers are identity; it is asserted, not assumed,
-by the tests in §5.
+This holds because transfer and accounting use one amount variable (INV-DN2);
+it is asserted, not assumed, by the tests in §5.
 
 **INV-DN5 (payouts unscaled):** `token_safety.rs` performs no scaling at all —
 `transfer_out_strict` (`token_safety.rs:240`), `pay_or_escrow`
@@ -121,8 +131,10 @@ value. Any rescaled amount handed to them would be paid out verbatim.
 `contracts/invoice_liquidity/src/tests_token_decimal_normalization.rs` (Issue
 #1177) pins the invariants above:
 
-- `normalizers_are_identity_for_every_token_class` — INV-DN1 for XLM, EURC, USDC
-  and a token that is none of the three.
+- `fund_and_settle_balance_deltas_match_accounting_for_every_token_class` —
+  INV-DN1/INV-DN2 (Issue #1443): exact LP, freelancer and payer balance deltas
+  for funding plus partial and full settlement, in a 6-decimal token (USDC), a
+  7-decimal token (XLM) and a third approved token added via `add_token`.
 - `six_decimal_token_floor_is_one_whole_unit` / `seven_decimal_token_floor_is_one_whole_unit`
   — INV-DN4 at the exact boundary (below-floor rejected, at-floor accepted).
 - `unregistered_token_fails_closed` — `TokenDecimalsNotConfigured`.
@@ -131,7 +143,7 @@ value. Any rescaled amount handed to them would be paid out verbatim.
 - `settlement_transfers_exactly_amount_in_native_units` — INV-DN3 across
   `mark_paid`.
 - `custom_token_amount_is_not_rescaled` — a custom (non-USDC/EURC/XLM) token's
-  amount passes through the `else` branch unchanged.
+  amount is not rescaled.
 
 These tests document observed behavior; they do not assert a vulnerability.
 
@@ -141,8 +153,8 @@ These tests document observed behavior; they do not assert a vulnerability.
 
 ### Verified findings (observed, no defect inferred)
 
-- **VF-1 — Normalization is currently a no-op.** All three normalizers are
-  identity (INV-DN1). Amounts are native-precision throughout.
+- **VF-1 — There is no normalization layer.** Amounts are native-precision
+  throughout (INV-DN1); the former identity helpers were removed in #1443.
 - **VF-2 — Decimals are used only for the submission/update floor.** No other
   code path rescales an amount by registered decimals.
 - **VF-3 — Parity holds today.** Transferred base units equal accounted base
@@ -152,29 +164,17 @@ These tests document observed behavior; they do not assert a vulnerability.
 
 ### Residual risk (latent; not a live vulnerability)
 
-- **RR-1 — Dual accounting of the funding amount.** In `fund_invoice` the
-  transferred `cost` is derived from `normalized_fund_amount`
-  (`lib.rs:2789-2793`) while `invoice.amount_funded`, the funder list and
-  `add_volume` all use the raw `fund_amount` (`lib.rs:2814-2865`). Identical
-  today only because normalization is identity. If any normalizer were ever made
-  non-identity, the principal moved and the principal accounted would diverge.
-  `mark_paid` has the same shape: it transfers `normalized_amount`
-  (`lib.rs:3236`) but adds raw `amount` to `amount_paid` (`lib.rs:3227-3230`).
-- **RR-2 — `add_volume` uses the raw amount.** Volume attribution
-  (`invoice.rs:1087`) receives `fund_amount`, not the normalized value, so any
-  future scaling would silently desynchronize the volume cap counter from
-  principal.
-- **RR-3 — Custom tokens share the USDC branch.** The `else` branch maps every
-  token that is not XLM or EURC — including custom SEP-41 tokens — onto
-  `normalize_usdc_amount`. Harmless while identity, but the name invites a future
-  maintainer to make it USDC-specific and thereby mis-scale custom tokens.
+- **RR-1 / RR-2 / RR-3 — Resolved (Issue #1443).** The dual accounting of the
+  funding and settlement amounts, the raw-vs-normalized `add_volume` input, and
+  custom tokens sharing a "USDC" normalizer branch all came from the removed
+  per-asset helpers. Transfer and accounting now use one amount variable.
 - **RR-4 — Bootstrap decimals are unvalidated and may already diverge.** USDC
   and EURC are registered as `6` in `initialize` without probing the token.
   Classic-asset SACs (including real USDC/EURC on Mainnet) report `7`, so the
   stored floor can be one decade too small for those tokens. This is observable
   on-chain via `audit_token_decimals` / `TokenDecimalsAudit::matches` and by an
   off-chain monitor; it is documented as a known limitation in
-  `docs/token-safety.md`. Because normalization is identity, a wrong registered
+  `docs/token-safety.md`. Because amounts are never rescaled, a wrong registered
   value affects **only** the minimum-amount floor, not the transferred amount.
 - **RR-5 — Stale parameter documentation.** The `InvoiceParams::amount` doc
   comment in `invoice.rs:99` describes the amount as "stroops
@@ -200,6 +200,7 @@ These tests document observed behavior; they do not assert a vulnerability.
    relying on the amount floor.
 2. Do not assume the on-chain amount is rescaled; it is always in the token's
    native precision.
-3. Treat RR-1..RR-3 as review gates: any change that makes a normalizer
-   non-identity must also normalize every accounting write and the `add_volume`
-   call, or parity breaks.
+3. Treat INV-DN2 as a review gate: any future cross-decimal conversion must come
+   from `get_token_decimals` in one checked helper and be applied to the
+   transfer, every accounting write and the `add_volume` call alike, or parity
+   breaks.
