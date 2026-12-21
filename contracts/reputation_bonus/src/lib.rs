@@ -7,12 +7,15 @@ pub mod invoice;
 pub mod rate_logic;
 pub mod reputation;
 
-use crate::config::{get_config, has_admin, set_admin, set_config, update_config, Config};
+use crate::config::{
+    get_admin, get_config, get_storage_version, has_admin, set_admin, set_config,
+    set_storage_version, update_config, Config, CURRENT_STORAGE_VERSION,
+};
 use crate::errors::ContractError;
-use crate::events::{emit_config_set, emit_initialized};
+use crate::events::{emit_config_set, emit_initialized, ContractUpgraded, StorageMigrated};
 use crate::invoice::{handle_default, mark_paid, submit_invoice, Invoice};
 use crate::reputation::{read_reputation, ReputationScore};
-use soroban_sdk::{contract, contractimpl, Address, Env};
+use soroban_sdk::{contract, contractimpl, Address, BytesN, ContractExecutable, Env};
 
 #[contract]
 pub struct ReputationBonusContract;
@@ -26,6 +29,56 @@ impl ReputationBonusContract {
     /// contract un-initialized and claim the admin slot first.
     pub fn __constructor(env: Env, admin: Address) {
         Self::init_state(&env, &admin);
+    }
+
+    // ── Issue #1444: governed upgrade path (ADR-015) ──────────────
+
+    /// Replace this contract's WASM. Only the admin may call it; in
+    /// production the admin is the governance contract, so an upgrade needs
+    /// a passed, timelocked proposal. Storage is untouched; call `migrate`
+    /// afterwards to apply any schema change shipped with the new code.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError> {
+        let authority = Self::get_upgrade_authority(env.clone())?;
+        authority.require_auth();
+        ContractUpgraded {
+            authority,
+            new_wasm_hash: new_wasm_hash.clone(),
+            storage_version: get_storage_version(&env),
+        }
+        .publish(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+        Ok(())
+    }
+
+    /// Move storage forward to `CURRENT_STORAGE_VERSION` of the running
+    /// code. Idempotent and argument-free, so it is safe for anyone to
+    /// call: it can only apply the migration that governance approved by
+    /// approving the WASM. Returns the resulting version.
+    pub fn migrate(env: Env) -> u32 {
+        let from_version = get_storage_version(&env);
+        if from_version >= CURRENT_STORAGE_VERSION {
+            return from_version;
+        }
+        // Add per-version migration steps here as the schema evolves.
+        set_storage_version(&env, CURRENT_STORAGE_VERSION);
+        StorageMigrated {
+            from_version,
+            to_version: CURRENT_STORAGE_VERSION,
+        }
+        .publish(&env);
+        CURRENT_STORAGE_VERSION
+    }
+
+    /// Storage schema version of this instance. Instances created before
+    /// Issue #1444 have no version key and report 1.
+    pub fn get_storage_version(env: Env) -> u32 {
+        get_storage_version(&env)
+    }
+
+    /// The address allowed to call `upgrade`: the admin.
+    pub fn get_upgrade_authority(env: Env) -> Result<Address, ContractError> {
+        get_admin(&env).map_err(|_| ContractError::ConfigErrorUnauthorized)
     }
 
     pub fn set_config(env: Env, config: Config) -> Result<(), ContractError> {
@@ -94,6 +147,7 @@ impl ReputationBonusContract {
 impl ReputationBonusContract {
     fn init_state(env: &Env, admin: &Address) {
         set_admin(env, admin);
+        set_storage_version(env, CURRENT_STORAGE_VERSION);
         emit_initialized(env, admin);
     }
 }

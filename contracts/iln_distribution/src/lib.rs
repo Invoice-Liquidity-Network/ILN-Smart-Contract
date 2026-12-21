@@ -1,8 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, token::StellarAssetClient, Address, Env,
-    Symbol,
+    contract, contractevent, contractimpl, contracttype, symbol_short, token::StellarAssetClient,
+    Address, BytesN, ContractExecutable, Env, Symbol,
 };
 
 const HALF_TOKEN: i128 = 5_000_000;
@@ -17,6 +17,9 @@ const DEFAULT_PAYER_REWARD_RATE: i128 = HALF_TOKEN;
 /// at 7-decimal stroops). Prevents a compromised/misconfigured ILN from
 /// accruing absurd volumes in one invocation.
 pub const MAX_LP_ACCRUAL_PER_CALL: i128 = 10_000_000_000_000; // 1e13
+/// Issue #1444: storage schema version written by this code. Bump it, and
+/// add a step to `migrate`, whenever the storage layout changes.
+pub const CURRENT_STORAGE_VERSION: u32 = 1;
 
 #[contracttype]
 pub enum StorageKey {
@@ -46,6 +49,11 @@ pub enum StorageKey {
     /// Protocol-wide reward units recorded for a role since rate checkpoints
     /// were enabled (Issue #1316).
     RecordedUnits(RewardRole),
+    /// Issue #1444: storage schema version (see `CURRENT_STORAGE_VERSION`).
+    StorageVersion,
+    /// Issue #1444: the only address allowed to replace this contract's
+    /// WASM — the governance contract in production (ADR-015).
+    UpgradeAuthority,
 }
 
 /// A source of governance-token rewards. One address can earn in several
@@ -170,6 +178,34 @@ pub struct RewardRateUpdated {
     pub new_rate: i128,
 }
 
+/// Issue #1444: the contract's WASM was replaced. The new code takes effect
+/// when the invocation that called `upgrade` completes.
+#[contractevent(topics = ["upgraded"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub authority: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub storage_version: u32,
+}
+
+/// Issue #1444: `migrate` moved storage to a newer schema version.
+#[contractevent(topics = ["migrated"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMigrated {
+    pub from_version: u32,
+    pub to_version: u32,
+}
+
+/// Issue #1444: the upgrade authority was handed to a new address.
+#[contractevent(topics = ["upg_auth"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeAuthorityChanged {
+    #[topic]
+    pub old_authority: Address,
+    pub new_authority: Address,
+}
+
 #[contract]
 pub struct IlnDistribution;
 
@@ -180,12 +216,97 @@ impl IlnDistribution {
     /// # Arguments
     /// * `iln_contract` - Address of the ILN core contract (sole authorized caller for accruals).
     /// * `gov_token` - Address of the governance token to mint rewards in.
+    /// * `upgrade_authority` - The only address allowed to `upgrade` this
+    ///   contract (Issue #1444); the governance contract in production.
     ///
     /// The constructor runs inside the same operation that creates the
     /// instance, so no front-runner can choose which contract may accrue
     /// rewards or which token is minted.
-    pub fn __constructor(env: Env, iln_contract: Address, gov_token: Address) {
+    pub fn __constructor(
+        env: Env,
+        iln_contract: Address,
+        gov_token: Address,
+        upgrade_authority: Address,
+    ) {
         Self::init_state(&env, iln_contract, gov_token);
+        env.storage()
+            .instance()
+            .set(&StorageKey::UpgradeAuthority, &upgrade_authority);
+    }
+
+    // ── Issue #1444: governed upgrade path (ADR-015) ──────────────
+
+    /// Replace this contract's WASM. Only the upgrade authority (the
+    /// governance contract, through a timelocked proposal) may call it.
+    /// Storage — accruals, claims and mint authority — is untouched; call
+    /// `migrate` afterwards to apply any schema change in the new code.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+        let authority = Self::get_upgrade_authority(env.clone());
+        authority.require_auth();
+        ContractUpgraded {
+            authority,
+            new_wasm_hash: new_wasm_hash.clone(),
+            storage_version: Self::get_storage_version(env.clone()),
+        }
+        .publish(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+    }
+
+    /// Move storage forward to `CURRENT_STORAGE_VERSION` of the running
+    /// code. Idempotent and argument-free, so it is safe for anyone to
+    /// call: it can only apply the migration that governance approved by
+    /// approving the WASM. Returns the resulting version.
+    pub fn migrate(env: Env) -> u32 {
+        let from_version = Self::get_storage_version(env.clone());
+        if from_version >= CURRENT_STORAGE_VERSION {
+            return from_version;
+        }
+        // Add per-version migration steps here as the schema evolves.
+        env.storage()
+            .instance()
+            .set(&StorageKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        StorageMigrated {
+            from_version,
+            to_version: CURRENT_STORAGE_VERSION,
+        }
+        .publish(&env);
+        CURRENT_STORAGE_VERSION
+    }
+
+    /// Storage schema version of this instance. Instances created before
+    /// Issue #1444 have no version key and report 1.
+    pub fn get_storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// The address allowed to call `upgrade`.
+    ///
+    /// # Panics
+    /// * `"no upgrade authority"` on a legacy-init instance, which has none.
+    pub fn get_upgrade_authority(env: Env) -> Address {
+        env.storage()
+            .instance()
+            .get(&StorageKey::UpgradeAuthority)
+            .expect("no upgrade authority")
+    }
+
+    /// Hand the upgrade authority to `new_authority` (e.g. a redeployed
+    /// governance contract). Only the current authority may call it.
+    pub fn set_upgrade_authority(env: Env, new_authority: Address) {
+        let old_authority = Self::get_upgrade_authority(env.clone());
+        old_authority.require_auth();
+        env.storage()
+            .instance()
+            .set(&StorageKey::UpgradeAuthority, &new_authority);
+        UpgradeAuthorityChanged {
+            old_authority,
+            new_authority,
+        }
+        .publish(&env);
     }
 
     /// Record LP-funded volume for reward accrual.
@@ -697,6 +818,9 @@ impl IlnDistribution {
             .set(&StorageKey::Initialized, &true);
         env.storage()
             .instance()
+            .set(&StorageKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        env.storage()
+            .instance()
             .set(&StorageKey::IlnContract, &iln_contract);
         env.storage()
             .instance()
@@ -743,7 +867,7 @@ impl IlnDistribution {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, token::Client as TokenClient, Address};
+    use soroban_sdk::{testutils::Address as _, token::Client as TokenClient, Address, Vec};
 
     #[cfg(test)]
     use super::{HALF_TOKEN, HUNDRED_USDC_STROOPS};
@@ -786,7 +910,11 @@ mod test {
         let gov_token = gov_token_id.address();
         let token_client = TokenClient::new(&env, &gov_token);
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         let lp = Address::generate(&env);
         iln.accrue_lp(&dist_id, &lp, &HUNDRED_USDC_STROOPS);
@@ -814,7 +942,11 @@ mod test {
         let gov_token = gov_token_id.address();
         let token_client = TokenClient::new(&env, &gov_token);
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         let freelancer = Address::generate(&env);
         let payer = Address::generate(&env);
@@ -840,7 +972,11 @@ mod test {
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         let freelancer = Address::generate(&env);
         let payer = Address::generate(&env);
@@ -863,7 +999,11 @@ mod test {
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         // Check default rate
         assert_eq!(dist.get_lp_reward_rate(), DEFAULT_LP_REWARD_RATE);
@@ -885,7 +1025,11 @@ mod test {
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         // Check default rate
         assert_eq!(
@@ -910,7 +1054,11 @@ mod test {
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         // Check default rate
         assert_eq!(dist.get_payer_reward_rate(), DEFAULT_PAYER_REWARD_RATE);
@@ -934,7 +1082,11 @@ mod test {
         let gov_token = gov_token_id.address();
         let token_client = TokenClient::new(&env, &gov_token);
 
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
 
         let lp = Address::generate(&env);
 
@@ -961,7 +1113,11 @@ mod test {
         let iln = MockIlnClient::new(&env, &iln_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token_id.address(), Address::generate(&env)),
+        );
 
         let lp = Address::generate(&env);
         iln.accrue_lp(&dist_id, &lp, &0);
@@ -983,7 +1139,11 @@ mod test {
         let iln = MockIlnClient::new(&env, &iln_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token_id.address(), Address::generate(&env)),
+        );
 
         let lp = Address::generate(&env);
         // Just over the ceiling and i128::MAX must not inflate accrual.
@@ -1013,7 +1173,11 @@ mod test {
         let dist_id = Address::generate(&env);
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+        );
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         use soroban_sdk::IntoVal;
@@ -1033,6 +1197,133 @@ mod test {
         assert_eq!(TokenClient::new(&env, &gov_token).balance(&lp), 10_000_000);
     }
 
+    // ── Issue #1444: governed upgrade path ──────────────────────────
+
+    /// Throwaway WASM (contracts/tests/upgrade_probe) that tests upgrade onto.
+    const UPGRADE_PROBE_WASM: &[u8] =
+        include_bytes!("../../tests/fixtures/upgrade_probe.wasm");
+
+    struct UpgradeSetup {
+        env: Env,
+        dist: IlnDistributionClient<'static>,
+        iln: MockIlnClient<'static>,
+        gov_token: Address,
+        authority: Address,
+    }
+
+    fn upgrade_setup() -> UpgradeSetup {
+        let env = Env::default();
+        env.mock_all_auths();
+        let iln_id = env.register(MockIln, ());
+        let dist_id = Address::generate(&env);
+        let gov_token = env.register_stellar_asset_contract_v2(dist_id.clone()).address();
+        let authority = Address::generate(&env);
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token.clone(), authority.clone()),
+        );
+        UpgradeSetup {
+            dist: IlnDistributionClient::new(&env, &dist_id),
+            iln: MockIlnClient::new(&env, &iln_id),
+            env,
+            gov_token,
+            authority,
+        }
+    }
+
+    fn auth_only(s: &UpgradeSetup, who: &Address, fn_name: &str, args: Vec<soroban_sdk::Val>) {
+        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+        s.env.mock_auths(&[MockAuth {
+            address: who,
+            invoke: &MockAuthInvoke {
+                contract: &s.dist.address,
+                fn_name,
+                args,
+                sub_invokes: &[],
+            },
+        }]);
+    }
+
+    #[test]
+    fn upgrade_storage_version_and_authority_set_by_constructor() {
+        let s = upgrade_setup();
+        assert_eq!(s.dist.get_storage_version(), CURRENT_STORAGE_VERSION);
+        assert_eq!(s.dist.get_upgrade_authority(), s.authority);
+        assert_eq!(s.dist.migrate(), CURRENT_STORAGE_VERSION);
+    }
+
+    #[test]
+    fn upgrade_rejects_callers_other_than_upgrade_authority() {
+        use soroban_sdk::IntoVal;
+        let s = upgrade_setup();
+        let hash = s.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+        let args = soroban_sdk::vec![&s.env, hash.into_val(&s.env)];
+
+        // Neither a random caller nor the ILN core (which drives accruals)
+        // may replace the code that holds mint authority.
+        auth_only(&s, &Address::generate(&s.env), "upgrade", args.clone());
+        assert!(s.dist.try_upgrade(&hash).is_err());
+        auth_only(&s, &s.iln.address, "upgrade", args);
+        assert!(s.dist.try_upgrade(&hash).is_err());
+        assert_eq!(s.dist.get_lp_reward_rate(), DEFAULT_LP_REWARD_RATE);
+    }
+
+    #[test]
+    fn upgrade_by_authority_preserves_accruals_and_claims() {
+        use soroban_sdk::{IntoVal, TryFromVal, Val};
+        let s = upgrade_setup();
+        let lp = Address::generate(&s.env);
+        s.iln.accrue_lp(&s.dist.address, &lp, &(HUNDRED_USDC_STROOPS * 3));
+        let claimed = s.dist.claim_tokens(&lp);
+        assert!(claimed > 0);
+
+        let hash = s.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+        auth_only(&s, &s.authority, "upgrade", soroban_sdk::vec![&s.env, hash.into_val(&s.env)]);
+        s.dist.upgrade(&hash);
+
+        let call = |f: &str, key: StorageKey| -> Val {
+            s.env.invoke_contract(
+                &s.dist.address,
+                &Symbol::new(&s.env, f),
+                soroban_sdk::vec![&s.env, key.into_val(&s.env)],
+            )
+        };
+        let version: u32 = s.env.invoke_contract(
+            &s.dist.address,
+            &Symbol::new(&s.env, "probe_version"),
+            soroban_sdk::vec![&s.env],
+        );
+        assert_eq!(version, 2);
+        let volume = Option::<i128>::try_from_val(
+            &s.env,
+            &call("persistent_get", StorageKey::LpFundedVolume(lp.clone())),
+        )
+        .unwrap();
+        assert_eq!(volume, Some(HUNDRED_USDC_STROOPS * 3));
+        let claimed_after =
+            Option::<i128>::try_from_val(&s.env, &call("persistent_get", StorageKey::Claimed(lp)))
+                .unwrap();
+        assert_eq!(claimed_after, Some(claimed));
+        let token =
+            Option::<Address>::try_from_val(&s.env, &call("instance_get", StorageKey::GovToken))
+                .unwrap();
+        assert_eq!(token, Some(s.gov_token.clone()));
+    }
+
+    #[test]
+    fn upgrade_authority_rotation_requires_current_authority() {
+        use soroban_sdk::IntoVal;
+        let s = upgrade_setup();
+        let new_authority = Address::generate(&s.env);
+        let args = soroban_sdk::vec![&s.env, new_authority.into_val(&s.env)];
+        auth_only(&s, &new_authority, "set_upgrade_authority", args.clone());
+        assert!(s.dist.try_set_upgrade_authority(&new_authority).is_err());
+        auth_only(&s, &s.authority, "set_upgrade_authority", args);
+        s.dist.set_upgrade_authority(&new_authority);
+        assert_eq!(s.dist.get_upgrade_authority(), new_authority);
+    }
+
     /// #839 — Regression: accrue_lp rejects non-ILN caller.
     #[test]
     #[should_panic]
@@ -1045,7 +1336,11 @@ mod test {
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token_id.address(), Address::generate(&env)),
+        );
 
         let lp = Address::generate(&env);
         let random_caller = Address::generate(&env);
@@ -1068,7 +1363,11 @@ mod test {
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov_token_id.address(), Address::generate(&env)),
+        );
 
         let freelancer = Address::generate(&env);
         let payer = Address::generate(&env);
@@ -1134,7 +1433,11 @@ mod test {
             let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
             let token = TokenClient::new(&env, &gov_token_id.address());
 
-            env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
+            env.register_at(
+                &dist_id,
+                IlnDistribution,
+                (iln_id.clone(), gov_token_id.address(), Address::generate(&env)),
+            );
 
             let participant = Address::generate(&env);
 

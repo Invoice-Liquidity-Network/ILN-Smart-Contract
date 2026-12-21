@@ -73,7 +73,11 @@ fn setup_dist_env(
     let gov_token = gov_token_id.address();
     let token_client = TokenClient::new(env, &gov_token);
 
-    env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
+    env.register_at(
+        &dist_id,
+        IlnDistribution,
+        (iln_id.clone(), gov_token.clone(), Address::generate(&env)),
+    );
 
     let lp = Address::generate(env);
     let freelancer = Address::generate(env);

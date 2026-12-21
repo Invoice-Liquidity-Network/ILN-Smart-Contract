@@ -25,13 +25,15 @@ code enforced it.
 
 ## Constructor signatures
 
-The arguments and validation are unchanged from the old initializers.
+The arguments and validation are the same as the old initializers, except
+that `insurance_pool` and `iln_distribution` also take `upgrade_authority`
+(ADR-015, Issue #1444), normally the precomputed governance address.
 
 | Contract | `__constructor` arguments | Validation |
 |---|---|---|
 | `invoice_liquidity` | `admin, usdc_token, eurc_token, xlm_token` | rejects a second initialization |
-| `insurance_pool` | `admin, coverage: i128, token` | `coverage > 0` (`InvalidAmount`) |
-| `iln_distribution` | `iln_contract, gov_token` | none (same as before) |
+| `insurance_pool` | `admin, coverage: i128, token, upgrade_authority` | `coverage > 0` (`InvalidAmount`) |
+| `iln_distribution` | `iln_contract, gov_token, upgrade_authority` | none (same as before) |
 | `reputation_bonus` | `admin` | none (same as before) |
 | `iln_governance` | `iln_contract, distribution_contract, reputation_bonus_contract, gov_token, admin, gov_token_total_supply: i128` | none (same as before) |
 
@@ -57,8 +59,8 @@ encodes this order, and every deploy script and the localnet smoke test
    The contract address depends only on the network, the deployer and the
    salt, not on the WASM.
 3. `invoice_liquidity(admin, usdc, eurc, xlm)`.
-4. `insurance_pool(admin = ILN, coverage, token = usdc)`.
-5. `iln_distribution(iln_contract = ILN, gov_token)`, then hand the governance
+4. `insurance_pool(admin = ILN, coverage, token = usdc, upgrade_authority = GOV)`.
+5. `iln_distribution(iln_contract = ILN, gov_token, upgrade_authority = GOV)`, then hand the governance
    token SAC admin to the distribution contract (`set_admin`) so it can mint
    rewards. The token cannot name distribution as admin up front, because
    distribution does not exist yet.

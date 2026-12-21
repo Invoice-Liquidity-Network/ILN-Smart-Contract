@@ -15,7 +15,7 @@ use soroban_sdk::{
     contract, contractimpl,
     testutils::{storage::Temporary, Address as _, Events, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, BytesN, Env,
+    Address, BytesN, Env, IntoVal,
 };
 
 #[contract]
@@ -1952,7 +1952,15 @@ fn test_upgrade_proposal_creates_and_executes() {
     });
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 
+    // Issue #1444: upgrades wait at least MIN_UPGRADE_EXECUTION_DELAY_LEDGERS
+    // even though the configured execution delay is shorter.
     advance_ledger_sequence(&t.env, 1);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS);
 
     let _ = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
@@ -1960,6 +1968,168 @@ fn test_upgrade_proposal_creates_and_executes() {
     assert_eq!(
         t.contract.get_proposal(&id).status,
         ProposalStatus::Executed
+    );
+}
+
+// ── Issue #1444: governed upgrade paths (ADR-015) ──────────────────────
+
+/// Throwaway WASM (contracts/tests/upgrade_probe) that tests upgrade onto.
+const UPGRADE_PROBE_WASM: &[u8] = include_bytes!("../../tests/fixtures/upgrade_probe.wasm");
+
+/// Create, vote through and pass (Active -> Passed) a proposal; returns its id.
+fn pass_proposal(t: &GovTestEnv, action: ProposalAction) -> u64 {
+    let id = t
+        .contract
+        .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &0_i128);
+    t.gov_token_admin.mint(&t.voter_a, &10_000);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    t.env
+        .ledger()
+        .set_timestamp(t.env.ledger().timestamp() + VOTING_PERIOD_SECS + 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    id
+}
+
+#[test]
+fn test_upgrade_storage_version_and_authority() {
+    let t = setup();
+    assert_eq!(t.contract.get_storage_version(), CURRENT_STORAGE_VERSION);
+    assert_eq!(t.contract.get_upgrade_authority(), t.contract.address);
+    assert_eq!(t.contract.migrate(), CURRENT_STORAGE_VERSION);
+}
+
+#[test]
+fn test_upgrade_governance_has_no_direct_upgrade_entry_point() {
+    let t = setup();
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    // Even with every auth mocked, there is no function to call: the only
+    // path is an executed UpgradeContract(self, ..) proposal.
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "upgrade"),
+        vec![&t.env, hash.into_val(&t.env)],
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_upgrade_contract_self_upgrade_via_timelocked_proposal() {
+    let t = setup();
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let action = ProposalAction::UpgradeContract(t.contract.address.clone(), hash);
+    let id = pass_proposal(&t, action.clone());
+
+    // Timelock: the upgrade floor applies, not the (zero) configured delay.
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_ledger_sequence(&t.env, 1);
+    t.contract.execute_proposal(&id);
+
+    // The new WASM is live from the next invocation...
+    let version: u32 = t.env.invoke_contract(
+        &t.contract.address,
+        &Symbol::new(&t.env, "probe_version"),
+        vec![&t.env],
+    );
+    assert_eq!(version, 2);
+    // ...and the old code recorded the proposal as Executed before handing
+    // over, so the new code can never execute it again.
+    let stored: Option<GovernanceProposal> = t.env.invoke_contract(
+        &t.contract.address,
+        &Symbol::new(&t.env, "persistent_get"),
+        vec![&t.env, StorageKey::Proposal(id).into_val(&t.env)],
+    );
+    let stored = stored.expect("proposal survives the upgrade");
+    assert_eq!(stored.status, ProposalStatus::Executed);
+    assert_eq!(stored.action_type, action);
+    // Instance state (protocol wiring) survives too.
+    let iln: Option<Address> = t.env.invoke_contract(
+        &t.contract.address,
+        &Symbol::new(&t.env, "instance_get"),
+        vec![&t.env, StorageKey::IlnContract.into_val(&t.env)],
+    );
+    assert_eq!(iln, Some(t.iln_contract.clone()));
+}
+
+#[test]
+fn test_upgrade_contract_upgrades_reputation_bonus_and_cannot_replay() {
+    let t = setup();
+    // setup() deploys reputation_bonus with this governance contract as
+    // admin, i.e. as its upgrade authority.
+    assert_eq!(t.rep_contract.get_upgrade_authority(), t.contract.address);
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpgradeContract(t.rep_contract.address.clone(), hash),
+    );
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
+
+    // Execute with no mocked auths: governance authorizes the cross-contract
+    // `upgrade` call as its direct invoker, nothing else is needed.
+    t.env.set_auths(&[]);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+
+    let version: u32 = t.env.invoke_contract(
+        &t.rep_contract.address,
+        &Symbol::new(&t.env, "probe_version"),
+        vec![&t.env],
+    );
+    assert_eq!(version, 2);
+    let config: Option<RepBonusConfig> = t.env.invoke_contract(
+        &t.rep_contract.address,
+        &Symbol::new(&t.env, "instance_get"),
+        vec![&t.env, reputation_bonus::config::ConfigKey::Config.into_val(&t.env)],
+    );
+    assert_eq!(config.map(|c| c.high_rep_threshold), Some(700));
+
+    // Replay: an executed proposal cannot run again.
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::AlreadyResolved))
+    );
+}
+
+#[test]
+fn test_upgrade_contract_failure_leaves_proposal_passed() {
+    let t = setup();
+    // MockIln has no `upgrade` entry point, so the action fails and the
+    // proposal stays Passed for a retry (Issue #531 semantics).
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpgradeContract(t.iln_contract.clone(), hash),
+    );
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::ExecutionFailed))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+}
+
+#[test]
+fn test_upgrade_contract_rejected_when_governance_is_not_authority() {
+    let t = setup();
+    // A reputation_bonus whose admin is someone else: governance's call to
+    // its `upgrade` fails authorization, so nothing is swapped.
+    let other_admin = Address::generate(&t.env);
+    let foreign = t.env.register(ReputationBonusContract, (other_admin,));
+    let hash = t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let id = pass_proposal(&t, ProposalAction::UpgradeContract(foreign.clone(), hash));
+    advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
+    t.env.set_auths(&[]);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::ExecutionFailed))
+    );
+    assert_eq!(
+        ReputationBonusContractClient::new(&t.env, &foreign).get_storage_version(),
+        reputation_bonus::config::CURRENT_STORAGE_VERSION
     );
 }
 

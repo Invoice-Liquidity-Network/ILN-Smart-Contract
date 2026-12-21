@@ -30,8 +30,8 @@ pub use insurance_interface::{
 };
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    Address, BytesN, Env,
+    contract, contractevent, contracterror, contractimpl, contracttype, panic_with_error,
+    symbol_short, token, Address, BytesN, ContractExecutable, Env,
 };
 
 /// Minimum defaults on a single (lp, payer) pair before the collusion
@@ -46,6 +46,10 @@ pub const COLLUSION_PAIR_SHARE_FLAG_BPS: u32 = 5_000;
 
 /// Timelock delay (in seconds) enforced between proposing and executing an
 /// admin action, and before which a proposal may be cancelled (Issue #542).
+/// Issue #1444: storage schema version written by this code. Bump it, and
+/// add a step to `migrate`, whenever the storage layout changes.
+pub const CURRENT_STORAGE_VERSION: u32 = 1;
+
 pub const TIMELOCK_DELAY_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
 
 /// Seconds in an average month, used to monthly-ize historical claim data
@@ -136,6 +140,11 @@ pub enum DataKey {
     BalanceCap,
     /// Ledger timestamp the pool was initialized at (Issue #pool-health).
     InitializedAt,
+    /// Issue #1444: storage schema version (see `CURRENT_STORAGE_VERSION`).
+    StorageVersion,
+    /// Issue #1444: the only address allowed to replace this contract's
+    /// WASM — the governance contract in production (ADR-015).
+    UpgradeAuthority,
     /// Count of distinct LPs currently enrolled (Issue #pool-health) — since
     /// Soroban storage can't be iterated, this running counter is
     /// maintained alongside the per-LP `Enrolled` flag rather than derived.
@@ -251,6 +260,34 @@ pub struct BackstopTopUp {
     pub backstop_balance: i128,
 }
 
+/// Issue #1444: the contract's WASM was replaced. The new code takes effect
+/// when the invocation that called `upgrade` completes.
+#[contractevent(topics = ["upgraded"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub authority: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub storage_version: u32,
+}
+
+/// Issue #1444: `migrate` moved storage to a newer schema version.
+#[contractevent(topics = ["migrated"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMigrated {
+    pub from_version: u32,
+    pub to_version: u32,
+}
+
+/// Issue #1444: the upgrade authority was handed to a new address.
+#[contractevent(topics = ["upg_auth"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeAuthorityChanged {
+    #[topic]
+    pub old_authority: Address,
+    pub new_authority: Address,
+}
+
 #[contract]
 pub struct InsurancePool;
 
@@ -262,6 +299,8 @@ impl InsurancePool {
     ///   contract address acting on a confirmed default).
     /// * `coverage` — flat per-claim compensation cap (in token stroops).
     /// * `token` — address of the token contract for real transfers (Issue #527).
+    /// * `upgrade_authority` — the only address allowed to `upgrade` this
+    ///   contract (Issue #1444); the governance contract in production.
     ///
     /// Unlike the old `initialize`, this does not call `admin.require_auth()`:
     /// that only proved the named admin consented, it never stopped a
@@ -273,8 +312,86 @@ impl InsurancePool {
         admin: Address,
         coverage: i128,
         token: Address,
+        upgrade_authority: Address,
     ) -> Result<(), InsuranceError> {
-        Self::init_state(&env, admin, coverage, token)
+        Self::init_state(&env, admin, coverage, token, upgrade_authority)
+    }
+
+    // ── Issue #1444: governed upgrade path (ADR-015) ──────────────
+
+    /// Replace this contract's WASM. Only the upgrade authority (the
+    /// governance contract, through a timelocked proposal) may call it.
+    /// Storage is untouched; call `migrate` afterwards to apply any schema
+    /// change shipped with the new code.
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), InsuranceError> {
+        let authority = Self::get_upgrade_authority(env.clone())?;
+        authority.require_auth();
+        ContractUpgraded {
+            authority,
+            new_wasm_hash: new_wasm_hash.clone(),
+            storage_version: Self::get_storage_version(env.clone()),
+        }
+        .publish(&env);
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+        Ok(())
+    }
+
+    /// Move storage forward to `CURRENT_STORAGE_VERSION` of the running
+    /// code. Idempotent and argument-free, so it is safe for anyone to
+    /// call: it can only apply the migration that governance approved by
+    /// approving the WASM. Returns the resulting version.
+    pub fn migrate(env: Env) -> u32 {
+        let from_version = Self::get_storage_version(env.clone());
+        if from_version >= CURRENT_STORAGE_VERSION {
+            return from_version;
+        }
+        // Add per-version migration steps here as the schema evolves.
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        StorageMigrated {
+            from_version,
+            to_version: CURRENT_STORAGE_VERSION,
+        }
+        .publish(&env);
+        CURRENT_STORAGE_VERSION
+    }
+
+    /// Storage schema version of this instance. Instances created before
+    /// Issue #1444 have no version key and report 1.
+    pub fn get_storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// The address allowed to call `upgrade`.
+    pub fn get_upgrade_authority(env: Env) -> Result<Address, InsuranceError> {
+        env.storage()
+            .instance()
+            .get(&DataKey::UpgradeAuthority)
+            .ok_or(InsuranceError::NotInitialized)
+    }
+
+    /// Hand the upgrade authority to `new_authority` (e.g. a redeployed
+    /// governance contract). Only the current authority may call it.
+    pub fn set_upgrade_authority(
+        env: Env,
+        new_authority: Address,
+    ) -> Result<(), InsuranceError> {
+        let old_authority = Self::get_upgrade_authority(env.clone())?;
+        old_authority.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::UpgradeAuthority, &new_authority);
+        UpgradeAuthorityChanged {
+            old_authority,
+            new_authority,
+        }
+        .publish(&env);
+        Ok(())
     }
 
     /// Total premium an LP has contributed over the pool's lifetime.
@@ -1161,6 +1278,7 @@ impl InsurancePool {
         admin: Address,
         coverage: i128,
         token: Address,
+        upgrade_authority: Address,
     ) -> Result<(), InsuranceError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(InsuranceError::AlreadyInitialized);
@@ -1174,6 +1292,8 @@ impl InsurancePool {
         storage.set(&DataKey::Coverage, &coverage);
         storage.set(&DataKey::TokenAddress, &token);
         storage.set(&DataKey::InitializedAt, &env.ledger().timestamp());
+        storage.set(&DataKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        storage.set(&DataKey::UpgradeAuthority, &upgrade_authority);
 
         env.events()
             .publish((symbol_short!("init"), admin), coverage);
@@ -1195,7 +1315,9 @@ impl InsurancePool {
         token: Address,
     ) -> Result<(), InsuranceError> {
         admin.require_auth();
-        Self::init_state(&env, admin, coverage, token)
+        // Pre-#1444 signature: the admin doubles as upgrade authority until
+        // `set_upgrade_authority` hands it to governance.
+        Self::init_state(&env, admin.clone(), coverage, token, admin)
     }
 }
 

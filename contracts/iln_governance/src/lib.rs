@@ -13,8 +13,9 @@
 extern crate std;
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token::Client as TokenClient, vec,
-    Address, BytesN, Env, IntoVal, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype,
+    token::Client as TokenClient, vec, Address, BytesN, ContractExecutable, Env, IntoVal, Symbol,
+    Vec,
 };
 
 /// Vote receipts only need to outlive the active voting window.
@@ -33,6 +34,14 @@ const DEFAULT_PROPOSAL_DEPOSIT: i128 = 0;
 
 /// Default maximum transitive delegation chain depth.
 const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 10;
+/// Issue #1444: storage schema version written by this code. Bump it, and
+/// add a step to `migrate`, whenever the storage layout changes.
+pub const CURRENT_STORAGE_VERSION: u32 = 1;
+/// Issue #1444: minimum timelock for upgrade proposals (`Upgrade`,
+/// `UpgradeContract`), ~24h at 5s ledgers. Applied on top of the
+/// configurable execution delay so a zero/short delay cannot leave the veto
+/// multisig without a window to stop a malicious WASM swap.
+pub const MIN_UPGRADE_EXECUTION_DELAY_LEDGERS: u32 = 17_280;
 
 // ================================================================
 // Governance error enum
@@ -148,6 +157,12 @@ pub enum ProposalAction {
     /// for a given token, for a staged mainnet rollout (0 = uncapped).
     /// Tuple: (token, cap).
     UpdateTokenVolumeCap(Address, i128),
+    /// Issue #1444: replace `target`'s WASM with the given hash, then run
+    /// its `migrate`, in the same execution. `target` may be any ILN
+    /// contract whose upgrade authority is this governance contract, or
+    /// this governance contract itself (self-upgrade; see ADR-015).
+    /// Subject to `MIN_UPGRADE_EXECUTION_DELAY_LEDGERS`.
+    UpgradeContract(Address, BytesN<32>),
 }
 
 /// Issue #532: mirrors `invoice_liquidity::oracle_registry::OracleFeedType`.
@@ -438,11 +453,33 @@ pub enum StorageKey {
     ProposalDepositSettled(u64),
     /// Issue #978: execution delay snapshotted for a proposal at creation time.
     ProposalExecutionDelay(u64),
+    /// Issue #1444: storage schema version (see `CURRENT_STORAGE_VERSION`).
+    StorageVersion,
 }
 
 // ================================================================
 // Contract
 // ================================================================
+
+/// Issue #1444: this contract's WASM was replaced by an executed
+/// `UpgradeContract(self, ..)` proposal. Takes effect after the executing
+/// invocation completes.
+#[contractevent(topics = ["upgraded"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub authority: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub storage_version: u32,
+}
+
+/// Issue #1444: `migrate` moved storage to a newer schema version.
+#[contractevent(topics = ["migrated"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMigrated {
+    pub from_version: u32,
+    pub to_version: u32,
+}
 
 #[contract]
 pub struct GovContract;
@@ -505,6 +542,46 @@ impl GovContract {
             admin,
             gov_token_total_supply,
         )
+    }
+
+    // ── Issue #1444: governed upgrade path (ADR-015) ──────────────
+
+    /// Storage schema version of this instance. Instances created before
+    /// Issue #1444 have no version key and report 1.
+    pub fn get_storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::StorageVersion)
+            .unwrap_or(1)
+    }
+
+    /// Move storage forward to `CURRENT_STORAGE_VERSION` of the running
+    /// code. Idempotent and argument-free, so it is safe for anyone to
+    /// call: it can only apply the migration that token holders approved by
+    /// passing the upgrade. Needed because a self-upgrade cannot call into
+    /// its own new code within the executing proposal.
+    pub fn migrate(env: Env) -> u32 {
+        let from_version = Self::get_storage_version(env.clone());
+        if from_version >= CURRENT_STORAGE_VERSION {
+            return from_version;
+        }
+        // Add per-version migration steps here as the schema evolves.
+        env.storage()
+            .instance()
+            .set(&StorageKey::StorageVersion, &CURRENT_STORAGE_VERSION);
+        StorageMigrated {
+            from_version,
+            to_version: CURRENT_STORAGE_VERSION,
+        }
+        .publish(&env);
+        CURRENT_STORAGE_VERSION
+    }
+
+    /// The address allowed to upgrade this contract: itself. There is no
+    /// `upgrade` entry point; the only path is an executed, timelocked
+    /// `UpgradeContract(self, hash)` proposal.
+    pub fn get_upgrade_authority(env: Env) -> Address {
+        env.current_contract_address()
     }
 
     /// Returns the configured minimum quorum in bps (e.g. 1000 = 10%).
@@ -1387,6 +1464,12 @@ impl GovContract {
                         .get(&StorageKey::ExecutionDelay)
                         .unwrap_or(0_u32)
                 });
+            // Issue #1444: upgrades always get at least the upgrade timelock.
+            let delay = if Self::is_upgrade_action(&proposal.action_type) {
+                delay.max(MIN_UPGRADE_EXECUTION_DELAY_LEDGERS)
+            } else {
+                delay
+            };
             proposal.eta_ledger = env.ledger().sequence().saturating_add(delay);
 
             env.storage()
@@ -1548,6 +1631,9 @@ impl GovContract {
                     let args: Vec<soroban_sdk::Val> =
                         vec![&env, token.into_val(&env), cap.into_val(&env)];
                     Self::invoke_and_check(&env, &iln_contract, "set_token_volume_cap", args)
+                }
+                ProposalAction::UpgradeContract(target, new_wasm_hash) => {
+                    Self::execute_upgrade(&env, &target, new_wasm_hash)
                 }
             };
 
@@ -1924,6 +2010,57 @@ impl GovContract {
     /// proposal `Executed`. Uses `try_invoke_contract` so a callee panic or
     /// returned error surfaces here rather than aborting the whole
     /// `execute_proposal` transaction.
+    fn is_upgrade_action(action: &ProposalAction) -> bool {
+        matches!(
+            action,
+            ProposalAction::Upgrade(_) | ProposalAction::UpgradeContract(_, _)
+        )
+    }
+
+    /// Issue #1444: perform an `UpgradeContract` action.
+    ///
+    /// For another contract: call its `upgrade` (it checks that this
+    /// contract is its upgrade authority) and then its `migrate`, so the new
+    /// code never runs on an un-migrated schema. The host applies the new
+    /// WASM as soon as `upgrade` returns, so `migrate` already runs the new
+    /// code. If either call fails the whole execution fails and the proposal
+    /// stays `Passed` for a retry.
+    ///
+    /// For this contract: swap the WASM directly (a contract cannot
+    /// re-enter itself). The rest of this execution, including marking the
+    /// proposal `Executed`, still runs the old code; the new code applies
+    /// from the next invocation, and its `migrate` is then callable by
+    /// anyone.
+    fn execute_upgrade(env: &Env, target: &Address, new_wasm_hash: BytesN<32>) -> bool {
+        let this = env.current_contract_address();
+        if *target == this {
+            ContractUpgraded {
+                authority: this,
+                new_wasm_hash: new_wasm_hash.clone(),
+                storage_version: Self::get_storage_version(env.clone()),
+            }
+            .publish(env);
+            env.deployer()
+                .update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+            return true;
+        }
+        let upgraded = Self::invoke_and_check(
+            env,
+            target,
+            "upgrade",
+            vec![env, new_wasm_hash.into_val(env)],
+        );
+        if !upgraded {
+            return false;
+        }
+        let migrated = env.try_invoke_contract::<u32, soroban_sdk::Error>(
+            target,
+            &Symbol::new(env, "migrate"),
+            vec![env],
+        );
+        matches!(migrated, Ok(Ok(_)))
+    }
+
     fn invoke_and_check(
         env: &Env,
         contract: &Address,
@@ -2016,6 +2153,9 @@ impl GovContract {
             .instance()
             .set(&StorageKey::GovToken, &gov_token);
         env.storage().instance().set(&StorageKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&StorageKey::StorageVersion, &CURRENT_STORAGE_VERSION);
         env.storage()
             .instance()
             .set(&StorageKey::VetoPowerEnabled, &true);

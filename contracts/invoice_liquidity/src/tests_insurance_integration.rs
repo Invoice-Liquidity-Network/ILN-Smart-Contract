@@ -45,13 +45,18 @@ fn advance_past_rate_limit_cooldown(env: &soroban_sdk::Env) {
 }
 
 fn deploy_pool(t: &crate::test::TestEnv, coverage: i128) -> InsurancePoolClient<'static> {
-        // The pool's admin must be the ILN contract's own address so
+    // The pool's admin must be the ILN contract's own address so
     // claim_default()'s cross-contract claim() call self-authorizes, the
     // same pattern iln_governance uses to call invoice_liquidity's
     // admin-gated setters.
     let pool_id = t.env.register(
         InsurancePool,
-        (t.contract.address.clone(), coverage.clone(), t.token.address.clone()),
+        (
+            t.contract.address.clone(),
+            coverage,
+            t.token.address.clone(),
+            Address::generate(&t.env),
+        ),
     );
     let pool_client = InsurancePoolClient::new(&t.env, &pool_id);
     advance_past_rate_limit_cooldown(&t.env);
@@ -292,10 +297,15 @@ fn test_claim_default_isolates_panicking_insurance_pool() {
 #[test]
 fn test_set_insurance_pool_accepts_compatible_interface_version() {
     let t = setup();
-        let pool_id = t.env.register(
-            InsurancePool,
-            (t.contract.address.clone(), COVERAGE_CAP, t.token.address.clone()),
-        );
+    let pool_id = t.env.register(
+        InsurancePool,
+        (
+            t.contract.address.clone(),
+            COVERAGE_CAP,
+            t.token.address.clone(),
+            Address::generate(&t.env),
+        ),
+    );
     let pool = InsurancePoolClient::new(&t.env, &pool_id);
     advance_past_rate_limit_cooldown(&t.env);
     let result = t.contract.try_set_insurance_pool(&pool_id);

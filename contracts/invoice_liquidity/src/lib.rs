@@ -1045,9 +1045,10 @@ impl InvoiceLiquidityContract {
 
         let admin = get_admin(&env).ok_or(ContractError::Unauthorized)?;
 
-        // Issue #539: Actually perform the upgrade via the Soroban deployer.
-        env.deployer()
-            .update_current_contract_wasm(new_wasm_hash.clone());
+        // Issue #539 / #1444: perform the upgrade via the Soroban deployer.
+        env.deployer().update_current_contract(soroban_sdk::ContractExecutable::Wasm(
+            new_wasm_hash.clone(),
+        ));
 
         env.events().publish(
             (Symbol::new(&env, "upgraded"), admin.clone()),
@@ -1068,6 +1069,13 @@ impl InvoiceLiquidityContract {
     /// Access: Anyone
     pub fn get_recent_admin_actions(env: Env, limit: u32) -> Vec<AdminActionRecord> {
         access::get_recent_admin_actions(&env, limit)
+    }
+
+    /// Issue #1444: the address allowed to call `upgrade` (the admin), so
+    /// tooling can read every contract's upgrade authority the same way.
+    /// Access: Anyone
+    pub fn get_upgrade_authority(env: Env) -> Result<Address, ContractError> {
+        get_admin(&env).ok_or(ContractError::Unauthorized)
     }
 
     // Issue #539: Return the current on-chain storage schema version.
@@ -3408,6 +3416,11 @@ impl InvoiceLiquidityContract {
         env.storage()
             .instance()
             .set(&crate::storage::DataKey::Admin, &admin);
+        // Issue #1444: a fresh instance is already at the current schema.
+        env.storage().instance().set(
+            &crate::storage::DataKey::StorageVersion,
+            &crate::constants::CURRENT_STORAGE_VERSION,
+        );
         env.storage()
             .instance()
             .set(&crate::storage::DataKey::FeeRate, &0_u32);

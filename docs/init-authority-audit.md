@@ -22,6 +22,7 @@ and the governed upgrade paths (#1444).
 | `admin` (files claims; the ILN core in production) | deployer, constructor arg | atomic with deployment | two-step `propose_admin` / `accept` with timelock |
 | `coverage` | deployer, constructor arg (`> 0`) | atomic with deployment | timelocked coverage change, or governance |
 | `token` | deployer, constructor arg | atomic with deployment | not changeable |
+| WASM (`upgrade_authority`) | deployer, constructor arg (precomputed governance address) | atomic with deployment | `upgrade` by the authority (governance `UpgradeContract`); authority rotated by `set_upgrade_authority` (current authority) |
 
 ### iln_distribution
 
@@ -30,6 +31,7 @@ and the governed upgrade paths (#1444).
 | `iln_contract` (sole accrual caller) | deployer, constructor arg | atomic with deployment | not changeable |
 | `gov_token` (minted on claim) | deployer, constructor arg | atomic with deployment | not changeable |
 | mint authority on `gov_token` | token issuer, via SAC `set_admin(distribution)` after deployment | issuer signature | issuer / current SAC admin |
+| WASM (`upgrade_authority`) | deployer, constructor arg (precomputed governance address) | atomic with deployment | `upgrade` by the authority (governance `UpgradeContract`); authority rotated by `set_upgrade_authority` (current authority) |
 
 ### reputation_bonus
 
@@ -37,6 +39,7 @@ and the governed upgrade paths (#1444).
 |---|---|---|---|
 | `admin` (governance in production) | deployer, constructor arg (precomputed governance address) | atomic with deployment | not changeable |
 | `Config` | admin | `update_config` checks caller == admin | admin |
+| WASM | admin (governance) | `require_auth` on admin | `upgrade` via governance `UpgradeContract` |
 
 ### iln_governance
 
@@ -45,6 +48,7 @@ and the governed upgrade paths (#1444).
 | ILN / distribution / reputation / token addresses | deployer, constructor args | atomic with deployment | not changeable |
 | `admin` | deployer, constructor arg | atomic with deployment | veto multisig configuration |
 | `gov_token_total_supply` | deployer, constructor arg | atomic with deployment | `set_gov_token_total_supply` (ILN-gated) |
+| WASM | itself | no `upgrade` entry point | executed, timelocked `UpgradeContract(self, hash)` proposal (ADR-015) |
 
 ## Remaining operational trust
 

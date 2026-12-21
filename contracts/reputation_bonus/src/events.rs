@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, symbol_short, Address, Env, Symbol};
+use soroban_sdk::{contractevent, contracttype, symbol_short, Address, BytesN, Env, Symbol};
 
 use crate::invoice::{Invoice, InvoiceStatus};
 
@@ -135,4 +135,23 @@ pub fn emit_invoice_status_changed(env: &Env, invoice: &Invoice) {
             status: invoice.status.clone(),
         },
     );
+}
+
+/// Issue #1444: the contract's WASM was replaced. The new code takes effect
+/// when the invocation that called `upgrade` completes.
+#[contractevent(topics = ["upgraded"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub authority: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub storage_version: u32,
+}
+
+/// Issue #1444: `migrate` moved storage to a newer schema version.
+#[contractevent(topics = ["migrated"], data_format = "map")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageMigrated {
+    pub from_version: u32,
+    pub to_version: u32,
 }

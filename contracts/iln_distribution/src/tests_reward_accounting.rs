@@ -47,7 +47,11 @@ impl T {
         let iln = MockIlnClient::new(&env, &iln_id);
         let gov = env.register_stellar_asset_contract_v2(dist_id.clone());
         let token = TokenClient::new(&env, &gov.address());
-        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov.address()));
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov.address(), Address::generate(&env)),
+        );
         T {
             env,
             dist,
@@ -249,7 +253,11 @@ fn init_rate_checkpoints_requires_iln_auth() {
     let dist_id = Address::generate(&env);
     let dist = IlnDistributionClient::new(&env, &dist_id);
     let gov = env.register_stellar_asset_contract_v2(dist_id.clone());
-    env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov.address()));
+    env.register_at(
+        &dist_id,
+        IlnDistribution,
+        (iln_id.clone(), gov.address(), Address::generate(&env)),
+    );
     dist.init_rate_checkpoints();
 }
 

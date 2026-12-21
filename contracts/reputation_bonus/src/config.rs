@@ -15,6 +15,25 @@ pub struct Config {
 pub enum ConfigKey {
     Config,
     Admin,
+    /// Issue #1444: storage schema version (see `CURRENT_STORAGE_VERSION`).
+    StorageVersion,
+}
+
+/// Issue #1444: storage schema version written by this code. Bump it, and
+/// add a step to `migrate`, whenever the storage layout changes.
+pub const CURRENT_STORAGE_VERSION: u32 = 1;
+
+pub fn get_storage_version(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&ConfigKey::StorageVersion)
+        .unwrap_or(1)
+}
+
+pub fn set_storage_version(env: &Env, version: u32) {
+    env.storage()
+        .instance()
+        .set(&ConfigKey::StorageVersion, &version);
 }
 
 #[contracterror]

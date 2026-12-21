@@ -4,6 +4,14 @@
 **Date:** May 2024  
 **Status:** Pre-Audit  
 
+> **All five contracts (Issue #1444).** Since ADR-015, `insurance_pool`,
+> `iln_distribution`, `reputation_bonus` and `iln_governance` are upgradeable
+> too, through a timelocked governance `UpgradeContract(target, hash)`
+> proposal. The cross-contract procedure, per-contract verification, and the
+> redeploy fallback are in [contract-upgrade-runbook.md](contract-upgrade-runbook.md).
+> ILN's `upgrade` now calls the non-deprecated
+> `env.deployer().update_current_contract(ContractExecutable::Wasm(hash))`.
+
 ## Overview
 
 The Invoice Liquidity Network (ILN) smart contract supports upgrades via WASM hash replacement. This guide documents the complete upgrade procedure, including access control, state migration, rollback procedures, and verification steps.

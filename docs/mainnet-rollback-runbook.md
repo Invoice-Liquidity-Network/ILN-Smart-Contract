@@ -7,6 +7,7 @@ This runbook documents the procedure for rolling back the ILN mainnet deployment
 ## Overview
 
 **Scope**: Mainnet contract rollback via contract upgrade (frozen admin) or emergency re-deployment.
+**All five contracts**: rollback of `insurance_pool`, `iln_distribution`, `reputation_bonus` and `iln_governance` uses the governed upgrade path (ADR-015); see [contract-upgrade-runbook.md](contract-upgrade-runbook.md) §5–§6 for rollback and the redeploy-and-migrate fallback.
 **Objective**: Restore system to a known-good state within 4 hours of failure detection.
 **Owner**: Release lead + on-call infrastructure team.
 
@@ -299,6 +300,8 @@ Rollback is triggered by:
 ## References
 
 - [Mainnet Deployment Runbook](mainnet-deployment-runbook.md)
+- [Contract Upgrade Runbook (all five contracts)](contract-upgrade-runbook.md)
+- [ADR-015: Governed Upgrade Paths](adr/ADR-015-governed-upgrade-paths.md)
 - [Mainnet Launch Checklist](mainnet-launch-checklist.md)
 - [Access Control & Multi-Sig](access-control.md)
 - [Governance Contract](../contracts/iln_governance/)
