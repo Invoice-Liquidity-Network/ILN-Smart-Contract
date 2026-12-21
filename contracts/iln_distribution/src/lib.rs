@@ -183,6 +183,23 @@ pub struct IlnDistribution;
 
 #[contractimpl]
 impl IlnDistribution {
+    /// Interface-version handshake (Issue #1385).
+    ///
+    /// Returns the distribution interface version this contract implements.
+    /// The ILN core contract calls this via a raw cross-contract invoke while
+    /// configuring the distribution dependency and rejects any address that
+    /// does not report `DISTRIBUTION_INTERFACE_VERSION`, so the address is
+    /// never stored unless the interface is known to be compatible.
+    ///
+    /// # Access
+    /// * Anyone.
+    ///
+    /// # Returns
+    /// * The current `DISTRIBUTION_INTERFACE_VERSION`.
+    pub fn interface_version(_env: Env) -> u32 {
+        DISTRIBUTION_INTERFACE_VERSION
+    }
+
     /// Initialize the distribution contract with the ILN core contract and governance token.
     ///
     /// # Arguments
@@ -1199,6 +1216,18 @@ mod test {
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         dist.verify_mint_authority();
+    }
+
+    /// Issue #1385 — the distribution contract advertises its interface
+    /// version so the ILN core contract can perform the version handshake
+    /// before wiring the dependency in.
+    #[test]
+    fn interface_version_reports_constant() {
+        let env = Env::default();
+        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist = IlnDistributionClient::new(&env, &dist_id);
+
+        assert_eq!(dist.interface_version(), DISTRIBUTION_INTERFACE_VERSION);
     }
 
     /// Issue #1264 — a rejected `initialize` (foreign SAC admin) writes no

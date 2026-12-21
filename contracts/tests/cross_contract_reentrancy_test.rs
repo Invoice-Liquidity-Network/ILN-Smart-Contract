@@ -206,6 +206,13 @@ impl ReentrantCallee {
 
     // --- distribution surface (called from funding / settlement) ------------
 
+    /// Issue #1385: the ILN contract queries this before storing the
+    /// distribution address, so the hostile callee must answer the handshake
+    /// (with a compatible version) to be wired in at all.
+    pub fn interface_version(_env: Env) -> u32 {
+        1
+    }
+
     pub fn accrue_lp(env: Env, _lp: Address, _amount: i128) {
         probe_reentry(&env);
     }
