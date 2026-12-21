@@ -671,6 +671,108 @@ fn test_transfer_funded_invoice_fails() {
     assert_eq!(result, Err(Ok(ContractError::AlreadyFunded)));
 }
 
+// Issue #1437: transfer_invoice enforces the same party rules as submission.
+
+fn count_transferred_events(env: &Env) -> usize {
+    env.events()
+        .all()
+        .events()
+        .iter()
+        .filter(|e| std::format!("{:?}", e).contains("transferred"))
+        .count()
+}
+
+fn submitter_invoice_ids(t: &TestEnv, submitter: &Address) -> std::vec::Vec<u64> {
+    t.contract
+        .list_invoices_by_submitter(submitter, &0, &50)
+        .iter()
+        .map(|inv| inv.id)
+        .collect()
+}
+
+#[test]
+fn test_transfer_invoice_to_payer_fails_like_self_invoice_submission() {
+    let t = setup();
+    let id = submit_standard_invoice(&t);
+
+    // The same error `submit_invoice` returns for a self-invoice.
+    let due_date = t.env.ledger().timestamp() + DUE_DATE_OFFSET;
+    let submit = t.contract.try_submit_invoice(
+        &t.payer,
+        &t.payer,
+        &INVOICE_AMOUNT,
+        &due_date,
+        &DISCOUNT_RATE,
+        &t.token.address,
+        &ReferralCode::None,
+    );
+    assert_eq!(submit, Err(Ok(ContractError::SelfInvoice)));
+
+    let result = t.contract.try_transfer_invoice(&id, &t.payer);
+    assert_eq!(result, Err(Ok(ContractError::SelfInvoice)));
+    assert_eq!(count_transferred_events(&t.env), 0);
+
+    let invoice = t.contract.get_invoice(&id);
+    assert_eq!(invoice.freelancer, t.freelancer);
+    assert_eq!(submitter_invoice_ids(&t, &t.freelancer), std::vec![id]);
+    assert!(submitter_invoice_ids(&t, &t.payer).is_empty());
+}
+
+#[test]
+fn test_transfer_invoice_to_current_freelancer_fails_without_side_effects() {
+    let t = setup();
+    let id = submit_standard_invoice(&t);
+
+    let result = t.contract.try_transfer_invoice(&id, &t.freelancer);
+    assert_eq!(
+        result,
+        Err(Ok(ContractError::TransferToCurrentFreelancer))
+    );
+    assert_eq!(count_transferred_events(&t.env), 0);
+
+    let invoice = t.contract.get_invoice(&id);
+    assert_eq!(invoice.freelancer, t.freelancer);
+    assert_eq!(submitter_invoice_ids(&t, &t.freelancer), std::vec![id]);
+}
+
+#[test]
+fn test_transfer_invoice_valid_updates_submitter_index_and_emits_event() {
+    let t = setup();
+    let id = submit_standard_invoice(&t);
+    let new_freelancer = Address::generate(&t.env);
+
+    t.contract.transfer_invoice(&id, &new_freelancer);
+    assert_eq!(count_transferred_events(&t.env), 1);
+
+    assert_eq!(t.contract.get_invoice(&id).freelancer, new_freelancer);
+    assert!(submitter_invoice_ids(&t, &t.freelancer).is_empty());
+    assert_eq!(submitter_invoice_ids(&t, &new_freelancer), std::vec![id]);
+}
+
+#[test]
+fn test_transfer_invoice_party_check_matches_quote() {
+    let t = setup();
+    let id = submit_standard_invoice(&t);
+    let due_date = t.env.ledger().timestamp() + DUE_DATE_OFFSET;
+
+    // The quote endpoint reports the same error code the transfer returns.
+    let quote = t.contract.quote_invoice_submission(
+        &t.payer,
+        &t.payer,
+        &INVOICE_AMOUNT,
+        &due_date,
+        &DISCOUNT_RATE,
+        &t.token.address,
+        &ReferralCode::None,
+    );
+    let transfer = t.contract.try_transfer_invoice(&id, &t.payer);
+    assert_eq!(
+        quote.self_invoice_check,
+        CheckOutcome::Failed(ContractError::SelfInvoice as u32)
+    );
+    assert_eq!(transfer, Err(Ok(ContractError::SelfInvoice)));
+}
+
 #[test]
 fn test_transfer_lp_position_updates_funder_and_lp_index() {
     let t = setup();

@@ -38,8 +38,8 @@ Suggested companion tests: `contracts/invoice_liquidity/src/tests_cancel_expire_
 | `Paid` / `Defaulted` / `Appealed` / `Disputed` / `Expired` / `Cancelled` | rejected with the matching typed error | — |
 
 The refund equals the LP's original outlay because the contract funded with
-`cost = normalized_amount − normalized_amount·rate/10_000` and the normalizers
-are identity (`normalize_{xlm,usdc,eurc}_amount`). Cancellation is therefore
+`cost = fund_amount − fund_amount·rate/10_000`, using the same native-precision
+`fund_amount` it records (Issue #1443). Cancellation is therefore
 **value-neutral**: the LP's balance and the contract's token balance both return
 to their pre-funding values.
 

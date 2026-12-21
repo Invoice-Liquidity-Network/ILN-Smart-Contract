@@ -61,10 +61,10 @@ precondition beyond the `from` state.
 
 | # | Entry point | From | To | Guard | Authorization |
 | --- | --- | --- | --- | --- | --- |
-| T1 | `submit_invoice` / `submit_invoices_batch` | *(new)* | `Pending` | terms valid, token allowlisted | freelancer |
+| T1 | `submit_invoice` / `submit_invoices_batch` | *(new)* | `Pending` | terms valid, token allowlisted, `freelancer ≠ payer` (`validate_parties`) | freelancer |
 | T2 | `update_invoice` | `Pending` | `Pending` | `now < due_date` | freelancer |
 | T3 | `convert_invoice_token` | `Pending` | `Pending` | `now < due_date`, new token allowlisted | freelancer |
-| T4 | `transfer_invoice` | `Pending` | `Pending` | none | freelancer |
+| T4 | `transfer_invoice` | `Pending` | `Pending` | `new_freelancer ≠ payer` (`SelfInvoice`), `new_freelancer ≠ freelancer` (`TransferToCurrentFreelancer`) — same `validate_parties` helper as T1 | freelancer |
 | T5 | `fund_invoice` | `Pending` \| `PartiallyFunded` | `PartiallyFunded` | `amount_funded + f < amount` | LP (`require_lp`) |
 | T6 | `fund_invoice` | `Pending` \| `PartiallyFunded` | `Funded` | `amount_funded + f == amount` | LP (`require_lp`) |
 | T7 | `transfer_lp_position` | `Funded` | `Funded` | caller is current LP | current LP |
@@ -176,7 +176,7 @@ tests:
 | `submit_invoice` | `require_submitter` (`freelancer.require_auth`) | `SelfInvoice`, `InvalidDiscountRate`, `Unauthorized`, `ContractPaused` |
 | `update_invoice` | `require_submitter_by_id` | `AlreadyFunded`, `AlreadyPaid`, `InvoiceExpired`, `InvoiceNotFound` |
 | `convert_invoice_token` | `require_submitter_by_id` | `AlreadyFunded`, `AlreadyPaid`, `Unauthorized` |
-| `transfer_invoice` | `require_submitter_by_id` | `AlreadyFunded`, `InvoiceDefaulted`, `InvoiceExpired` |
+| `transfer_invoice` | `require_submitter_by_id` | `AlreadyFunded`, `InvoiceDefaulted`, `InvoiceExpired`, `SelfInvoice` (new freelancer is the payer), `TransferToCurrentFreelancer` (no-op transfer) |
 | `transfer_lp_position` | `current_lp.require_auth()` | `NotFunded`, `AlreadyPaid`, `Unauthorized` |
 | `fund_invoice` | `require_lp(funder)` | `AlreadyFunded`, `InvoiceExpired`, `OverfundingRejected`, `NotApprovedFunder` |
 | `cancel_invoice` | `require_submitter_by_id` | `AlreadyFunded`, `AlreadyPaid`, `AlreadyCancelled` |

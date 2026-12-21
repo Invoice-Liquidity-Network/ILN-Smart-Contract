@@ -4,6 +4,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::access::{lock_reentrancy, unlock_reentrancy};
 use soroban_sdk::{
     contract, contractimpl,
     testutils::{Address as _, Ledger},

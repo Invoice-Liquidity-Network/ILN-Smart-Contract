@@ -26,8 +26,8 @@ than restating them.
 * ILN is the sole caller of `iln_distribution.accrue_*` and
   `insurance_pool.claim`; a distribution contract wired to a different ILN
   rejects the call, which the rollback tests use as their failure injection.
-* Amounts are 7-decimal USDC-style units; `normalize_usdc_amount` is the
-  identity. Discount and fee use floor division, so remainders ("dust") exist.
+* Amounts are 7-decimal USDC-style units, carried in native precision (no
+  rescaling; see `token-decimal-normalization.md`). Discount and fee use floor division, so remainders ("dust") exist.
 
 ## 2. Token-flow model
 

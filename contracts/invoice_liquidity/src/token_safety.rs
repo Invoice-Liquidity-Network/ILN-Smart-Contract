@@ -80,9 +80,10 @@ const ALL_PAYOUT_REASONS: [PayoutReason; 5] = [
 //   its own decimals(); the value persisted is therefore validated.
 //   `initialize`'s bootstrap tokens (USDC/EURC = 6, XLM = 7) are written
 //   directly and are NOT validated against the token — see RR-4 in the doc.
-// INV-DN3: Amounts are carried in the token's NATIVE precision. The
-//   normalize_* helpers in lib.rs are identity functions; no path rescales
-//   an amount by registered decimals.
+// INV-DN3: Amounts are carried in the token's NATIVE precision. No path
+//   rescales an amount by registered decimals; fund_invoice and mark_paid
+//   transfer and account the same amount variable (Issue #1443 removed the
+//   former identity per-asset precision helpers).
 // INV-DN4: Registered decimals are consumed in exactly one place — the
 //   invoice amount floor `10^decimals` via
 //   validate_invoice_terms_with_token. It gates submission/update/batch
@@ -94,9 +95,9 @@ const ALL_PAYOUT_REASONS: [PayoutReason; 5] = [
 //
 // Because INV-DN3 holds, the base units transferred by every funding,
 // settlement and payout path equal the base units accounted (INV-DN6
-// parity). Any change making a normalize_* non-identity must also
-// normalize the corresponding accounting writes and the add_volume call,
-// or that parity breaks.
+// parity). Any future cross-decimal normalization must derive from
+// get_token_decimals in one checked helper and be applied to the transfer,
+// the accounting writes and the add_volume call alike, or that parity breaks.
 // ----------------------------------------------------------------
 
 /// Largest precision a token may register. `ten_pow` saturates beyond

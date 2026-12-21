@@ -19,7 +19,7 @@ pub mod storage;
 pub mod top_payers;
 pub mod twap_accumulator;
 use access::*;
-use access::{check_rate_limit, lock_reentrancy, unlock_reentrancy};
+use access::{check_rate_limit, with_reentrancy_lock};
 pub mod constants;
 use constants::{
     ADMIN_CHANGE_COOLDOWN_LEDGERS, DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS,
@@ -1296,15 +1296,14 @@ data: TokenDecimalsCorrected {
         recipient: Address,
         token: Address,
     ) -> Result<i128, ContractError> {
-        lock_reentrancy(&env)?;
-        if is_paused(&env) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::ContractPaused);
-        }
-        recipient.require_auth();
-        let amount = token_safety::claim_pending(&env, &recipient, &token)?;
-        unlock_reentrancy(&env);
-        Ok(amount)
+        with_reentrancy_lock(&env, || {
+            if is_paused(&env) {
+                return Err(ContractError::ContractPaused);
+            }
+            recipient.require_auth();
+            let amount = token_safety::claim_pending(&env, &recipient, &token)?;
+            Ok(amount)
+        })
     }
 
     // ------------------------------------------------------------
@@ -1528,8 +1527,17 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
         proposal_id: u64,
     ) -> Result<(), ContractError> {
         let action = multisig::execute(&env, &caller, proposal_id)?;
+        // Issue #1439: counted before the action runs — `UpdateMultisig`
+        // replaces the signer set the count is taken against.
+        let signer_count = multisig::counted_approvals(&env, proposal_id);
+        let log = |name: &str| {
+            record_multisig_admin_action(&env, name, proposal_id, &caller, signer_count)
+        };
         match action {
+            // Issue #1439: pause/unpause are exempt from cooldowns on both
+            // paths (see the rate-limiting notes in access.rs) but are logged.
             multisig::AdminAction::Pause => {
+                log("pause");
                 set_paused(&env, true);
                 ContractPausedEvent {
                     data: ContractPaused {
@@ -1539,6 +1547,7 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
                 .publish(&env);
             }
             multisig::AdminAction::Unpause => {
+                log("unpause");
                 set_paused(&env, false);
                 ContractUnpausedEvent {
                     data: ContractUnpaused {
@@ -1548,6 +1557,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
                 .publish(&env);
             }
             multisig::AdminAction::RemoveToken(token) => {
+                // Issue #1439: same cooldown key as direct `remove_token`.
+                check_rate_limit(&env, "remove_token", DEFAULT_RATE_LIMIT_LEDGERS)?;
+                log("remove_token");
                 env.storage()
                     .persistent()
                     .set(&StorageKey::ApprovedToken(token.clone()), &false);
@@ -1571,6 +1583,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
             }
             multisig::AdminAction::SetFeeRate(rate) => {
                 validate_fee_rate(rate)?;
+                // Issue #1439: same cooldown key as direct `update_fee_rate`.
+                check_rate_limit(&env, "update_fee_rate", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
+                log("update_fee_rate");
                 let old_rate: u32 = env
                     .storage()
                     .instance()
@@ -1592,6 +1607,13 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
             }
             multisig::AdminAction::SetMaxDiscount(rate) => {
                 validate_max_discount(rate)?;
+                // Issue #1439: same cooldown key as direct `update_max_discount`.
+                check_rate_limit(
+                    &env,
+                    "update_max_discount",
+                    ECONOMIC_PARAM_COOLDOWN_LEDGERS,
+                )?;
+                log("update_max_discount");
                 let old_rate: u32 = env
                     .storage()
                     .instance()
@@ -1617,6 +1639,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
                 if !multisig::is_valid_config(&new_signers, new_threshold) {
                     return Err(ContractError::InvalidMultisigConfig);
                 }
+                // No direct-admin equivalent: logged, not cooldown-gated (a
+                // signer-set change already needs the current threshold).
+                log("update_multisig");
                 let updated = multisig::MultisigAdmin {
                     signers: new_signers,
                     threshold: new_threshold,
@@ -1628,6 +1653,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
             multisig::AdminAction::RotateSigner(old_signer, new_signer) => {
                 let rotation =
                     multisig::schedule_rotation(&env, old_signer.clone(), new_signer.clone())?;
+                // No direct-admin equivalent: logged, not cooldown-gated (the
+                // swap itself sits behind the rotation timelock).
+                log("rotate_signer");
                 SignerRotationScheduledEvent {
                     data: SignerRotationScheduled {
                         old_signer,
@@ -1697,6 +1725,15 @@ pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError>
     /// Access: Anyone
     pub fn get_recent_admin_actions(env: Env, limit: u32) -> Vec<AdminActionRecord> {
         access::get_recent_admin_actions(&env, limit)
+    }
+
+    /// Issue #1439: for the admin action log entry `seq`, the multisig
+    /// proposal id, executing signer and counted approvals if it was
+    /// executed via `execute_proposal`; `None` for a direct-admin action or
+    /// an entry no longer in the ring buffer.
+    /// Access: Anyone
+    pub fn get_admin_action_origin(env: Env, seq: u64) -> Option<MultisigActionOrigin> {
+        access::get_admin_action_origin(&env, seq)
     }
 
     /// Issue #1444: the address allowed to call `upgrade` (the admin), so
@@ -2159,9 +2196,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         require_submitter(&env, &freelancer)?;
 
-        if freelancer == payer {
-            return Err(ContractError::SelfInvoice);
-        }
+        validate_parties(&freelancer, &payer)?;
 
         if discount_rate == 0 || discount_rate > crate::constants::MAX_DISCOUNT_RATE {
             return Err(ContractError::InvalidDiscountRate);
@@ -2287,10 +2322,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         token: Address,
         referral_code: ReferralCode,
     ) -> InvoiceSubmissionQuote {
-        let self_invoice_check = if freelancer == payer {
-            CheckOutcome::Failed(ContractError::SelfInvoice as u32)
-        } else {
-            CheckOutcome::Ok
+        let self_invoice_check = match validate_parties(&freelancer, &payer) {
+            Ok(()) => CheckOutcome::Ok,
+            Err(e) => CheckOutcome::Failed(e as u32),
         };
 
         let discount_check = if discount_rate == 0
@@ -2619,9 +2653,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
             // Parity with `submit_invoice`: these checks were previously
             // missing from the batch path, letting a batch bypass them.
-            if params.freelancer == params.payer {
-                return Err(ContractError::SelfInvoice);
-            }
+            validate_parties(&params.freelancer, &params.payer)?;
 
             if params.discount_rate == 0 || params.discount_rate > crate::constants::MAX_DISCOUNT_RATE
             {
@@ -3157,312 +3189,302 @@ data: FundQueueRecovered {
         fund_amount: i128,
         require_oracle_verification: bool,
     ) -> Result<(), ContractError> {
-        lock_reentrancy(&env)?;
-
-        if is_paused(&env) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::ContractPaused);
-        }
-
-        // [ACC-4]/[ACC-5]: a non-positive tranche would move a Pending
-        // invoice to PartiallyFunded with `amount_funded == 0` and record a
-        // zero-amount funder (Issue #1159).
-        if fund_amount <= 0 {
-            unlock_reentrancy(&env);
-            return Err(ContractError::InvalidAmount);
-        }
-
-        require_lp(&env, &funder)?;
-
-        // Issue #71: load the invoice once instead of `invoice_exists` + `load_invoice`
-        // (which read the same persistent key twice on the hottest path).
-        let mut invoice =
-            try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
-
-        // ── Issue #34: priority queue check ──────────────────────
-        // If a queue has been resolved, only the approved LP may fund.
-        if let Some(approved) = get_queue_resolution(&env, invoice_id) {
-            if approved != funder {
-                return Err(ContractError::NotApprovedFunder);
+        with_reentrancy_lock(&env, || {
+            if is_paused(&env) {
+                return Err(ContractError::ContractPaused);
             }
-        }
 
-        // Issue #19: the invoice token must still be on the governance allowlist.
-        if !is_approved_token(&env, &invoice.token) {
-            return Err(ContractError::Unauthorized);
-        }
+            // [ACC-4]/[ACC-5]: a non-positive tranche would move a Pending
+            // invoice to PartiallyFunded with `amount_funded == 0` and record a
+            // zero-amount funder (Issue #1159).
+            if fund_amount <= 0 {
+                return Err(ContractError::InvalidAmount);
+            }
 
-        // Issue #28: reject funding when the payer's reputation is below the
-        // configured minimum threshold (default 0 allows everyone).
-        let min_payer_reputation = get_min_payer_reputation(&env);
-        if min_payer_reputation > 0 && get_payer_score(&env, &invoice.payer) < min_payer_reputation
-        {
-            return Err(ContractError::PayerReputationTooLow);
-        }
+            require_lp(&env, &funder)?;
 
-        // Issues #92 + #93 + #532 + circuit-breaker + #1047: optional oracle
-        // verification with a data-freshness guard. When
-        // require_oracle_verification is true, the oracle registry is
-        // consulted for the Identity feed. Two modes:
-        //   * Issue #1047 (multi-oracle quorum): if governance has registered
-        //     Identity feeders via `add_identity_oracle`, EVERY registered
-        //     feeder is queried and the configured quorum
-        //     (`set_identity_quorum`) must agree the payer is verified with
-        //     fresh data. Disagreement fails closed as `PayerUnverified`.
-        //   * Legacy single-oracle mode (empty quorum list): resolved per the
-        //     invoice's token (per-token override, then feed-type default,
-        //     then the legacy price_oracle config field) — skipping any level
-        //     that's circuit-tripped from repeated staleness.
-        // If nothing was ever registered, the flag is a no-op (existing
-        // fail-open behavior). If everything registered is circuit-tripped,
-        // funding is rejected rather than silently proceeding as if no oracle
-        // existed.
-        if require_oracle_verification {
-            // Issue #93: the max age bound is shared by the multi-oracle quorum
-            // check and the single-oracle path below.
-            let max_age = crate::storage::get_config(&env)
-                .map(|c| c.max_oracle_age_ledgers)
-                .unwrap_or(DEFAULT_MAX_ORACLE_AGE_LEDGERS);
+            // Issue #71: load the invoice once instead of `invoice_exists` + `load_invoice`
+            // (which read the same persistent key twice on the hottest path).
+            let mut invoice =
+                try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
-            // Issue #1049: run the *shared* identity gate. The exact same helper
-            // backs the public, never-erroring `check_oracle_verification`
-            // diagnostic — the only path whose stale / disagreement events can
-            // survive into a ledger, because an `Err`-returning invocation rolls
-            // every emitted event (and storage write) back. This block therefore
-            // keeps returning the same errors as before, but the decision itself
-            // — and the order it is reached in (quorum → circuit → monotonicity →
-            // duplicate → health record → freshness → verified) — now lives in
-            // one place so the two paths can never drift.
-            match oracle_registry::evaluate_identity_verification(
-                &env,
-                OracleFeedType::Identity,
-                &invoice.token,
-                &invoice.payer,
-                max_age,
-            ) {
-                oracle_registry::IdentityVerificationOutcome::Verified => {
-                    // Payer is verified: either the multi-oracle quorum agreed, or
-                    // the legacy single-oracle path returned fresh + verified data
-                    // (or no oracle was resolvable — the historical fail-open).
-                }
-                // Issue #1047: feeders disagreed (or too few responded fresh +
-                // verified) — fail closed.
-                oracle_registry::IdentityVerificationOutcome::QuorumDisagreement => {
-                    return Err(ContractError::PayerUnverified);
-                }
-                // Everything registered for this feed is circuit-tripped from
-                // repeated staleness — reject rather than silently proceeding.
-                oracle_registry::IdentityVerificationOutcome::CircuitOpen => {
-                    return Err(ContractError::OracleCircuitOpen);
-                }
-                // Issue #1052: replayed / rolled-back data timestamp.
-                oracle_registry::IdentityVerificationOutcome::TimestampRegression => {
-                    return Err(ContractError::OracleTimestampRegression);
-                }
-                // Issue #1053: too many consecutive identical timestamps.
-                oracle_registry::IdentityVerificationOutcome::DuplicateUpdate => {
-                    return Err(ContractError::OracleDuplicateUpdate);
-                }
-                // Issue #93 / #1050: stale (or future-dated) oracle data.
-                oracle_registry::IdentityVerificationOutcome::Stale => {
-                    return Err(ContractError::OracleDataStale);
-                }
-                // Issue #92: oracle reports the payer is unverified.
-                oracle_registry::IdentityVerificationOutcome::Unverified => {
-                    return Err(ContractError::PayerUnverified);
+            // ── Issue #34: priority queue check ──────────────────────
+            // If a queue has been resolved, only the approved LP may fund.
+            if let Some(approved) = get_queue_resolution(&env, invoice_id) {
+                if approved != funder {
+                    return Err(ContractError::NotApprovedFunder);
                 }
             }
-        }
 
-        if invoice.status == InvoiceStatus::Pending
-            && env.ledger().timestamp() > u64::from(invoice.due_date)
-        {
-            invoice.status = InvoiceStatus::Expired;
-            save_invoice(&env, &invoice);
-            InvoiceExpiredEvent {
-                invoice_id: invoice.id,
-                data: InvoiceExpired {
+            // Issue #19: the invoice token must still be on the governance allowlist.
+            if !is_approved_token(&env, &invoice.token) {
+                return Err(ContractError::Unauthorized);
+            }
+
+            // Issue #28: reject funding when the payer's reputation is below the
+            // configured minimum threshold (default 0 allows everyone).
+            let min_payer_reputation = get_min_payer_reputation(&env);
+            if min_payer_reputation > 0 && get_payer_score(&env, &invoice.payer) < min_payer_reputation
+            {
+                return Err(ContractError::PayerReputationTooLow);
+            }
+
+            // Issues #92 + #93 + #532 + circuit-breaker + #1047: optional oracle
+            // verification with a data-freshness guard. When
+            // require_oracle_verification is true, the oracle registry is
+            // consulted for the Identity feed. Two modes:
+            //   * Issue #1047 (multi-oracle quorum): if governance has registered
+            //     Identity feeders via `add_identity_oracle`, EVERY registered
+            //     feeder is queried and the configured quorum
+            //     (`set_identity_quorum`) must agree the payer is verified with
+            //     fresh data. Disagreement fails closed as `PayerUnverified`.
+            //   * Legacy single-oracle mode (empty quorum list): resolved per the
+            //     invoice's token (per-token override, then feed-type default,
+            //     then the legacy price_oracle config field) — skipping any level
+            //     that's circuit-tripped from repeated staleness.
+            // If nothing was ever registered, the flag is a no-op (existing
+            // fail-open behavior). If everything registered is circuit-tripped,
+            // funding is rejected rather than silently proceeding as if no oracle
+            // existed.
+            if require_oracle_verification {
+                // Issue #93: the max age bound is shared by the multi-oracle quorum
+                // check and the single-oracle path below.
+                let max_age = crate::storage::get_config(&env)
+                    .map(|c| c.max_oracle_age_ledgers)
+                    .unwrap_or(DEFAULT_MAX_ORACLE_AGE_LEDGERS);
+
+                // Issue #1049: run the *shared* identity gate. The exact same helper
+                // backs the public, never-erroring `check_oracle_verification`
+                // diagnostic — the only path whose stale / disagreement events can
+                // survive into a ledger, because an `Err`-returning invocation rolls
+                // every emitted event (and storage write) back. This block therefore
+                // keeps returning the same errors as before, but the decision itself
+                // — and the order it is reached in (quorum → circuit → monotonicity →
+                // duplicate → health record → freshness → verified) — now lives in
+                // one place so the two paths can never drift.
+                match oracle_registry::evaluate_identity_verification(
+                    &env,
+                    OracleFeedType::Identity,
+                    &invoice.token,
+                    &invoice.payer,
+                    max_age,
+                ) {
+                    oracle_registry::IdentityVerificationOutcome::Verified => {
+                        // Payer is verified: either the multi-oracle quorum agreed, or
+                        // the legacy single-oracle path returned fresh + verified data
+                        // (or no oracle was resolvable — the historical fail-open).
+                    }
+                    // Issue #1047: feeders disagreed (or too few responded fresh +
+                    // verified) — fail closed.
+                    oracle_registry::IdentityVerificationOutcome::QuorumDisagreement => {
+                        return Err(ContractError::PayerUnverified);
+                    }
+                    // Everything registered for this feed is circuit-tripped from
+                    // repeated staleness — reject rather than silently proceeding.
+                    oracle_registry::IdentityVerificationOutcome::CircuitOpen => {
+                        return Err(ContractError::OracleCircuitOpen);
+                    }
+                    // Issue #1052: replayed / rolled-back data timestamp.
+                    oracle_registry::IdentityVerificationOutcome::TimestampRegression => {
+                        return Err(ContractError::OracleTimestampRegression);
+                    }
+                    // Issue #1053: too many consecutive identical timestamps.
+                    oracle_registry::IdentityVerificationOutcome::DuplicateUpdate => {
+                        return Err(ContractError::OracleDuplicateUpdate);
+                    }
+                    // Issue #93 / #1050: stale (or future-dated) oracle data.
+                    oracle_registry::IdentityVerificationOutcome::Stale => {
+                        return Err(ContractError::OracleDataStale);
+                    }
+                    // Issue #92: oracle reports the payer is unverified.
+                    oracle_registry::IdentityVerificationOutcome::Unverified => {
+                        return Err(ContractError::PayerUnverified);
+                    }
+                }
+            }
+
+            if invoice.status == InvoiceStatus::Pending
+                && env.ledger().timestamp() > u64::from(invoice.due_date)
+            {
+                invoice.status = InvoiceStatus::Expired;
+                save_invoice(&env, &invoice);
+                InvoiceExpiredEvent {
                     invoice_id: invoice.id,
-                    freelancer: invoice.freelancer.clone(),
-                    status: invoice.status.clone(),
-                },
+                    data: InvoiceExpired {
+                        invoice_id: invoice.id,
+                        freelancer: invoice.freelancer.clone(),
+                        status: invoice.status.clone(),
+                    },
+                }
+                .publish(&env);
+                return Err(ContractError::InvoiceExpired);
             }
-            .publish(&env);
-            return Err(ContractError::InvoiceExpired);
-        }
 
-        match invoice.status {
-            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
-            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
-            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
-            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
-            InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
-            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {} // all good
-            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
-        }
+            match invoice.status {
+                InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+                InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+                InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+                InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+                InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+                InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
+                InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {} // all good
+                InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+            }
 
-        let prospective_funded = invoice
-            .amount_funded
-            .checked_add(fund_amount)
-            .ok_or(ContractError::ArithmeticOverflow)?;
-        if prospective_funded > invoice.amount {
-            return Err(ContractError::OverfundingRejected);
-        }
-
-        // Issue #655: staged mainnet rollout — reject funding that would
-        // push this token's cumulative funded volume past the
-        // governance-configured cap (0 = uncapped). Checked against the
-        // same `TokenVolume` counter `add_volume` maintains below, so
-        // raising the cap via governance takes effect immediately without
-        // any separate migration.
-        let token_volume_cap = get_token_volume_cap(&env, &invoice.token);
-        if token_volume_cap > 0 {
-            let prospective_volume = get_token_volume(&env, &invoice.token)
+            let prospective_funded = invoice
+                .amount_funded
                 .checked_add(fund_amount)
                 .ok_or(ContractError::ArithmeticOverflow)?;
-            if prospective_volume > token_volume_cap {
-                return Err(ContractError::GlobalVolumeCapExceeded);
+            if prospective_funded > invoice.amount {
+                return Err(ContractError::OverfundingRejected);
             }
-        }
 
-        // --- Execute transfer ---
-        let token = token_client(&env, &invoice.token);
-        let contract_address = env.current_contract_address();
-
-        // Handle token precision if needed
-        let normalized_fund_amount = if is_xlm_token(&env, &invoice.token) {
-            normalize_xlm_amount(fund_amount)
-        } else if is_eurc_token(&env, &invoice.token) {
-            normalize_eurc_amount(fund_amount)
-        } else {
-            normalize_usdc_amount(fund_amount)
-        };
-
-        let fund_discount = normalized_fund_amount
-            .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-            .unwrap_or(0)
-            / 10_000;
-        let cost = normalized_fund_amount.saturating_sub(fund_discount);
-
-        // Issue #1072: a frozen funder gets a typed error rather than an
-        // opaque transfer trap. If this funding completes the invoice, the
-        // freelancer must also be able to receive, so the LP never pays into
-        // an invoice whose payout cannot be delivered.
-        token_safety::require_authorized(&env, &invoice.token, &funder)?;
-        if prospective_funded == invoice.amount {
-            token_safety::require_authorized(&env, &invoice.token, &invoice.freelancer)?;
-        }
-
-        token.transfer(&funder, &contract_address, &cost);
-
-        // --- Update contributor list ---
-        let mut funders = get_invoice_funders(&env, invoice_id);
-        let mut found = false;
-        for i in 0..funders.len() {
-            let (addr, amt) = funders
-                .get(i)
-                .ok_or(ContractError::FunderIndexOutOfBounds)?;
-            if addr == funder {
-                funders.set(i, (addr, amt.saturating_add(fund_amount)));
-                found = true;
-                break;
+            // Issue #655: staged mainnet rollout — reject funding that would
+            // push this token's cumulative funded volume past the
+            // governance-configured cap (0 = uncapped). Checked against the
+            // same `TokenVolume` counter `add_volume` maintains below, so
+            // raising the cap via governance takes effect immediately without
+            // any separate migration.
+            let token_volume_cap = get_token_volume_cap(&env, &invoice.token);
+            if token_volume_cap > 0 {
+                let prospective_volume = get_token_volume(&env, &invoice.token)
+                    .checked_add(fund_amount)
+                    .ok_or(ContractError::ArithmeticOverflow)?;
+                if prospective_volume > token_volume_cap {
+                    return Err(ContractError::GlobalVolumeCapExceeded);
+                }
             }
-        }
-        if !found {
-            funders.push_back((funder.clone(), fund_amount));
-        }
-        save_invoice_funders(&env, invoice_id, &funders);
 
-        // --- Update invoice state ---
-        invoice.amount_funded = prospective_funded;
+            // --- Execute transfer ---
+            let token = token_client(&env, &invoice.token);
+            let contract_address = env.current_contract_address();
 
-        // Issue #1363: this tranche's capital is now outstanding exposure
-        // for `invoice.token`, whether or not it completes the funding.
-        invoice::adjust_outstanding_principal(&env, &invoice.token, fund_amount)?;
-
-        if invoice.amount_funded == invoice.amount {
-            // Fully funded — pay out to freelancer
-            let discount_amount = invoice
-                .amount
+            // Issue #1443: amounts are in the token's native precision; the
+            // transfer and the accounting below both use `fund_amount`.
+            let fund_discount = fund_amount
                 .checked_mul(discount_rate_as_i128(invoice.discount_rate))
                 .unwrap_or(0)
                 / 10_000;
-            let freelancer_payout = invoice.amount.saturating_sub(discount_amount);
+            let cost = fund_amount.saturating_sub(fund_discount);
 
-            token_safety::transfer_out_strict(
-                &env,
-                &invoice.token,
-                &invoice.freelancer,
-                freelancer_payout,
-            )?;
+            // Issue #1072: a frozen funder gets a typed error rather than an
+            // opaque transfer trap. If this funding completes the invoice, the
+            // freelancer must also be able to receive, so the LP never pays into
+            // an invoice whose payout cannot be delivered.
+            token_safety::require_authorized(&env, &invoice.token, &funder)?;
+            if prospective_funded == invoice.amount {
+                token_safety::require_authorized(&env, &invoice.token, &invoice.freelancer)?;
+            }
 
-            invoice.status = InvoiceStatus::Funded;
-            invoice.funded_at = Some(env.ledger().timestamp().try_into().unwrap());
-            invoice.funder = Some(funder.clone());
+            token.transfer(&funder, &contract_address, &cost);
 
-            // Boost LP score on successful funding
-            let current_lp_score = get_lp_score(&env, &funder);
-            set_lp_score(&env, &funder, current_lp_score.saturating_add(1));
-        } else {
-            invoice.status = InvoiceStatus::PartiallyFunded;
-        }
+            // --- Update contributor list ---
+            let mut funders = get_invoice_funders(&env, invoice_id);
+            let mut found = false;
+            for i in 0..funders.len() {
+                let (addr, amt) = funders
+                    .get(i)
+                    .ok_or(ContractError::FunderIndexOutOfBounds)?;
+                if addr == funder {
+                    funders.set(i, (addr, amt.saturating_add(fund_amount)));
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                funders.push_back((funder.clone(), fund_amount));
+            }
+            save_invoice_funders(&env, invoice_id, &funders);
 
-        save_invoice(&env, &invoice);
-        crate::nft::sync_nft_state(&env, invoice_id)?;
+            // --- Update invoice state ---
+            invoice.amount_funded = prospective_funded;
 
-        // Update LP index
-        add_invoice_to_lp(&env, &funder, invoice_id);
+            // Issue #1363: this tranche's capital is now outstanding exposure
+            // for `invoice.token`, whether or not it completes the funding.
+            invoice::adjust_outstanding_principal(&env, &invoice.token, fund_amount)?;
 
-        // Increment total funded counter if fully funded
-        if invoice.status == InvoiceStatus::Funded {
-            increment_total_funded(&env);
-        }
+            if invoice.amount_funded == invoice.amount {
+                // Fully funded — pay out to freelancer
+                let discount_amount = invoice
+                    .amount
+                    .checked_mul(discount_rate_as_i128(invoice.discount_rate))
+                    .unwrap_or(0)
+                    / 10_000;
+                let freelancer_payout = invoice.amount.saturating_sub(discount_amount);
 
-        add_volume(&env, &invoice.token, fund_amount);
+                token_safety::transfer_out_strict(
+                    &env,
+                    &invoice.token,
+                    &invoice.freelancer,
+                    freelancer_payout,
+                )?;
 
-        notify_distribution_funding(&env, &funder, fund_amount);
+                invoice.status = InvoiceStatus::Funded;
+                invoice.funded_at = Some(env.ledger().timestamp().try_into().unwrap());
+                invoice.funder = Some(funder.clone());
 
-        let now = env.ledger().timestamp();
+                // Boost LP score on successful funding
+                let current_lp_score = get_lp_score(&env, &funder);
+                set_lp_score(&env, &funder, current_lp_score.saturating_add(1));
+            } else {
+                invoice.status = InvoiceStatus::PartiallyFunded;
+            }
 
-        let seconds_to_due = if u64::from(invoice.due_date) > now {
-            u64::from(invoice.due_date) - now
-        } else {
-            0
-        };
+            save_invoice(&env, &invoice);
+            crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        // Issue #1441: simple APR on the LP's cost over the exact seconds
-        // remaining (u32::MAX when funded on/after the due date).
-        let effective_yield_bps =
-            rate_logic::annualized_yield_bps(invoice.discount_rate, seconds_to_due);
+            // Update LP index
+            add_invoice_to_lp(&env, &funder, invoice_id);
 
-        InvoiceFundedEvent {
-            invoice_id: invoice.id,
-            lp: funder.clone(),
-            data: InvoiceFunded {
+            // Increment total funded counter if fully funded
+            if invoice.status == InvoiceStatus::Funded {
+                increment_total_funded(&env);
+            }
+
+            add_volume(&env, &invoice.token, fund_amount);
+
+            notify_distribution_funding(&env, &funder, fund_amount);
+
+            let now = env.ledger().timestamp();
+
+            let seconds_to_due = if u64::from(invoice.due_date) > now {
+                u64::from(invoice.due_date) - now
+            } else {
+                0
+            };
+
+            // Issue #1441: simple APR on the LP's cost over the exact seconds
+            // remaining (u32::MAX when funded on/after the due date).
+            let effective_yield_bps =
+                rate_logic::annualized_yield_bps(invoice.discount_rate, seconds_to_due);
+
+            InvoiceFundedEvent {
                 invoice_id: invoice.id,
-                funder: funder.clone(),
-                freelancer: invoice.freelancer.clone(),
-                payer: invoice.payer.clone(),
-                token: invoice.token.clone(),
-                fund_amount,
-                amount_funded: invoice.amount_funded,
-                invoice_amount: invoice.amount,
-                due_date: u64::from(invoice.due_date),
-                discount_rate: invoice.discount_rate,
-                funded_at: invoice.funded_at.map(|ts| ts.into()),
-                status: invoice.status.clone(),
-
-                // NEW
                 lp: funder.clone(),
-                effective_yield_bps,
-                timestamp: now,
-            },
-        }
-        .publish(&env);
+                data: InvoiceFunded {
+                    invoice_id: invoice.id,
+                    funder: funder.clone(),
+                    freelancer: invoice.freelancer.clone(),
+                    payer: invoice.payer.clone(),
+                    token: invoice.token.clone(),
+                    fund_amount,
+                    amount_funded: invoice.amount_funded,
+                    invoice_amount: invoice.amount,
+                    due_date: u64::from(invoice.due_date),
+                    discount_rate: invoice.discount_rate,
+                    funded_at: invoice.funded_at.map(|ts| ts.into()),
+                    status: invoice.status.clone(),
 
-        unlock_reentrancy(&env);
-        Ok(())
+                    // NEW
+                    lp: funder.clone(),
+                    effective_yield_bps,
+                    timestamp: now,
+                },
+            }
+            .publish(&env);
+
+            Ok(())
+        })
     }
 
     // ------------------------------------------------------------
@@ -3554,6 +3576,15 @@ data: FundQueueRecovered {
             InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
             InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
         }
+
+        // Issue #1437: a transfer must not produce an invoice `submit_invoice`
+        // would have rejected (freelancer == payer), and a transfer to the
+        // current freelancer is a no-op that would still emit
+        // `InvoiceTransferred` and churn the submitter index.
+        if new_freelancer == invoice.freelancer {
+            return Err(ContractError::TransferToCurrentFreelancer);
+        }
+        validate_parties(&new_freelancer, &invoice.payer)?;
 
         let old_freelancer = invoice.freelancer.clone();
         invoice.freelancer = new_freelancer.clone();
@@ -3660,78 +3691,75 @@ data: FundQueueRecovered {
     /// only [AUTH-1]; partial funders are refunded exactly what they paid.
     /// Cumulative fields are kept as history [NE-1].
     pub fn cancel_invoice(env: Env, invoice_id: u64) -> Result<(), ContractError> {
-        lock_reentrancy(&env)?;
+        with_reentrancy_lock(&env, || {
+            if is_paused(&env) {
+                return Err(ContractError::ContractPaused);
+            }
 
-        if is_paused(&env) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::ContractPaused);
-        }
+            if !invoice_exists(&env, invoice_id) {
+                return Err(ContractError::InvoiceNotFound);
+            }
 
-        if !invoice_exists(&env, invoice_id) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::InvoiceNotFound);
-        }
+            let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
-        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+            require_submitter_by_id(&env, &invoice.freelancer, invoice_id)?;
 
-        require_submitter_by_id(&env, &invoice.freelancer, invoice_id)?;
-
-        match invoice.status {
-            InvoiceStatus::Pending => {}
-            InvoiceStatus::PartiallyFunded => {
-                let funders = get_invoice_funders(&env, invoice_id);
-                // CEI: update state before external token transfers
-                invoice.status = InvoiceStatus::Cancelled;
-                save_invoice(&env, &invoice);
-                // Issue #1363: the funded tranche is being refunded in full,
-                // so it stops being outstanding exposure for this token.
-                invoice::adjust_outstanding_principal(
-                    &env,
-                    &invoice.token,
-                    -invoice.amount_funded,
-                )?;
-                for i in 0..funders.len() {
-                    let (funder_addr, fund_amt) = funders.get(i).unwrap();
-                    let fund_discount = fund_amt
-                        .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                        .unwrap_or(0)
-                        / 10_000;
-                    let refund = fund_amt.saturating_sub(fund_discount);
-                    token_safety::pay_or_escrow(
+            match invoice.status {
+                InvoiceStatus::Pending => {}
+                InvoiceStatus::PartiallyFunded => {
+                    let funders = get_invoice_funders(&env, invoice_id);
+                    // CEI: update state before external token transfers
+                    invoice.status = InvoiceStatus::Cancelled;
+                    save_invoice(&env, &invoice);
+                    // Issue #1363: the funded tranche is being refunded in full,
+                    // so it stops being outstanding exposure for this token.
+                    invoice::adjust_outstanding_principal(
                         &env,
                         &invoice.token,
-                        &funder_addr,
-                        refund,
-                        invoice_id,
-                        token_safety::PayoutReason::CancellationRefund,
+                        -invoice.amount_funded,
                     )?;
+                    for i in 0..funders.len() {
+                        let (funder_addr, fund_amt) = funders.get(i).unwrap();
+                        let fund_discount = fund_amt
+                            .checked_mul(discount_rate_as_i128(invoice.discount_rate))
+                            .unwrap_or(0)
+                            / 10_000;
+                        let refund = fund_amt.saturating_sub(fund_discount);
+                        token_safety::pay_or_escrow(
+                            &env,
+                            &invoice.token,
+                            &funder_addr,
+                            refund,
+                            invoice_id,
+                            token_safety::PayoutReason::CancellationRefund,
+                        )?;
+                    }
                 }
+                InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
+                InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+                InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+                InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+                InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+                InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+                InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
             }
-            InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
-            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
-            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
-            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
-            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
-            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
-        }
 
-        invoice.status = InvoiceStatus::Cancelled;
+            invoice.status = InvoiceStatus::Cancelled;
 
-        save_invoice(&env, &invoice);
+            save_invoice(&env, &invoice);
 
-        InvoiceCancelledEvent {
-            invoice_id: invoice_id,
-            data: InvoiceCancelled {
-                invoice_id,
-                freelancer: invoice.freelancer.clone(),
-                status: invoice.status.clone(),
-            },
-        }
-        .publish(&env);
+            InvoiceCancelledEvent {
+                invoice_id: invoice_id,
+                data: InvoiceCancelled {
+                    invoice_id,
+                    freelancer: invoice.freelancer.clone(),
+                    status: invoice.status.clone(),
+                },
+            }
+            .publish(&env);
 
-        unlock_reentrancy(&env);
-        Ok(())
+            Ok(())
+        })
     }
 
     // ------------------------------------------------------------
@@ -3795,262 +3823,250 @@ data: FundQueueRecovered {
     /// bounded by `amount - fee`, distribution accrual) happens exactly once
     /// [SET-1][SET-3] and is reverted atomically on any failure [RB-2].
     pub fn mark_paid(env: Env, invoice_id: u64, amount: i128) -> Result<(), ContractError> {
-        lock_reentrancy(&env)?;
-
-        if is_paused(&env) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::ContractPaused);
-        }
-
-        if amount <= 0 {
-            unlock_reentrancy(&env);
-            return Err(ContractError::InvalidAmount);
-        }
-
-        // Issue #71: single load instead of `invoice_exists` + `load_invoice`.
-        let mut invoice =
-            try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
-
-        require_payer_by_id(&env, invoice_id)?;
-
-        match invoice.status {
-            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
-                return Err(ContractError::NotFunded)
+        with_reentrancy_lock(&env, || {
+            if is_paused(&env) {
+                return Err(ContractError::ContractPaused);
             }
-            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
-            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
-            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
-            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
-            InvoiceStatus::Funded => {}
-            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
-        }
 
-        let remaining = invoice.amount.saturating_sub(invoice.amount_paid);
-        if amount > remaining {
-            return Err(ContractError::OverpaymentRejected);
-        }
+            if amount <= 0 {
+                return Err(ContractError::InvalidAmount);
+            }
 
-        let funders = get_invoice_funders(&env, invoice_id);
-        if funders.is_empty() {
-            return Err(ContractError::NotFunded);
-        }
+            // Issue #71: single load instead of `invoice_exists` + `load_invoice`.
+            let mut invoice =
+                try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
-        // Issue #841: hoist the primary-funder lookup above all state writes
-        // and external transfers so the typed error path fires before any side
-        // effect, not after. The invariant (funders is non-empty, checked
-        // above) makes the .ok_or branch unreachable under normal execution.
-        let (primary_lp, primary_lp_funded) = funders
-            .get(0)
-            .ok_or(ContractError::FunderIndexOutOfBounds)?;
+            require_payer_by_id(&env, invoice_id)?;
 
-        let token = token_client(&env, &invoice.token);
-        let contract_address = env.current_contract_address();
+            match invoice.status {
+                InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
+                    return Err(ContractError::NotFunded)
+                }
+                InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+                InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+                InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+                InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+                InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+                InvoiceStatus::Funded => {}
+                InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+            }
 
-        // Handle token precision if needed
-        let normalized_amount = if is_xlm_token(&env, &invoice.token) {
-            normalize_xlm_amount(amount)
-        } else if is_eurc_token(&env, &invoice.token) {
-            normalize_eurc_amount(amount)
-        } else {
-            normalize_usdc_amount(amount)
-        };
+            let remaining = invoice.amount.saturating_sub(invoice.amount_paid);
+            if amount > remaining {
+                return Err(ContractError::OverpaymentRejected);
+            }
 
-        // CEI: state update before external call
-        invoice.amount_paid = invoice
-            .amount_paid
-            .checked_add(amount)
-            .ok_or(ContractError::ArithmeticOverflow)?;
+            let funders = get_invoice_funders(&env, invoice_id);
+            if funders.is_empty() {
+                return Err(ContractError::NotFunded);
+            }
 
-        // Issue #1363: this payment (partial or completing) repays exactly
-        // `amount` of the funded capital that was outstanding for this
-        // token.
-        invoice::adjust_outstanding_principal(&env, &invoice.token, -amount)?;
+            // Issue #841: hoist the primary-funder lookup above all state writes
+            // and external transfers so the typed error path fires before any side
+            // effect, not after. The invariant (funders is non-empty, checked
+            // above) makes the .ok_or branch unreachable under normal execution.
+            let (primary_lp, primary_lp_funded) = funders
+                .get(0)
+                .ok_or(ContractError::FunderIndexOutOfBounds)?;
 
-        // Issue #1072: typed error for a frozen payer.
-        token_safety::require_authorized(&env, &invoice.token, &invoice.payer)?;
+            let token = token_client(&env, &invoice.token);
+            let contract_address = env.current_contract_address();
 
-        // Payer sends partial/full amount to the contract
-        token.transfer(&invoice.payer, &contract_address, &normalized_amount);
+            // CEI: state update before external call
+            invoice.amount_paid = invoice
+                .amount_paid
+                .checked_add(amount)
+                .ok_or(ContractError::ArithmeticOverflow)?;
 
-        // If not fully paid, save and emit partial event
-        if invoice.amount_paid < invoice.amount {
-            save_invoice(&env, &invoice);
-            crate::nft::sync_nft_state(&env, invoice_id)?;
-            InvoicePartiallyPaidEvent {
-                invoice_id: invoice.id,
-                payer: invoice.payer.clone(),
-                data: InvoicePartiallyPaid {
+            // Issue #1363: this payment (partial or completing) repays exactly
+            // `amount` of the funded capital that was outstanding for this
+            // token.
+            invoice::adjust_outstanding_principal(&env, &invoice.token, -amount)?;
+
+            // Issue #1072: typed error for a frozen payer.
+            token_safety::require_authorized(&env, &invoice.token, &invoice.payer)?;
+
+            // Payer sends partial/full amount to the contract
+            // Issue #1443: the same `amount` recorded in `amount_paid` above.
+            token.transfer(&invoice.payer, &contract_address, &amount);
+
+            // If not fully paid, save and emit partial event
+            if invoice.amount_paid < invoice.amount {
+                save_invoice(&env, &invoice);
+                crate::nft::sync_nft_state(&env, invoice_id)?;
+                InvoicePartiallyPaidEvent {
                     invoice_id: invoice.id,
                     payer: invoice.payer.clone(),
-                    amount_paid_now: amount,
-                    total_amount_paid: invoice.amount_paid,
-                    remaining_amount: invoice.amount.saturating_sub(invoice.amount_paid),
+                    data: InvoicePartiallyPaid {
+                        invoice_id: invoice.id,
+                        payer: invoice.payer.clone(),
+                        amount_paid_now: amount,
+                        total_amount_paid: invoice.amount_paid,
+                        remaining_amount: invoice.amount.saturating_sub(invoice.amount_paid),
+                    },
+                }
+                .publish(&env);
+                return Ok(());
+            }
+
+            // --- FULL PAYMENT LOGIC ---
+            // Calculate protocol fee using tiered fee rate if configured
+            let fee_rate = Self::effective_fee_rate(&env, invoice.amount);
+            let protocol_fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
+
+            if protocol_fee > 0 {
+                // Issue #1390: the dedicated FeeRecipient if one is configured,
+                // otherwise Admin (Issue #1167) — resolved through the checked
+                // helper so a missing destination returns `Unauthorized` instead
+                // of trapping mid-settlement.
+                let fee_destination: Address =
+                    get_fee_recipient(&env).or_else(|| get_admin(&env)).ok_or(ContractError::Unauthorized)?;
+                // Issue #1072: a frozen or otherwise unreceiving fee recipient
+                // (e.g. a governance contract with no token-withdrawal path)
+                // must not block settlement — it is escrowed and claimable later.
+                token_safety::pay_or_escrow(
+                    &env,
+                    &invoice.token,
+                    &fee_destination,
+                    protocol_fee,
+                    invoice_id,
+                    token_safety::PayoutReason::SettlementFeePayout,
+                )?;
+            }
+
+            let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
+
+            // primary_lp / primary_lp_funded were hoisted above the state
+            // writes at the top of this function (Issue #841). The clone here
+            // preserves the previous ownership shape.
+            let primary_lp = primary_lp.clone();
+
+            // LP payout after settlement distribution. A genuine multiplication
+            // overflow here must surface as an error, not silently collapse to a
+            // corrupting zero payout (Issue #619).
+            let primary_lp_payout = distribute_amount
+                .checked_mul(primary_lp_funded)
+                .ok_or(ContractError::ArithmeticOverflow)?
+                / invoice.amount;
+
+            // LP earnings. Protocol-fee deduction plus integer-division
+            // truncation can make primary_lp_payout fall slightly below
+            // primary_lp_funded when distribute_amount is close to
+            // invoice.amount — use checked_sub (never a bare `-`) so this can
+            // never panic in debug builds or silently wrap to an enormous value
+            // in release builds. The LP simply earns zero on that edge, never a
+            // negative or wrapped amount (Issue #619).
+            let lp_earned = primary_lp_payout
+                .checked_sub(primary_lp_funded)
+                .unwrap_or(0);
+
+            // CEI: update state before external token transfers
+            // CEI: update state before external token transfers
+            invoice.status = InvoiceStatus::Paid;
+
+            save_invoice(&env, &invoice);
+            // Issue #1360: lifecycle timestamp — `Paid` is terminal, so this
+            // runs at most once per invoice.
+            invoice::record_invoice_paid(&env, invoice_id, env.ledger().timestamp());
+            crate::nft::sync_nft_state(&env, invoice_id)?;
+
+            // Distribute proportionally to funders. Loop bound is 0..funders.len()
+            // so the .ok_or branch is unreachable under normal execution; the
+            // typed error only fires if the underlying invariant is broken,
+            // in which case the Soroban runtime reverts this entire invocation
+            // and rolls back the preceding save_invoice.
+            for i in 0..funders.len() {
+                let (funder_addr, fund_amt) = funders
+                    .get(i)
+                    .ok_or(ContractError::FunderIndexOutOfBounds)?;
+                let funder_share =
+                    distribute_amount.checked_mul(fund_amt).unwrap_or(0) / invoice.amount;
+                // Issue #1072: one frozen funder must not block the payer or the
+                // other funders; their share is escrowed instead.
+                token_safety::pay_or_escrow(
+                    &env,
+                    &invoice.token,
+                    &funder_addr,
+                    funder_share,
+                    invoice_id,
+                    token_safety::PayoutReason::SettlementPayout,
+                )?;
+            }
+
+            // Increment total paid counter
+            increment_total_paid(&env);
+
+            let paid_at = env.ledger().timestamp();
+            let due_date = u64::from(invoice.due_date);
+            let paid_on_time = paid_at <= due_date;
+            notify_distribution_settlement(&env, &invoice.freelancer, &invoice.payer, paid_on_time);
+
+            // --- Update payer reputation (Issue #1445) ---
+            // On time +1, late within the grace period +0, later -penalty
+            // (floored at 0). get_payer_score applies any pending lazy decay
+            // first, and set_payer_score resets the decay clock, as every
+            // settlement is activity (ADR-004).
+            let score_delta = invoice::settlement_score_delta(
+                paid_at,
+                due_date,
+                &invoice::get_late_settlement_params(&env),
+            );
+            let current_score = get_payer_score(&env, &invoice.payer);
+            let new_score = if score_delta >= 0 {
+                current_score.saturating_add(score_delta.unsigned_abs())
+            } else {
+                current_score.saturating_sub(score_delta.unsigned_abs())
+            };
+            set_payer_score(&env, &invoice.payer, new_score);
+            let invoices_paid_late = if paid_on_time {
+                invoice::get_invoices_paid_late(&env, &invoice.payer)
+            } else {
+                invoice::increment_invoices_paid_late(&env, &invoice.payer)
+            };
+            env.events().publish(
+                (
+                    Symbol::new(&env, "payer_settlement_scored"),
+                    invoice.id,
+                    invoice.payer.clone(),
+                ),
+                PayerSettlementScored {
+                    invoice_id: invoice.id,
+                    payer: invoice.payer.clone(),
+                    paid_on_time,
+                    seconds_late: paid_at.saturating_sub(due_date),
+                    score_delta,
+                    old_score: current_score,
+                    new_score: get_payer_score(&env, &invoice.payer),
+                    invoices_paid_late,
+                },
+            );
+
+            // Increment detailed reputation invoices_paid count for both payer and freelancer
+            increment_invoices_paid(&env, &invoice.payer);
+            increment_invoices_paid(&env, &invoice.freelancer);
+
+            InvoicePaidEvent {
+                invoice_id: invoice.id,
+                payer: invoice.payer.clone(),
+                lp: primary_lp.clone(),
+                data: InvoicePaid {
+                    invoice_id: invoice.id,
+                    payer: invoice.payer.clone(),
+                    lp: primary_lp,
+                    freelancer: invoice.freelancer.clone(),
+                    token: invoice.token.clone(),
+                    amount_paid: invoice.amount,
+                    lp_earned,
+                    lp_payout: primary_lp_payout,
+                    settlement_timestamp: env.ledger().timestamp(),
+                    paid_on_time,
+                    status: invoice.status.clone(),
                 },
             }
             .publish(&env);
-            unlock_reentrancy(&env);
-            return Ok(());
-        }
 
-        // --- FULL PAYMENT LOGIC ---
-        // Calculate protocol fee using tiered fee rate if configured
-        let fee_rate = Self::effective_fee_rate(&env, invoice.amount);
-        let protocol_fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
-
-        if protocol_fee > 0 {
-            // Issue #1390: the dedicated FeeRecipient if one is configured,
-            // otherwise Admin (Issue #1167) — resolved through the checked
-            // helper so a missing destination returns `Unauthorized` instead
-            // of trapping mid-settlement.
-            let fee_destination: Address =
-                get_fee_recipient(&env).or_else(|| get_admin(&env)).ok_or(ContractError::Unauthorized)?;
-            // Issue #1072: a frozen or otherwise unreceiving fee recipient
-            // (e.g. a governance contract with no token-withdrawal path)
-            // must not block settlement — it is escrowed and claimable later.
-            token_safety::pay_or_escrow(
-                &env,
-                &invoice.token,
-                &fee_destination,
-                protocol_fee,
-                invoice_id,
-                token_safety::PayoutReason::SettlementFeePayout,
-            )?;
-        }
-
-        let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
-
-        // primary_lp / primary_lp_funded were hoisted above the state
-        // writes at the top of this function (Issue #841). The clone here
-        // preserves the previous ownership shape.
-        let primary_lp = primary_lp.clone();
-
-        // LP payout after settlement distribution. A genuine multiplication
-        // overflow here must surface as an error, not silently collapse to a
-        // corrupting zero payout (Issue #619).
-        let primary_lp_payout = distribute_amount
-            .checked_mul(primary_lp_funded)
-            .ok_or(ContractError::ArithmeticOverflow)?
-            / invoice.amount;
-
-        // LP earnings. Protocol-fee deduction plus integer-division
-        // truncation can make primary_lp_payout fall slightly below
-        // primary_lp_funded when distribute_amount is close to
-        // invoice.amount — use checked_sub (never a bare `-`) so this can
-        // never panic in debug builds or silently wrap to an enormous value
-        // in release builds. The LP simply earns zero on that edge, never a
-        // negative or wrapped amount (Issue #619).
-        let lp_earned = primary_lp_payout
-            .checked_sub(primary_lp_funded)
-            .unwrap_or(0);
-
-        // CEI: update state before external token transfers
-        // CEI: update state before external token transfers
-        invoice.status = InvoiceStatus::Paid;
-
-        save_invoice(&env, &invoice);
-        // Issue #1360: lifecycle timestamp — `Paid` is terminal, so this
-        // runs at most once per invoice.
-        invoice::record_invoice_paid(&env, invoice_id, env.ledger().timestamp());
-        crate::nft::sync_nft_state(&env, invoice_id)?;
-
-        // Distribute proportionally to funders. Loop bound is 0..funders.len()
-        // so the .ok_or branch is unreachable under normal execution; the
-        // typed error only fires if the underlying invariant is broken,
-        // in which case the Soroban runtime reverts this entire invocation
-        // and rolls back the preceding save_invoice.
-        for i in 0..funders.len() {
-            let (funder_addr, fund_amt) = funders
-                .get(i)
-                .ok_or(ContractError::FunderIndexOutOfBounds)?;
-            let funder_share =
-                distribute_amount.checked_mul(fund_amt).unwrap_or(0) / invoice.amount;
-            // Issue #1072: one frozen funder must not block the payer or the
-            // other funders; their share is escrowed instead.
-            token_safety::pay_or_escrow(
-                &env,
-                &invoice.token,
-                &funder_addr,
-                funder_share,
-                invoice_id,
-                token_safety::PayoutReason::SettlementPayout,
-            )?;
-        }
-
-        // Increment total paid counter
-        increment_total_paid(&env);
-
-        let paid_at = env.ledger().timestamp();
-        let due_date = u64::from(invoice.due_date);
-        let paid_on_time = paid_at <= due_date;
-        notify_distribution_settlement(&env, &invoice.freelancer, &invoice.payer, paid_on_time);
-
-        // --- Update payer reputation (Issue #1445) ---
-        // On time +1, late within the grace period +0, later -penalty
-        // (floored at 0). get_payer_score applies any pending lazy decay
-        // first, and set_payer_score resets the decay clock, as every
-        // settlement is activity (ADR-004).
-        let score_delta = invoice::settlement_score_delta(
-            paid_at,
-            due_date,
-            &invoice::get_late_settlement_params(&env),
-        );
-        let current_score = get_payer_score(&env, &invoice.payer);
-        let new_score = if score_delta >= 0 {
-            current_score.saturating_add(score_delta.unsigned_abs())
-        } else {
-            current_score.saturating_sub(score_delta.unsigned_abs())
-        };
-        set_payer_score(&env, &invoice.payer, new_score);
-        let invoices_paid_late = if paid_on_time {
-            invoice::get_invoices_paid_late(&env, &invoice.payer)
-        } else {
-            invoice::increment_invoices_paid_late(&env, &invoice.payer)
-        };
-        env.events().publish(
-            (
-                Symbol::new(&env, "payer_settlement_scored"),
-                invoice.id,
-                invoice.payer.clone(),
-            ),
-            PayerSettlementScored {
-                invoice_id: invoice.id,
-                payer: invoice.payer.clone(),
-                paid_on_time,
-                seconds_late: paid_at.saturating_sub(due_date),
-                score_delta,
-                old_score: current_score,
-                new_score: get_payer_score(&env, &invoice.payer),
-                invoices_paid_late,
-            },
-        );
-
-        // Increment detailed reputation invoices_paid count for both payer and freelancer
-        increment_invoices_paid(&env, &invoice.payer);
-        increment_invoices_paid(&env, &invoice.freelancer);
-
-        InvoicePaidEvent {
-            invoice_id: invoice.id,
-            payer: invoice.payer.clone(),
-            lp: primary_lp.clone(),
-            data: InvoicePaid {
-                invoice_id: invoice.id,
-                payer: invoice.payer.clone(),
-                lp: primary_lp,
-                freelancer: invoice.freelancer.clone(),
-                token: invoice.token.clone(),
-                amount_paid: invoice.amount,
-                lp_earned,
-                lp_payout: primary_lp_payout,
-                settlement_timestamp: env.ledger().timestamp(),
-                paid_on_time,
-                status: invoice.status.clone(),
-            },
-        }
-        .publish(&env);
-
-        unlock_reentrancy(&env);
-        Ok(())
+            Ok(())
+        })
     }
 
     // ----------------------------------------------------------------
@@ -4264,148 +4280,146 @@ data: FundQueueRecovered {
     /// paid from ILN's pooled balance [NE-2]; partial payments are not
     /// returned [NE-3].
     pub fn claim_default(env: Env, funder: Address, invoice_id: u64) -> Result<(), ContractError> {
-        lock_reentrancy(&env)?;
-
-        if is_paused(&env) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::ContractPaused);
-        }
-
-        require_lp(&env, &funder)?;
-
-        if !invoice_exists(&env, invoice_id) {
-            return Err(ContractError::InvoiceNotFound);
-        }
-
-        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
-
-        let funders = get_invoice_funders(&env, invoice_id);
-        let mut is_funder = false;
-        for i in 0..funders.len() {
-            if funders.get(i).unwrap().0 == funder {
-                is_funder = true;
-                break;
+        with_reentrancy_lock(&env, || {
+            if is_paused(&env) {
+                return Err(ContractError::ContractPaused);
             }
-        }
 
-        if !is_funder {
-            return Err(ContractError::Unauthorized);
-        }
+            require_lp(&env, &funder)?;
 
-        let now = env.ledger().timestamp();
-        if now < u64::from(invoice.due_date) {
-            return Err(ContractError::NotYetDefaulted);
-        }
-
-        match invoice.status {
-            InvoiceStatus::Funded => {}
-            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
-                return Err(ContractError::NotFunded)
+            if !invoice_exists(&env, invoice_id) {
+                return Err(ContractError::InvoiceNotFound);
             }
-            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
-            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
-            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
-            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
-            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
-        }
+
+            let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+            let funders = get_invoice_funders(&env, invoice_id);
+            let mut is_funder = false;
+            for i in 0..funders.len() {
+                if funders.get(i).unwrap().0 == funder {
+                    is_funder = true;
+                    break;
+                }
+            }
+
+            if !is_funder {
+                return Err(ContractError::Unauthorized);
+            }
+
+            let now = env.ledger().timestamp();
+            if now < u64::from(invoice.due_date) {
+                return Err(ContractError::NotYetDefaulted);
+            }
+
+            match invoice.status {
+                InvoiceStatus::Funded => {}
+                InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
+                    return Err(ContractError::NotFunded)
+                }
+                InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+                InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+                InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+                InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+                InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+                InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+            }
 
 
-        // CEI: update state before external token transfers
-        invoice.status = InvoiceStatus::Defaulted;
-        save_invoice(&env, &invoice);
-        // Issue #1360: lifecycle timestamp — first default only; an upheld
-        // appeal re-entering `Defaulted` later must not overwrite this.
-        invoice::record_invoice_defaulted_if_absent(&env, invoice_id, env.ledger().timestamp());
-        crate::nft::sync_nft_state(&env, invoice_id)?;
+            // CEI: update state before external token transfers
+            invoice.status = InvoiceStatus::Defaulted;
+            save_invoice(&env, &invoice);
+            // Issue #1360: lifecycle timestamp — first default only; an upheld
+            // appeal re-entering `Defaulted` later must not overwrite this.
+            invoice::record_invoice_defaulted_if_absent(&env, invoice_id, env.ledger().timestamp());
+            crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        let mut total_refunded: i128 = 0;
+            let mut total_refunded: i128 = 0;
 
-        for i in 0..funders.len() {
-            let (funder_addr, fund_amt) = funders.get(i).unwrap();
-            let fund_discount = fund_amt
-                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                .unwrap_or(0)
-                / 10_000;
-            let refund = fund_amt.saturating_sub(fund_discount);
-            token_safety::pay_or_escrow(
-                &env,
-                &invoice.token,
-                &funder_addr,
-                refund,
-                invoice_id,
-                token_safety::PayoutReason::DefaultRefund,
-            )?;
-            total_refunded = total_refunded.saturating_add(refund);
-        }
+            for i in 0..funders.len() {
+                let (funder_addr, fund_amt) = funders.get(i).unwrap();
+                let fund_discount = fund_amt
+                    .checked_mul(discount_rate_as_i128(invoice.discount_rate))
+                    .unwrap_or(0)
+                    / 10_000;
+                let refund = fund_amt.saturating_sub(fund_discount);
+                token_safety::pay_or_escrow(
+                    &env,
+                    &invoice.token,
+                    &funder_addr,
+                    refund,
+                    invoice_id,
+                    token_safety::PayoutReason::DefaultRefund,
+                )?;
+                total_refunded = total_refunded.saturating_add(refund);
+            }
 
-        // Issue #529: on top of the principal refund above, an LP enrolled in
-        // the insurance pool gets an additional payout for this default. The
-        // pool itself credits the LP directly (it transfers tokens from its
-        // own balance), so this contract only needs to trigger the claim and
-        // report the outcome - it never holds or forwards the payout.
-        //
-        // Handled via try_* so a paused/empty/unreachable pool degrades
-        // gracefully: claim_default still completes (refund + status update
-        // already happened above, in the same atomic invocation) rather than
-        // reverting the whole default over an optional insurance top-up.
-        if let Some(pool_addr) = crate::storage::get_insurance_pool(&env) {
-            let pool_client = InsurancePoolInterfaceClient::new(&env, &pool_addr);
-            let enrolled = matches!(pool_client.try_is_enrolled(&funder), Ok(Ok(true)));
-            if enrolled {
-                let (compensated, payout) = match pool_client.try_claim(&invoice_id, &funder) {
-                    Ok(Ok(payout)) => (true, payout),
-                    _ => (false, 0),
-                };
-                InsuranceClaimAttemptedEvent {
-                    invoice_id: invoice.id,
-                    lp: funder.clone(),
-                    data: InsuranceClaimAttempted {
+            // Issue #529: on top of the principal refund above, an LP enrolled in
+            // the insurance pool gets an additional payout for this default. The
+            // pool itself credits the LP directly (it transfers tokens from its
+            // own balance), so this contract only needs to trigger the claim and
+            // report the outcome - it never holds or forwards the payout.
+            //
+            // Handled via try_* so a paused/empty/unreachable pool degrades
+            // gracefully: claim_default still completes (refund + status update
+            // already happened above, in the same atomic invocation) rather than
+            // reverting the whole default over an optional insurance top-up.
+            if let Some(pool_addr) = crate::storage::get_insurance_pool(&env) {
+                let pool_client = InsurancePoolInterfaceClient::new(&env, &pool_addr);
+                let enrolled = matches!(pool_client.try_is_enrolled(&funder), Ok(Ok(true)));
+                if enrolled {
+                    let (compensated, payout) = match pool_client.try_claim(&invoice_id, &funder) {
+                        Ok(Ok(payout)) => (true, payout),
+                        _ => (false, 0),
+                    };
+                    InsuranceClaimAttemptedEvent {
                         invoice_id: invoice.id,
                         lp: funder.clone(),
-                        compensated,
-                        payout,
-                    },
+                        data: InsuranceClaimAttempted {
+                            invoice_id: invoice.id,
+                            lp: funder.clone(),
+                            compensated,
+                            payout,
+                        },
+                    }
+                    .publish(&env);
                 }
-                .publish(&env);
             }
-        }
 
-        // --- Update payer reputation ---
-        // Snapshot the score BEFORE applying the penalty so appeal_default()
-        // can restore it exactly if the appeal is upheld.
-        let current_score = get_payer_score(&env, &invoice.payer);
-        save_pre_default_payer_score(&env, invoice_id, current_score);
+            // --- Update payer reputation ---
+            // Snapshot the score BEFORE applying the penalty so appeal_default()
+            // can restore it exactly if the appeal is upheld.
+            let current_score = get_payer_score(&env, &invoice.payer);
+            save_pre_default_payer_score(&env, invoice_id, current_score);
 
-        if current_score > 5 {
-            set_payer_score(&env, &invoice.payer, current_score - 5);
-        } else {
-            set_payer_score(&env, &invoice.payer, 0);
-        }
+            if current_score > 5 {
+                set_payer_score(&env, &invoice.payer, current_score - 5);
+            } else {
+                set_payer_score(&env, &invoice.payer, 0);
+            }
 
-        // Increment detailed reputation invoices_defaulted count for the payer
-        increment_invoices_defaulted(&env, &invoice.payer);
+            // Increment detailed reputation invoices_defaulted count for the payer
+            increment_invoices_defaulted(&env, &invoice.payer);
 
-        InvoiceDefaultedEvent {
-            invoice_id: invoice.id,
-            funder: funder.clone(),
-            data: InvoiceDefaulted {
+            InvoiceDefaultedEvent {
                 invoice_id: invoice.id,
-                funder,
-                freelancer: invoice.freelancer.clone(),
-                payer: invoice.payer.clone(),
-                token: invoice.token.clone(),
-                amount: invoice.amount,
-                due_date: u64::from(invoice.due_date),
-                defaulted_at: now,
-                discount_amount: total_refunded,
-                status: invoice.status.clone(),
-            },
-        }
-        .publish(&env);
+                funder: funder.clone(),
+                data: InvoiceDefaulted {
+                    invoice_id: invoice.id,
+                    funder,
+                    freelancer: invoice.freelancer.clone(),
+                    payer: invoice.payer.clone(),
+                    token: invoice.token.clone(),
+                    amount: invoice.amount,
+                    due_date: u64::from(invoice.due_date),
+                    defaulted_at: now,
+                    discount_amount: total_refunded,
+                    status: invoice.status.clone(),
+                },
+            }
+            .publish(&env);
 
-        unlock_reentrancy(&env);
-        Ok(())
+            Ok(())
+        })
     }
 
     // ================================================================
@@ -4664,114 +4678,112 @@ data: FundQueueRecovered {
         resolution_hash: BytesN<32>,
         resolution: u32,
     ) -> Result<(), ContractError> {
-        lock_reentrancy(&env)?;
+        with_reentrancy_lock(&env, || {
+            require_admin(&env)?;
+            record_admin_action(&env, "resolve_dispute");
 
-        require_admin(&env)?;
-        record_admin_action(&env, "resolve_dispute");
+            if !invoice_exists(&env, invoice_id) {
+                return Err(ContractError::InvoiceNotFound);
+            }
 
-        if !invoice_exists(&env, invoice_id) {
-            unlock_reentrancy(&env);
-            return Err(ContractError::InvoiceNotFound);
-        }
+            let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
-        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+            if invoice.status != InvoiceStatus::Disputed {
+                return Err(ContractError::NotDisputed);
+            }
 
-        if invoice.status != InvoiceStatus::Disputed {
-            return Err(ContractError::NotDisputed);
-        }
-
-        match resolution {
-            1 => {
-                // Upheld: Payer is right.
-                // CEI: update state before external token transfers
-                invoice.status = InvoiceStatus::Cancelled;
-                save_invoice(&env, &invoice);
+            match resolution {
+                1 => {
+                    // Upheld: Payer is right.
+                    // CEI: update state before external token transfers
+                    invoice.status = InvoiceStatus::Cancelled;
+                    save_invoice(&env, &invoice);
 
 
-                // Refund LPs if it was funded. Loop bound is 0..funders.len()
-                // so the .ok_or branch is unreachable under normal execution;
-                // the typed error only fires if the underlying invariant is
-                // broken, in which case the Soroban runtime reverts this
-                // invocation and rolls back the preceding save_invoice.
-                let funders = get_invoice_funders(&env, invoice_id);
-                if !funders.is_empty() {
-                    for i in 0..funders.len() {
-                        let (funder_addr, fund_amt) = funders
-                            .get(i)
-                            .ok_or(ContractError::FunderIndexOutOfBounds)?;
-                        let fund_discount = fund_amt
-                            .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                            .unwrap_or(0)
-                            / 10_000;
-                        let refund = fund_amt.saturating_sub(fund_discount);
+                    // Refund LPs if it was funded. Loop bound is 0..funders.len()
+                    // so the .ok_or branch is unreachable under normal execution;
+                    // the typed error only fires if the underlying invariant is
+                    // broken, in which case the Soroban runtime reverts this
+                    // invocation and rolls back the preceding save_invoice.
+                    let funders = get_invoice_funders(&env, invoice_id);
+                    if !funders.is_empty() {
+                        for i in 0..funders.len() {
+                            let (funder_addr, fund_amt) = funders
+                                .get(i)
+                                .ok_or(ContractError::FunderIndexOutOfBounds)?;
+                            let fund_discount = fund_amt
+                                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
+                                .unwrap_or(0)
+                                / 10_000;
+                            let refund = fund_amt.saturating_sub(fund_discount);
+                            token_safety::pay_or_escrow(
+                                &env,
+                                &invoice.token,
+                                &funder_addr,
+                                refund,
+                                invoice_id,
+                                token_safety::PayoutReason::DisputeRefund,
+                            )?;
+                        }
+                    }
+
+                    // Refund payer if a partial payment was made.
+                    if invoice.amount_paid > 0 {
+                        let refund_amount = invoice.amount_paid;
                         token_safety::pay_or_escrow(
                             &env,
                             &invoice.token,
-                            &funder_addr,
-                            refund,
+                            &invoice.payer,
+                            refund_amount,
                             invoice_id,
                             token_safety::PayoutReason::DisputeRefund,
                         )?;
-                    }
-                }
 
-                // Refund payer if a partial payment was made.
-                if invoice.amount_paid > 0 {
-                    let refund_amount = invoice.amount_paid;
-                    token_safety::pay_or_escrow(
-                        &env,
-                        &invoice.token,
-                        &invoice.payer,
-                        refund_amount,
-                        invoice_id,
-                        token_safety::PayoutReason::DisputeRefund,
-                    )?;
-
-                    DisputeUpheldPayerRefundEvent {
-                        invoice_id: invoice_id,
-                        payer: invoice.payer.clone(),
-                        data: DisputeUpheldPayerRefund {
-                            invoice_id,
+                        DisputeUpheldPayerRefundEvent {
+                            invoice_id: invoice_id,
                             payer: invoice.payer.clone(),
-                            amount: refund_amount,
-                        },
+                            data: DisputeUpheldPayerRefund {
+                                invoice_id,
+                                payer: invoice.payer.clone(),
+                                amount: refund_amount,
+                            },
+                        }
+                        .publish(&env);
                     }
-                    .publish(&env);
                 }
-            }
-            2 => {
-                // Rejected: Freelancer is right.
-                // Restore status based on funding level.
-                if invoice.amount_funded == invoice.amount {
-                    invoice.status = InvoiceStatus::Funded;
-                } else if invoice.amount_funded > 0 {
-                    invoice.status = InvoiceStatus::PartiallyFunded;
-                } else {
-                    invoice.status = InvoiceStatus::Pending;
+                2 => {
+                    // Rejected: Freelancer is right.
+                    // Restore status based on funding level.
+                    if invoice.amount_funded == invoice.amount {
+                        invoice.status = InvoiceStatus::Funded;
+                    } else if invoice.amount_funded > 0 {
+                        invoice.status = InvoiceStatus::PartiallyFunded;
+                    } else {
+                        invoice.status = InvoiceStatus::Pending;
+                    }
                 }
+                _ => return Err(ContractError::Unauthorized), // Invalid resolution
             }
-            _ => return Err(ContractError::Unauthorized), // Invalid resolution
-        }
 
-        save_invoice(&env, &invoice);
-        // Issue #1360: lifecycle timestamp — the dispute concluded either way.
-        invoice::record_invoice_resolved(&env, invoice_id, env.ledger().timestamp());
-        crate::nft::sync_nft_state(&env, invoice_id)?;
+            save_invoice(&env, &invoice);
+            // Issue #1360: lifecycle timestamp — the dispute concluded either way.
+            invoice::record_invoice_resolved(&env, invoice_id, env.ledger().timestamp());
+            crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        DisputeResolvedEvent {
-            invoice_id: invoice_id,
-            resolution_hash: resolution_hash.clone(),
-            data: DisputeResolved {
-                invoice_id,
-                resolution_hash,
-                resolution,
-                resolved_at: env.ledger().timestamp(),
-            },
-        }
-        .publish(&env);
+            DisputeResolvedEvent {
+                invoice_id: invoice_id,
+                resolution_hash: resolution_hash.clone(),
+                data: DisputeResolved {
+                    invoice_id,
+                    resolution_hash,
+                    resolution,
+                    resolved_at: env.ledger().timestamp(),
+                },
+            }
+            .publish(&env);
 
-        unlock_reentrancy(&env);
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Auto-resolve a dispute after the timeout has passed.
@@ -5421,6 +5433,17 @@ fn token_client<'a>(env: &'a Env, token: &Address) -> TokenClient<'a> {
     TokenClient::new(env, token)
 }
 
+/// Issue #1437: the invoice party invariant (freelancer ≠ payer), shared by
+/// every path that sets `invoice.freelancer` or `invoice.payer` —
+/// `submit_invoice`, `quote_invoice_submission`, `submit_invoices_batch`
+/// and `transfer_invoice` — so a quote and the contract can never disagree.
+fn validate_parties(freelancer: &Address, payer: &Address) -> Result<(), ContractError> {
+    if freelancer == payer {
+        return Err(ContractError::SelfInvoice);
+    }
+    Ok(())
+}
+
 /// Issue #1160: every fee-setting path (direct admin, governance via
 /// `update_fee_rate` / `update_fee_tiers`, multisig) shares this bound.
 fn validate_fee_rate(rate: u32) -> Result<(), ContractError> {
@@ -5456,8 +5479,15 @@ fn ten_pow(exp: u32) -> i128 {
 }
 
 // ----------------------------------------------------------------
-// XLM PRECISION HANDLING
+// Legacy per-asset volume attribution
 // ----------------------------------------------------------------
+// Issue #1443: these matchers only route `add_volume`'s legacy
+// `TotalVolumeXlm/Usdc/Eurc` counters. They play no part in token precision:
+// amounts are always in the token's native precision, and the governance
+// decimals registry (`get_token_decimals`) is the only precision source. The
+// `Config::*_sac_address` fields they read are legacy, slated for removal in
+// a follow-up storage migration.
+
 /// Check if a token address is the XLM SAC address
 fn is_xlm_token(env: &Env, token: &Address) -> bool {
     if let Some(config) = crate::storage::get_config(env) {
@@ -5467,10 +5497,6 @@ fn is_xlm_token(env: &Env, token: &Address) -> bool {
     }
 }
 
-/// Convert amount from XLM precision (7 decimals) to contract precision
-fn normalize_xlm_amount(amount: i128) -> i128 {
-    amount
-}
 
 /// Check if a token address is the USDC address
 fn is_usdc_token(env: &Env, token: &Address) -> bool {
@@ -5481,10 +5507,6 @@ fn is_usdc_token(env: &Env, token: &Address) -> bool {
     }
 }
 
-/// Convert amount from USDC precision (6 decimals) to contract precision
-fn normalize_usdc_amount(amount: i128) -> i128 {
-    amount
-}
 
 /// Check if a token address is the EURC address
 fn is_eurc_token(env: &Env, token: &Address) -> bool {
@@ -5495,10 +5517,6 @@ fn is_eurc_token(env: &Env, token: &Address) -> bool {
     }
 }
 
-/// Convert amount from EURC precision (6 decimals) to contract precision
-fn normalize_eurc_amount(amount: i128) -> i128 {
-    amount
-}
 
 /// Referral accounting (audited; see docs/referral-audit.md).
 ///
@@ -5851,3 +5869,7 @@ mod tests_invoice_submission_quote;
 mod tests_funder_yield_breakdown;
 // Issue #1354: payer-scoped invoice history
 mod tests_payer_invoice_history;
+// Issue #1438: reentrancy lock is routed through one guarded wrapper
+mod tests_reentrancy_guard;
+// Issue #1439: multisig admin path is audit-logged and rate-limited
+mod tests_multisig_admin_audit;

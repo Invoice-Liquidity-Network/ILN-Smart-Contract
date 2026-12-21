@@ -438,10 +438,10 @@ fn locked_guard_rejects_every_guarded_entry_point_without_side_effects() {
     assert!(!w.lock_held());
 }
 
-/// Error paths in the guarded functions return without calling
-/// `unlock_reentrancy`. That is safe only because Soroban reverts the whole
-/// invocation (including the lock write) on error; prove it so a failed call
-/// can never wedge the protocol.
+/// Error paths in the guarded functions leave the lock free: since Issue
+/// #1438 `with_reentrancy_lock` clears it on `Err`, and Soroban also reverts
+/// the whole invocation (including the lock write) on error. Prove it so a
+/// failed call can never wedge the protocol.
 #[test]
 fn failed_calls_never_leave_the_lock_held() {
     let w = world();

@@ -263,6 +263,10 @@ pub enum DataKey {
     /// Maps a content-commitment digest to the invoice that first committed
     /// it, so the same off-chain evidence cannot be financed more than once.
     EvidenceCommitment(BytesN<32>),
+    /// Issue #1439: multisig provenance (`access::MultisigActionOrigin`) of
+    /// the `AdminActionLog` entry in the same ring-buffer slot. Appended
+    /// last to keep the append-only discriminant order.
+    AdminActionOrigin(u32),
 }
 
 // ----------------------------------------------------------------
@@ -354,6 +358,12 @@ pub const RESOURCE_ENVELOPE: &[(&str, u32)] = &[
     // buffer bounded by `access::ADMIN_ACTION_LOG_CAPACITY` (Issue #645).
     (
         "admin_action_log_entries",
+        crate::access::ADMIN_ACTION_LOG_CAPACITY,
+    ),
+    // Multisig provenance slots — `DataKey::AdminActionOrigin(u32)`, one per
+    // admin-action ring-buffer slot (Issue #1439).
+    (
+        "admin_action_origin_entries",
         crate::access::ADMIN_ACTION_LOG_CAPACITY,
     ),
     // Governance audit-log read fan-out — `access::get_recent_admin_actions`
