@@ -148,6 +148,10 @@ pub enum ProposalAction {
     /// for a given token, for a staged mainnet rollout (0 = uncapped).
     /// Tuple: (token, cap).
     UpdateTokenVolumeCap(Address, i128),
+    /// Issue #1445: update the ILN contract's late-settlement payer-scoring
+    /// rule. Tuple: (grace_period_secs, penalty_points). Bounds are enforced
+    /// by the ILN contract, so an out-of-range proposal fails at execution.
+    UpdateLateSettlementParams(u64, u32),
 }
 
 /// Issue #532: mirrors `invoice_liquidity::oracle_registry::OracleFeedType`.
@@ -1589,6 +1593,14 @@ impl GovContract {
                     let args: Vec<soroban_sdk::Val> =
                         vec![&env, token.into_val(&env), cap.into_val(&env)];
                     Self::invoke_and_check(&env, &iln_contract, "set_token_volume_cap", args)
+                }
+                ProposalAction::UpdateLateSettlementParams(grace_period_secs, penalty_points) => {
+                    let args: Vec<soroban_sdk::Val> = vec![
+                        &env,
+                        grace_period_secs.into_val(&env),
+                        penalty_points.into_val(&env),
+                    ];
+                    Self::invoke_and_check(&env, &iln_contract, "set_late_settlement_params", args)
                 }
             };
 

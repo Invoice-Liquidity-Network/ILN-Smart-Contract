@@ -33,6 +33,25 @@ pub const ECONOMIC_PARAM_COOLDOWN_LEDGERS: u64 = 360;
 /// short-circuiting the score to zero. See invoice.rs for full rationale.
 pub const MAX_REPUTATION_DECAY_PERIODS: u64 = 1000;
 
+// ----------------------------------------------------------------
+// Late Settlement Scoring (Issue #1445)
+// ----------------------------------------------------------------
+
+/// Default grace period after `due_date` during which a full settlement earns
+/// no payer-score change (instead of the on-time +1): 7 days.
+pub const DEFAULT_LATE_GRACE_PERIOD_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Upper bound for the governance-configurable grace period: 90 days.
+pub const MAX_LATE_GRACE_PERIOD_SECS: u64 = 90 * 24 * 60 * 60;
+
+/// Default payer-score penalty for a settlement past the grace period.
+pub const DEFAULT_LATE_PENALTY_POINTS: u32 = 1;
+
+/// Upper bound for the late penalty: the `claim_default` payer penalty (5),
+/// so even an extreme setting never punishes a payer who did settle more
+/// harshly than one who defaulted.
+pub const MAX_LATE_PENALTY_POINTS: u32 = 5;
+
 /// Minimum number of ledgers that must elapse between the first LP joining the
 /// fund queue and `resolve_fund_queue` being callable.  At ~5 s per ledger,
 /// 120 ledgers ≈ 10 minutes, giving other LPs a fair window to join.

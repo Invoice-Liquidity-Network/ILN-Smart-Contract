@@ -87,6 +87,7 @@ contracts and should be kept current going forward.
 | [InvoiceDisputed](#invoicedisputed) | `dispute_invoice` |
 | [DisputeResolved](#disputeresolved) | `resolve_dispute`, `auto_resolve_dispute` |
 | [ReputationUpdated](#reputationupdated) | reputation score/counter changes (`invoice.rs`) |
+| [PayerSettlementScored](#payersettlementscored) | `mark_paid` (full settlement) |
 | [InvoiceNftMinted / InvoiceNftTransferred / InvoiceNftBurned](#invoice-nft-lifecycle) | invoice submit / fund / pay (`nft.rs`) |
 
 ### Full function inventory
@@ -120,7 +121,8 @@ State-changing functions and their event coverage (✅ = emits an event,
 | `transfer_lp_position` | ✅ `LPPositionTransferred` |
 | `cancel_invoice` | ✅ `InvoiceCancelled` (+ `FundQueueRecovered` if queue keys existed) |
 | `expire_invoice` | ✅ `InvoiceExpired` (+ `FundQueueRecovered` if queue keys existed) |
-| `mark_paid` | ✅ `InvoicePartiallyPaid` or `InvoicePaid` (+ `InvoiceNftBurned` on full payment) |
+| `mark_paid` | ✅ `InvoicePartiallyPaid` or `InvoicePaid` (+ `PayerSettlementScored` and `InvoiceNftBurned` on full payment) |
+| `set_late_settlement_params` | ✅ `ParameterUpdated` (`late_grace_period_secs`, `late_penalty_points`) |
 | `claim_yield` | 🔍 pure computation over existing invoice state; no storage write |
 | `claim_default` | ✅ `InvoiceDefaulted` |
 | `appeal_default` | ✅ `DefaultAppealed` |
@@ -460,6 +462,25 @@ Topics: `["paid", invoice_id, payer, lp]`
 | `resolution_hash` | `BytesN<32>` | Hash of resolution details |
 | `resolution` | `u32` | 1 = Upheld (payer), 2 = Rejected (freelancer) |
 | `resolved_at` | `u64` | Timestamp of resolution |
+
+### PayerSettlementScored
+
+Topics: `["payer_settlement_scored", invoice_id, payer]`
+
+Emitted on every full settlement with the payer-score change applied by the
+late-settlement rule (Issue #1445). It is emitted even when the score is
+unchanged (late within the grace period).
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| `invoice_id` | `u64` | Settled invoice |
+| `payer` | `Address` | Payer whose score changed |
+| `paid_on_time` | `bool` | `timestamp <= due_date` |
+| `seconds_late` | `u64` | Seconds past `due_date` (`0` when on time) |
+| `score_delta` | `i32` | `+1` on time, `0` within grace, `-penalty_points` after grace |
+| `old_score` | `u32` | Score before (after lazy decay) |
+| `new_score` | `u32` | Score after (capped 100, floored 0) |
+| `invoices_paid_late` | `u32` | Payer's late-settlement count after this settlement |
 
 ### ReputationUpdated
 

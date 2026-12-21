@@ -669,6 +669,65 @@ pub fn increment_invoices_paid(env: &Env, address: &Address) {
     set_reputation(env, &profile);
 }
 
+// ----------------------------------------------------------------
+// Issue #1445: late-settlement scoring
+// ----------------------------------------------------------------
+
+/// Governance-configurable late-settlement rule.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateSettlementParams {
+    /// Seconds after `due_date` during which settlement scores `0`.
+    pub grace_period_secs: u64,
+    /// Points subtracted (floored at 0) for settlement past the grace period.
+    pub penalty_points: u32,
+}
+
+pub fn get_late_settlement_params(env: &Env) -> LateSettlementParams {
+    env.storage()
+        .instance()
+        .get(&StorageKey::LateSettlementParams)
+        .unwrap_or(LateSettlementParams {
+            grace_period_secs: crate::constants::DEFAULT_LATE_GRACE_PERIOD_SECS,
+            penalty_points: crate::constants::DEFAULT_LATE_PENALTY_POINTS,
+        })
+}
+
+pub fn set_late_settlement_params(env: &Env, params: &LateSettlementParams) {
+    env.storage()
+        .instance()
+        .set(&StorageKey::LateSettlementParams, params);
+}
+
+/// Payer-score change for a full settlement at `paid_at`:
+/// `+1` when `paid_at <= due_date`, `0` within `grace_period_secs` after it,
+/// `-penalty_points` beyond that.
+pub fn settlement_score_delta(paid_at: u64, due_date: u64, params: &LateSettlementParams) -> i32 {
+    if paid_at <= due_date {
+        1
+    } else if paid_at - due_date <= params.grace_period_secs {
+        0
+    } else {
+        -(params.penalty_points as i32)
+    }
+}
+
+pub fn get_invoices_paid_late(env: &Env, address: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&StorageKey::PaidLateCount(address.clone()))
+        .unwrap_or(0)
+}
+
+/// Increment and return the address's late-settlement count.
+pub fn increment_invoices_paid_late(env: &Env, address: &Address) -> u32 {
+    let count = get_invoices_paid_late(env, address).saturating_add(1);
+    env.storage()
+        .persistent()
+        .set(&StorageKey::PaidLateCount(address.clone()), &count);
+    count
+}
+
 pub fn increment_invoices_defaulted(env: &Env, address: &Address) {
     let mut profile = get_reputation(env, address);
     profile.invoices_defaulted = profile.invoices_defaulted.saturating_add(1);

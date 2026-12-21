@@ -107,4 +107,7 @@ pub enum ContractError {
     /// Issue #1440: `recover_fund_queue` was called on an invoice that is
     /// still `Pending` / `PartiallyFunded`, whose queue is live.
     FundQueueStillActive = 60,
+    /// Issue #1445: late-settlement grace period or penalty is outside
+    /// `[0, MAX_LATE_GRACE_PERIOD_SECS]` / `[0, MAX_LATE_PENALTY_POINTS]`.
+    InvalidLateSettlementParams = 61,
 }

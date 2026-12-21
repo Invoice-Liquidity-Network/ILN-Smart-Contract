@@ -473,6 +473,26 @@ pub struct InvoiceExpired {
     pub status: InvoiceStatus,
 }
 
+/// Emitted by `mark_paid` on full settlement with the payer-score change the
+/// late-settlement rule applied (Issue #1445). Emitted even when the score is
+/// unchanged (late within the grace period), so indexers always see why.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayerSettlementScored {
+    pub invoice_id: u64,
+    pub payer: Address,
+    /// `timestamp <= due_date`.
+    pub paid_on_time: bool,
+    /// Seconds past `due_date` at settlement (`0` when on time).
+    pub seconds_late: u64,
+    /// `+1` on time, `0` late within grace, `-penalty` beyond grace.
+    pub score_delta: i32,
+    pub old_score: u32,
+    pub new_score: u32,
+    /// Payer's late-settlement count after this settlement.
+    pub invoices_paid_late: u32,
+}
+
 /// Emitted when an address's reputation score or counters are updated (Issue #32).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]

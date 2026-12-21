@@ -70,6 +70,7 @@ All on-chain actions are defined by the `ProposalAction` enum.
 | `RemoveToken(Address)` | `remove_token` | Delist an existing payment token |
 | `RegisterOracle(OracleFeedType, Address)` | `register_oracle` | Register (or update) the default oracle for a feed type |
 | `RemoveOracle(OracleFeedType)` | `remove_oracle` | Remove the default oracle for a feed type |
+| `UpdateLateSettlementParams(u64, u32)` | `set_late_settlement_params` | Late-settlement payer-scoring rule: `(grace_period_secs ≤ 90 days, penalty_points ≤ 5)`. Out-of-range values fail at execution (Issue #1445, see [reputation.md](reputation.md#event-1b-invoice-paid-late--issue-1445)) |
 
 > **Before proposing a `RegisterOracle` action:** see
 > [Oracle Provider Vetting](oracle-provider-vetting.md) for the disclosure

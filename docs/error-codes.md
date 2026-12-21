@@ -49,6 +49,8 @@ Source of truth: [`contracts/invoice_liquidity/src/errors.rs`](../contracts/invo
 | 36 | `InvoiceNftNotFound` | No NFT exists for the requested invoice. | Querying or transferring an NFT that was never minted (or was burned). | Verify the invoice was funded and the NFT was minted before querying. |
 | 37 | `InvoiceNftNotOwned` | The caller is not the current owner of this NFT. | A non-owner attempted to transfer or burn an NFT. | Verify ownership via `invoice_nft_owner` before attempting transfer or burn. |
 | 38 | `AmountTooSmall` | The invoice amount is below the configurable minimum threshold. | The submitted invoice amount is too low to be economically viable. | Increase the invoice amount to meet the minimum required by the contract configuration. |
+| 60 | `FundQueueStillActive` | `recover_fund_queue` was called on an invoice whose queue is still live. | The invoice is `Pending` or `PartiallyFunded` (Issue #1440). | Only call `recover_fund_queue` on invoices that can no longer be funded. |
+| 61 | `InvalidLateSettlementParams` | Late-settlement grace period or penalty is out of bounds. | `grace_period_secs > 90 days` or `penalty_points > 5` (Issue #1445). | Use values within the documented bounds (see `docs/reputation.md`, Parameter 7). |
 
 ---
 
@@ -72,6 +74,9 @@ Source of truth: [`contracts/insurance_pool/src/lib.rs`](../contracts/insurance_
 | 12 | `EvidenceRequired` | A claim gated by the review window was attempted before on-chain evidence was submitted. | `ReviewWindowSeconds > 0` and `submit_claim_evidence` was never called for the invoice (Issue #828). | Submit evidence via `submit_claim_evidence` before claiming, or disable the review gate. |
 | 13 | `ReviewWindowNotElapsed` | A claim gated by the review window was attempted before the window elapsed. | Evidence was submitted but `env.ledger().timestamp()` is still within `submitted_at + ReviewWindowSeconds` (Issue #828). | Retry the claim after the review window elapses. |
 | 14 | `InvalidBackstopAmount` | A backstop top-up was requested with a non-positive amount. | `top_up_backstop` called with `amount <= 0` (Issue #827). | Pass a positive stroop amount. |
+| 15 | `InvalidReputationSource` | The reputation source does not answer `lp_score(Address) -> u32`. | `set_lp_reputation_source` pointed at `reputation_bonus`, a non-contract, or a contract with a different signature (ADR-015). | Point it at the `invoice_liquidity` deployment. |
+| 16 | `ReputationLookupFailed` | The configured reputation source could not be read for this LP. | The source contract fails or was upgraded incompatibly. Premiums are priced with no discount. | Check the source contract; reconfigure with `set_lp_reputation_source`. |
+| 17 | `ReputationSourceNotSet` | No LP reputation source is configured. | `set_lp_reputation_source` was never called. Premiums carry no discount. | Configure the source if discounts are intended. |
 
 ---
 

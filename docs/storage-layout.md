@@ -51,6 +51,7 @@ parameterized by a unique id/address, no collisions occur.
 | `DistributionContract` | `Address` | External distribution contract address |
 | `Paused` | `bool` | Emergency pause flag |
 | `MinPayerReputation` | `u32` | Minimum payer reputation required to fund an invoice (Issue #28) |
+| `LateSettlementParams` | `LateSettlementParams` | Late-settlement grace period and penalty (Issue #1445); unset = defaults |
 | `NextInvoiceId` | `u64` | Auto-incrementing invoice id counter |
 
 ### Persistent Storage
@@ -71,6 +72,7 @@ parameterized by a unique id/address, no collisions occur.
 | `FundQueue(u64)` | `Vec<LpFundRequest>` | LPs waiting to fund an invoice |
 | `QueueResolution(u64)` | `Address` | Selected LP from a funding queue |
 | `FundQueueOpenedAt(u64)` | `u32` | Ledger sequence of the first queue join (MEV maturity delay) |
+| `PaidLateCount(Address)` | `u32` | Invoices the address settled after `due_date` (Issue #1445; kept outside `ReputationProfile`) |
 | `TotalInvoices` | `u64` | Global protocol stat |
 | `TotalFunded` | `u64` | Global protocol stat |
 | `TotalPaid` | `u64` | Global protocol stat |

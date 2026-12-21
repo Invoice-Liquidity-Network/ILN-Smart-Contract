@@ -52,6 +52,13 @@ pub enum DataKey {
     /// Issue #645: monotonically increasing sequence number of the next
     /// admin action log entry.
     AdminActionCount,
+    /// Issue #1445: governance-configured late-settlement scoring parameters
+    /// (`LateSettlementParams`, instance storage). Unset = defaults.
+    LateSettlementParams,
+    /// Issue #1445: number of invoices an address settled after `due_date`.
+    /// Kept outside `ReputationProfile` so persisted profiles keep their
+    /// layout.
+    PaidLateCount(Address),
 
     // Stats (Persistent)
     TotalInvoices,
