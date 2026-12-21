@@ -88,4 +88,20 @@ pub enum ContractError {
     /// Issue #817: requested TWAP window is outside the governance-bounded
     /// `[MIN_TWAP_WINDOW_LEDGERS, MAX_TWAP_WINDOW_LEDGERS]` range.
     InvalidTwapWindow = 46,
+    // Multisig admin (ADR-008, Issues #124/#640/#641). These variants are
+    // referenced by `multisig.rs` and are appended here so existing codes
+    // keep their values.
+    NotAuthorizedSigner = 47,
+    ProposalNotFound = 48,
+    AlreadySigned = 49,
+    ProposalExpired = 50,
+    ThresholdNotReached = 51,
+    ProposalAlreadyExecuted = 52,
+    InvalidMultisigConfig = 53,
+    MultisigAlreadyConfigured = 54,
+    MultisigNotConfigured = 55,
+    DuplicateProposal = 56,
+    RotationAlreadyPending = 57,
+    RotationNotFound = 58,
+    RotationTimelockNotExpired = 59,
 }

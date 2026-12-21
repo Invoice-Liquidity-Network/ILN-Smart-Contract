@@ -12,7 +12,7 @@ use crate::test::setup;
 use reputation_bonus::{
     config::Config as RepBonusConfig, ReputationBonusContract, ReputationBonusContractClient,
 };
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, Ledger as _};
 
 const INVOICE_AMOUNT: i128 = 1_000_000_000;
 const DISCOUNT_RATE: u32 = 300;
@@ -185,14 +185,14 @@ fn test_payer_score_reads_only_from_iln() {
     let now = t.env.ledger().timestamp();
     let due_date = now + DUE_DATE_OFFSET;
     for i in 0..10 {
-        let inv_id = bonus.submit_invoice(
+        let inv = bonus.submit_invoice(
             &t.freelancer,
             &address,
             &INVOICE_AMOUNT,
             &due_date,
             &DISCOUNT_RATE,
         );
-        bonus.mark_paid(&inv_id);
+        bonus.mark_paid(&inv.id);
     }
 
     // bonus reputation should be 100 (10/10 paid)
@@ -257,7 +257,7 @@ fn test_iln_default_does_not_affect_bonus() {
     ledger_info.timestamp = now + DUE_DATE_OFFSET + 1;
     t.env.ledger().set(ledger_info);
 
-    t.contract.claim_default(&iln_id);
+    t.contract.claim_default(&t.funder, &iln_id);
 
     // bonus module must be untouched by ILN default
     let bonus_after = bonus.get_reputation(&address);
