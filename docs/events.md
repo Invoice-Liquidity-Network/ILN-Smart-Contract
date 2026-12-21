@@ -168,9 +168,10 @@ State-changing functions and their event coverage (✅ = emits an event,
 | `fund_invoice` | ✅ `InvoiceFunded` (+ `InvoiceExpired` if expiry detected, + `InvoiceNftTransferred`) |
 | `transfer_invoice` | ✅ `InvoiceTransferred` |
 | `transfer_lp_position` | ✅ `LPPositionTransferred` |
-| `cancel_invoice` | ✅ `InvoiceCancelled` |
-| `expire_invoice` | ✅ `InvoiceExpired` |
-| `mark_paid` | ✅ `InvoicePartiallyPaid` or `InvoicePaid` (+ `InvoiceNftBurned` on full payment) |
+| `cancel_invoice` | ✅ `InvoiceCancelled` (+ `FundQueueRecovered` if queue keys existed) |
+| `expire_invoice` | ✅ `InvoiceExpired` (+ `FundQueueRecovered` if queue keys existed) |
+| `mark_paid` | ✅ `InvoicePartiallyPaid` or `InvoicePaid` (+ `PayerSettlementScored` and `InvoiceNftBurned` on full payment) |
+| `set_late_settlement_params` | ✅ `ParameterUpdated` (`late_grace_period_secs`, `late_penalty_points`) |
 | `claim_yield` | 🔍 pure computation over existing invoice state; no storage write |
 | `claim_default` | ✅ `InvoiceDefaulted` |
 | `appeal_default` | ✅ `DefaultAppealed` |
@@ -358,8 +359,37 @@ Topics: `["funded", invoice_id, funder]`
 | `discount_rate` | `u32` | Applied discount rate |
 | `funded_at` | `Option<u64>` | Ledger timestamp when fully funded |
 | `status` | `InvoiceStatus` | Current status |
-| `effective_yield_bps` | `u32` | Effective annualized yield in bps |
+| `effective_yield_bps` | `u32` | Simple annualized return (APR) on the LP's cost, in bps. See the formula below |
 | `timestamp` | `u64` | Ledger timestamp of this funding event |
+
+**`effective_yield_bps` formula (Issue #1441).** This is a simple (non-compounding)
+APR on what the LP pays (`amount − discount`) to receive `amount` at the due
+date. It uses a 365-day year and the exact seconds remaining:
+
+```text
+seconds_to_due = max(due_date − timestamp, 0)
+effective_yield_bps = floor( discount_rate × 10_000 × 31_536_000
+                             / ((10_000 − discount_rate) × seconds_to_due) )
+```
+
+The value is computed in `i128` with checked math (`rate_logic::annualized_yield_bps`).
+Special cases:
+
+| Case | Value |
+| ---- | ----- |
+| `discount_rate == 0` | `0` |
+| `seconds_to_due == 0` (funded on/after the due date) | `u32::MAX` (unbounded) |
+| `discount_rate >= 10_000` | `u32::MAX` |
+| result exceeds `u32::MAX` (e.g. a few seconds to due) | `u32::MAX` |
+
+Example: a 300 bps discount with 30 days to due gives `3762` (≈37.6% APR).
+
+> **Indexer / analytics note:** events emitted before this change used
+> `discount_rate × whole_days_to_due / 365`, which is **not** annualized. For
+> the example above it reported `24`, and it reported `0` for anything due in
+> under 24h. Treat `effective_yield_bps` values from contract versions before
+> the Issue #1441 upgrade as non-annualized. Recompute them from
+> `discount_rate`, `due_date` and `timestamp` with the formula above if needed.
 
 ### InvoiceTransferred
 
@@ -473,6 +503,25 @@ Topics: `["paid", invoice_id, payer, lp]`
 | `resolution_hash` | `BytesN<32>` | Hash of resolution details |
 | `resolution` | `u32` | 1 = Upheld (payer), 2 = Rejected (freelancer) |
 | `resolved_at` | `u64` | Timestamp of resolution |
+
+### PayerSettlementScored
+
+Topics: `["payer_settlement_scored", invoice_id, payer]`
+
+Emitted on every full settlement with the payer-score change applied by the
+late-settlement rule (Issue #1445). It is emitted even when the score is
+unchanged (late within the grace period).
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| `invoice_id` | `u64` | Settled invoice |
+| `payer` | `Address` | Payer whose score changed |
+| `paid_on_time` | `bool` | `timestamp <= due_date` |
+| `seconds_late` | `u64` | Seconds past `due_date` (`0` when on time) |
+| `score_delta` | `i32` | `+1` on time, `0` within grace, `-penalty_points` after grace |
+| `old_score` | `u32` | Score before (after lazy decay) |
+| `new_score` | `u32` | Score after (capped 100, floored 0) |
+| `invoices_paid_late` | `u32` | Payer's late-settlement count after this settlement |
 
 ### ReputationUpdated
 

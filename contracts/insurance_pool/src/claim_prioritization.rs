@@ -127,14 +127,16 @@ fn calculate_risk_weighted(
 /// ## Invariant P2 Enforcement
 /// Total allocated across all claims never exceeds pool_balance.
 ///
-/// Host-side only (uses `std::vec::Vec`); the contract itself pays claims one
-/// at a time through `calculate_payout`.
+/// Uses a heap-allocated `std::vec::Vec`, which is unavailable in the `no_std`
+/// contract build, so this off-chain reference model is compiled for tests only.
 #[cfg(test)]
 pub fn allocate_payouts(
     claims: &[PendingClaim],
     strategy: PayoutStrategy,
     pool_balance: i128,
-) -> Result<Vec<(Address, i128)>, ClaimPrioritizationError> {
+) -> Result<std::vec::Vec<(Address, i128)>, ClaimPrioritizationError> {
+    use std::{vec, vec::Vec};
+
     if pool_balance < 0 {
         return Err(ClaimPrioritizationError::InvalidPoolBalance);
     }

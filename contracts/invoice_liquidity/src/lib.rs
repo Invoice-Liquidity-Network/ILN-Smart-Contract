@@ -59,77 +59,15 @@ use soroban_sdk::{
 
 use crate::storage::{get_admin, get_fee_recipient, set_fee_recipient as store_fee_recipient};
 use events::{
-    AdminChanged,
-    AdminChangedEvent,
-    AppealResolved,
-    AppealResolvedEvent,
-    ContractInitialized,
-    ContractInitializedEvent,
-    ContractPaused,
-    ContractPausedEvent,
-    ContractUnpaused,
-    ContractUnpausedEvent,
-    ContractUpgraded,
-    ContractUpgradedEvent,
-    DefaultAppealed,
-    DefaultAppealedEvent,
-    DisputeResolved,
-    DisputeResolvedEvent,
-    DisputeUpheldPayerRefund,
-    DisputeUpheldPayerRefundEvent,
-    DistributionContractUpdated,
-    DistributionContractUpdatedEvent,
-    FeeRecipientChanged,
-    FundQueueRecovered,
-    FundQueueResolutionAttempted,
-    FundQueueResolved,
-    FundQueueResolvedEvent,
-    FundQueueTieBroken,
+    AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
+    ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
+    DistributionContractUpdated, FundQueueRecovered, FundQueueResolutionAttempted, FundQueueResolved,
     FundRequested,
-    FundRequestedEvent,
-    InsuranceClaimAttempted,
-    InsuranceClaimAttemptedEvent,
-    InvoiceCancelled,
-    InvoiceCancelledEvent,
-    InvoiceDefaulted,
-    InvoiceDefaultedEvent,
-    InvoiceDisputed,
-    InvoiceDisputedEvent,
-    InvoiceExpired,
-    InvoiceExpiredEvent,
-    InvoiceFunded,
-    InvoiceFundedEvent,
-    InvoicePaid,
-    InvoicePaidEvent,
-    InvoicePartiallyPaid,
-    InvoicePartiallyPaidEvent,
-    InvoiceSubmitted,
-    InvoiceSubmittedEvent,
-    InvoiceTokenChanged,
-    InvoiceTokenChangedEvent,
-    InvoiceTransferred,
-    InvoiceTransferredEvent,
-    InvoiceUpdated,
-    InvoiceUpdatedEvent,
-    LPPositionTransferred,
-    LPPositionTransferredEvent,
-    ParameterUpdated,
-    ParameterUpdatedEvent,
-    PriceOracleUpdated,
-    PriceOracleUpdatedEvent,
-    QueueResolutionAttemptedEvent,
-    RollbackRehearsalCompleted,
-    SignerRotationCancelled,
-    SignerRotationCancelledEvent,
-    SignerRotationFinalized,
-    SignerRotationFinalizedEvent,
-    SignerRotationScheduled,
-    SignerRotationScheduledEvent,
-    TokenAdded,
-    TokenAddedEvent,
-    TokenDecimalsCorrected,
-    TokenRemoved,
-    TokenRemovedEvent,
+    InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
+    InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
+    InvoiceTransferred, InvoiceUpdated, LPPositionTransferred, ParameterUpdated,
+    PayerSettlementScored, PriceOracleUpdated, SignerRotationCancelled, SignerRotationFinalized,
+    SignerRotationScheduled, TokenAdded, TokenRemoved,
 };
 use invoice::get_last_pause_timestamp;
 use invoice::{
@@ -3493,9 +3431,10 @@ data: FundQueueRecovered {
             0
         };
 
-        let days_to_due = seconds_to_due / (24 * 60 * 60);
-
-        let effective_yield_bps = ((invoice.discount_rate as u64 * days_to_due) / 365) as u32;
+        // Issue #1441: simple APR on the LP's cost over the exact seconds
+        // remaining (u32::MAX when funded on/after the due date).
+        let effective_yield_bps =
+            rate_logic::annualized_yield_bps(invoice.discount_rate, seconds_to_due);
 
         InvoiceFundedEvent {
             invoice_id: invoice.id,
@@ -4041,12 +3980,50 @@ data: FundQueueRecovered {
         // Increment total paid counter
         increment_total_paid(&env);
 
-        let paid_on_time = env.ledger().timestamp() <= u64::from(invoice.due_date);
+        let paid_at = env.ledger().timestamp();
+        let due_date = u64::from(invoice.due_date);
+        let paid_on_time = paid_at <= due_date;
         notify_distribution_settlement(&env, &invoice.freelancer, &invoice.payer, paid_on_time);
 
-        // --- Update payer reputation ---
+        // --- Update payer reputation (Issue #1445) ---
+        // On time +1, late within the grace period +0, later -penalty
+        // (floored at 0). get_payer_score applies any pending lazy decay
+        // first, and set_payer_score resets the decay clock, as every
+        // settlement is activity (ADR-004).
+        let score_delta = invoice::settlement_score_delta(
+            paid_at,
+            due_date,
+            &invoice::get_late_settlement_params(&env),
+        );
         let current_score = get_payer_score(&env, &invoice.payer);
-        set_payer_score(&env, &invoice.payer, current_score.saturating_add(1));
+        let new_score = if score_delta >= 0 {
+            current_score.saturating_add(score_delta.unsigned_abs())
+        } else {
+            current_score.saturating_sub(score_delta.unsigned_abs())
+        };
+        set_payer_score(&env, &invoice.payer, new_score);
+        let invoices_paid_late = if paid_on_time {
+            invoice::get_invoices_paid_late(&env, &invoice.payer)
+        } else {
+            invoice::increment_invoices_paid_late(&env, &invoice.payer)
+        };
+        env.events().publish(
+            (
+                Symbol::new(&env, "payer_settlement_scored"),
+                invoice.id,
+                invoice.payer.clone(),
+            ),
+            PayerSettlementScored {
+                invoice_id: invoice.id,
+                payer: invoice.payer.clone(),
+                paid_on_time,
+                seconds_late: paid_at.saturating_sub(due_date),
+                score_delta,
+                old_score: current_score,
+                new_score: get_payer_score(&env, &invoice.payer),
+                invoices_paid_late,
+            },
+        );
 
         // Increment detailed reputation invoices_paid count for both payer and freelancer
         increment_invoices_paid(&env, &invoice.payer);
@@ -4943,6 +4920,83 @@ pub fn get_config(env: Env) -> Result<Config, ContractError> {
     }
 
     // ----------------------------------------------------------------
+    // Late-settlement scoring (Issue #1445)
+    // ----------------------------------------------------------------
+    /// Number of invoices `address` settled after their due date.
+    /// Access: Anyone
+    pub fn invoices_paid_late(env: Env, address: Address) -> u32 {
+        invoice::get_invoices_paid_late(&env, &address)
+    }
+
+    /// Current late-settlement scoring rule.
+    /// Access: Anyone
+    pub fn get_late_settlement_params(env: Env) -> LateSettlementParams {
+        invoice::get_late_settlement_params(&env)
+    }
+
+    /// Set the late-settlement grace period (seconds after `due_date` that
+    /// score `0` instead of `+1`) and the penalty for settling after it.
+    /// Bounds: `grace_period_secs <= MAX_LATE_GRACE_PERIOD_SECS`,
+    /// `penalty_points <= MAX_LATE_PENALTY_POINTS`.
+    /// Access: Admin only (governance via `UpdateLateSettlementParams`)
+    pub fn set_late_settlement_params(
+        env: Env,
+        grace_period_secs: u64,
+        penalty_points: u32,
+    ) -> Result<(), ContractError> {
+        require_admin(&env)?;
+        if grace_period_secs > crate::constants::MAX_LATE_GRACE_PERIOD_SECS
+            || penalty_points > crate::constants::MAX_LATE_PENALTY_POINTS
+        {
+            return Err(ContractError::InvalidLateSettlementParams);
+        }
+        check_rate_limit(
+            &env,
+            "set_late_settlement_params",
+            ECONOMIC_PARAM_COOLDOWN_LEDGERS,
+        )?;
+        record_admin_action(&env, "set_late_settlement_params");
+        let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        let old = invoice::get_late_settlement_params(&env);
+        invoice::set_late_settlement_params(
+            &env,
+            &LateSettlementParams {
+                grace_period_secs,
+                penalty_points,
+            },
+        );
+
+        for (name, old_value, new_value) in [
+            (
+                "late_grace_period_secs",
+                i128::from(old.grace_period_secs),
+                i128::from(grace_period_secs),
+            ),
+            (
+                "late_penalty_points",
+                i128::from(old.penalty_points),
+                i128::from(penalty_points),
+            ),
+        ] {
+            let pn = Symbol::new(&env, name);
+            env.events().publish(
+                (
+                    Symbol::new(&env, "parameter_updated"),
+                    pn.clone(),
+                    updated_by.clone(),
+                ),
+                ParameterUpdated {
+                    param_name: pn,
+                    old_value,
+                    new_value,
+                    updated_by: updated_by.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------
     // min_payer_reputation config (Issue #28)
     // ----------------------------------------------------------------
     /// Current minimum payer reputation required to fund an invoice (0 = off).
@@ -5344,6 +5398,24 @@ impl InvoiceLiquidityContract {
 // ----------------------------------------------------------------
 // TOKEN HELPERS
 // ----------------------------------------------------------------
+
+/// Clear all fund-queue keys for `invoice_id` and, if any existed, emit
+/// `FundQueueRecovered` so indexers drop the invoice from queue views.
+/// Returns whether anything was removed (Issue #1440).
+fn purge_fund_queue(env: &Env, invoice_id: u64, status: &InvoiceStatus) -> bool {
+    let (entries_removed, cleared) = clear_fund_queue_state(env, invoice_id);
+    if cleared {
+        env.events().publish(
+            (Symbol::new(env, "fund_queue_recovered"), invoice_id),
+            FundQueueRecovered {
+                invoice_id,
+                status: status.clone(),
+                entries_removed,
+            },
+        );
+    }
+    cleared
+}
 
 fn token_client<'a>(env: &'a Env, token: &Address) -> TokenClient<'a> {
     TokenClient::new(env, token)

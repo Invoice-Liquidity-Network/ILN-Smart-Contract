@@ -66,6 +66,16 @@ pub enum DataKey {
     /// enum fail to compile (E0428); removing it restores the append-only
     /// discriminant order used by the deployed layout.
     AdminActionLog(u32),
+    /// Issue #645: monotonically increasing sequence number of the next
+    /// admin action log entry.
+    AdminActionCount,
+    /// Issue #1445: governance-configured late-settlement scoring parameters
+    /// (`LateSettlementParams`, instance storage). Unset = defaults.
+    LateSettlementParams,
+    /// Issue #1445: number of invoices an address settled after `due_date`.
+    /// Kept outside `ReputationProfile` so persisted profiles keep their
+    /// layout.
+    PaidLateCount(Address),
 
     // Stats (Persistent)
     TotalInvoices,
@@ -1007,6 +1017,40 @@ pub fn get_fund_queue_opened_at(env: &Env, invoice_id: u64) -> Option<u32> {
         extend_fund_queue_ttl(env, invoice_id);
     }
     opened_at
+}
+
+/// Remove every piece of fund-queue state held for `invoice_id`:
+/// `FundQueue`, `QueueResolution` and `FundQueueOpenedAt`.
+///
+/// This is the single implementation used by every terminal transition that
+/// makes the queue meaningless (`cancel_invoice`, `expire_invoice`) and by
+/// `recover_fund_queue` for invoices that reached a terminal state before
+/// inline cleanup existed (Issue #1440). Keys that are absent are skipped, so
+/// the call is idempotent.
+///
+/// Returns the number of queued LP requests that were removed and whether any
+/// queue key was present at all.
+pub fn clear_fund_queue_state(env: &Env, invoice_id: u64) -> (u32, bool) {
+    let storage = env.storage().persistent();
+    let keys = [
+        DataKey::FundQueue(invoice_id),
+        DataKey::QueueResolution(invoice_id),
+        DataKey::FundQueueOpenedAt(invoice_id),
+    ];
+
+    let entries_removed = storage
+        .get::<DataKey, soroban_sdk::Vec<LpFundRequest>>(&keys[0])
+        .map(|queue| queue.len())
+        .unwrap_or(0);
+
+    let mut any_present = false;
+    for key in keys.iter() {
+        if storage.has(key) {
+            storage.remove(key);
+            any_present = true;
+        }
+    }
+    (entries_removed, any_present)
 }
 
 // ----------------------------------------------------------------

@@ -17,6 +17,22 @@ These values are baseline metrics for core contract execution: CPU instructions 
 | resolve_fund_queue_max_depth    |           582140 |          28120 |
 | extension_cost_at_maximum_depth |           321850 |          16420 |
 
+#### `cancel_invoice` / `expire_invoice` queue-cleanup envelope (Issue #1440)
+
+`cancel_invoice` and `expire_invoice` now remove an invoice's fund-queue keys
+(`FundQueue`, `QueueResolution`, `FundQueueOpenedAt`) inline. Measured by
+`tests_fund_queue_cleanup::benchmark_cancel_invoice_with_and_without_queue`:
+
+| Scenario                           | CPU Instructions | Memory (bytes) |
+| ---------------------------------- | ---------------- | -------------- |
+| cancel_invoice (no queue state)    |           364690 |         136998 |
+| cancel_invoice (2 LPs, resolved)   |           418547 |         144919 |
+
+Cleanup adds ~15% CPU / ~6% memory, and only when queue state exists (an
+absent key costs one `has` read). The test asserts the documented envelope:
+**queue cleanup must cost at most +50% CPU and memory over a plain cancel**.
+`expire_invoice` uses the same helper and has the same incremental cost.
+
 ### `contracts/iln_governance`
 
 | Function        | CPU Instructions | Memory (bytes) |

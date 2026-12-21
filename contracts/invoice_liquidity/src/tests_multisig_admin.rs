@@ -265,10 +265,7 @@ mod tests {
 
         // Try to execute again
         let result = t.contract.try_execute_proposal(&t.admin1, &proposal_id);
-        assert_eq!(
-            result.unwrap_err().unwrap(),
-            ContractError::ProposalAlreadyExecuted
-        );
+        assert_eq!(result.unwrap_err(), Ok(ContractError::ProposalAlreadyExecuted));
     }
 
     // ────────────────────────────────────────────────────────────

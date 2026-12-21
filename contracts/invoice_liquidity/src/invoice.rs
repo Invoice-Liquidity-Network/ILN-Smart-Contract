@@ -1225,6 +1225,65 @@ pub fn increment_invoices_paid(env: &Env, address: &Address) {
     set_reputation(env, &profile);
 }
 
+// ----------------------------------------------------------------
+// Issue #1445: late-settlement scoring
+// ----------------------------------------------------------------
+
+/// Governance-configurable late-settlement rule.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateSettlementParams {
+    /// Seconds after `due_date` during which settlement scores `0`.
+    pub grace_period_secs: u64,
+    /// Points subtracted (floored at 0) for settlement past the grace period.
+    pub penalty_points: u32,
+}
+
+pub fn get_late_settlement_params(env: &Env) -> LateSettlementParams {
+    env.storage()
+        .instance()
+        .get(&StorageKey::LateSettlementParams)
+        .unwrap_or(LateSettlementParams {
+            grace_period_secs: crate::constants::DEFAULT_LATE_GRACE_PERIOD_SECS,
+            penalty_points: crate::constants::DEFAULT_LATE_PENALTY_POINTS,
+        })
+}
+
+pub fn set_late_settlement_params(env: &Env, params: &LateSettlementParams) {
+    env.storage()
+        .instance()
+        .set(&StorageKey::LateSettlementParams, params);
+}
+
+/// Payer-score change for a full settlement at `paid_at`:
+/// `+1` when `paid_at <= due_date`, `0` within `grace_period_secs` after it,
+/// `-penalty_points` beyond that.
+pub fn settlement_score_delta(paid_at: u64, due_date: u64, params: &LateSettlementParams) -> i32 {
+    if paid_at <= due_date {
+        1
+    } else if paid_at - due_date <= params.grace_period_secs {
+        0
+    } else {
+        -(params.penalty_points as i32)
+    }
+}
+
+pub fn get_invoices_paid_late(env: &Env, address: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&StorageKey::PaidLateCount(address.clone()))
+        .unwrap_or(0)
+}
+
+/// Increment and return the address's late-settlement count.
+pub fn increment_invoices_paid_late(env: &Env, address: &Address) -> u32 {
+    let count = get_invoices_paid_late(env, address).saturating_add(1);
+    env.storage()
+        .persistent()
+        .set(&StorageKey::PaidLateCount(address.clone()), &count);
+    count
+}
+
 pub fn increment_invoices_defaulted(env: &Env, address: &Address) {
     let mut profile = get_reputation(env, address);
     profile.invoices_defaulted = profile.invoices_defaulted.saturating_add(1);
@@ -1483,153 +1542,13 @@ pub fn set_lp_score(env: &Env, lp: &Address, score: u32) {
     }
 }
 
-/// Return all queued LP requests for an invoice.
-///
-/// Issues #1009 / #1010: the queue helpers live in `storage.rs`, where reads
-/// and writes extend the TTL of the queue, its opened-at marker and the
-/// resolution record together. These wrappers delegate so there is a single
-/// implementation.
-pub fn get_fund_queue(env: &Env, invoice_id: u64) -> soroban_sdk::Vec<LpFundRequest> {
-    crate::storage::get_fund_queue(env, invoice_id)
-}
-
-/// Persist the queue and extend its TTL (Issue #1025, #1091)
-pub fn save_fund_queue(env: &Env, invoice_id: u64, queue: &soroban_sdk::Vec<LpFundRequest>) {
-    crate::storage::save_fund_queue(env, invoice_id, queue)
-}
-
-/// Return the resolved (approved) funder for an invoice, if any
-pub fn get_queue_resolution(env: &Env, invoice_id: u64) -> Option<Address> {
-    crate::storage::get_queue_resolution(env, invoice_id)
-}
-
-/// Store the approved funder chosen by the priority queue and extend its TTL (Issue #1025, #1091)
-pub fn save_queue_resolution(env: &Env, invoice_id: u64, approved_lp: &Address) {
-    env.storage()
-        .persistent()
-        .set(&StorageKey::QueueResolution(invoice_id), approved_lp);
-    env.storage()
-        .persistent()
-        .set(&StorageKey::QueueResolvedAt(invoice_id), &env.ledger().sequence());
-}
-
-/// Ledger sequence at which the queue winner was locked in, if resolved.
-pub fn get_queue_resolved_at(env: &Env, invoice_id: u64) -> Option<u32> {
-    env.storage()
-        .persistent()
-        .get(&StorageKey::QueueResolvedAt(invoice_id))
-}
-
-/// Remove every queue-related entry for `invoice_id`. Idempotent.
-pub fn clear_fund_queue_state(env: &Env, invoice_id: u64) {
-    let p = env.storage().persistent();
-    p.remove(&StorageKey::FundQueue(invoice_id));
-    p.remove(&StorageKey::QueueResolution(invoice_id));
-    p.remove(&StorageKey::QueueResolvedAt(invoice_id));
-    p.remove(&StorageKey::FundQueueOpenedAt(invoice_id));
-}
-
-/// Reopen the queue after evicting a stalled winner: drop the resolution and
-/// restart the maturity window for the remaining LPs (or clear it if empty).
-pub fn reopen_fund_queue(env: &Env, invoice_id: u64, remaining: &soroban_sdk::Vec<LpFundRequest>) {
-    let p = env.storage().persistent();
-    p.remove(&StorageKey::QueueResolution(invoice_id));
-    p.remove(&StorageKey::QueueResolvedAt(invoice_id));
-    if remaining.is_empty() {
-        p.remove(&StorageKey::FundQueue(invoice_id));
-        p.remove(&StorageKey::FundQueueOpenedAt(invoice_id));
-    } else {
-        p.set(&StorageKey::FundQueue(invoice_id), remaining);
-        p.set(&StorageKey::FundQueueOpenedAt(invoice_id), &env.ledger().sequence());
-    }
-}
-
-/// Record the ledger sequence when the first LP joined the fund queue.
-/// Called once when the queue transitions from empty to non-empty.
-/// Subsequent joins do not overwrite this value. Extends TTL (Issue #1025, #1091).
-pub fn try_set_fund_queue_opened_at(env: &Env, invoice_id: u64) {
-    crate::storage::try_set_fund_queue_opened_at(env, invoice_id)
-}
-
-/// Return the ledger sequence when the fund queue for `invoice_id` was first
-/// opened (i.e. when the first LP joined), or `None` if the queue is still
-/// empty.
-pub fn get_fund_queue_opened_at(env: &Env, invoice_id: u64) -> Option<u32> {
-    crate::storage::get_fund_queue_opened_at(env, invoice_id)
-}
-
-/// Issue #1015: per-key TTL headroom for the fund-queue records that gate
-/// `resolve_fund_queue`'s MEV-mitigation delay (Issue #MEV-1), the
-/// fail-closed archived-state check (Issue #1013), and the pre-upgrade TTL
-/// guard (Issue #1082, `TTL_MIN_LEDGERS_BEFORE_UPGRADE`).
-///
-/// `margin` is `remaining_ttl - TTL_MIN_LEDGERS_BEFORE_UPGRADE`: positive
-/// means the key has at least that much headroom above the threshold the
-/// upgrade guard enforces; zero or negative means it has already drifted
-/// into the zone an upgrade would reject (and, for `FundQueueOpenedAt`
-/// specifically, the zone where an untouched key risks the archived-state
-/// failure). `None` fields mean the corresponding key does not currently
-/// exist (never written, or already evicted).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct FundQueueTtlMargins {
-    pub fund_queue_ttl: Option<u32>,
-    pub fund_queue_margin: Option<i64>,
-    pub fund_queue_opened_at_ttl: Option<u32>,
-    pub fund_queue_opened_at_margin: Option<i64>,
-    pub queue_resolution_ttl: Option<u32>,
-    pub queue_resolution_margin: Option<i64>,
-}
-
-/// Issue #1015: measure the live TTL (and margin above
-/// `TTL_MIN_LEDGERS_BEFORE_UPGRADE`) for each fund-queue-related persistent
-/// key of `invoice_id`, so operators can monitor queue health and catch TTL
-/// drift before it causes an upgrade rejection (Issue #1082) or a
-/// `QueueStateArchived` failure (Issue #1013), rather than finding out only
-/// when one of those checks actually fires.
-///
-/// Contracts cannot read a TTL on-chain (the SDK exposes `get_ttl` only to
-/// tests), so a deployed instance reports every field as `None`. Operators
-/// must read live TTLs through RPC `getLedgerEntries`
-/// (`liveUntilLedgerSeq`).
-pub fn get_fund_queue_ttl_margins(env: &Env, invoice_id: u64) -> FundQueueTtlMargins {
-    let threshold = crate::constants::TTL_MIN_LEDGERS_BEFORE_UPGRADE as i64;
-
-    let fq_key = StorageKey::FundQueue(invoice_id);
-    let (fund_queue_ttl, fund_queue_margin) = if env.storage().persistent().has(&fq_key) {
-        let ttl = crate::storage::persistent_ttl(env, &fq_key);
-        (ttl, ttl.map(|t| t as i64 - threshold))
-    } else {
-        (None, None)
-    };
-
-    let fqoa_key = StorageKey::FundQueueOpenedAt(invoice_id);
-    let (fund_queue_opened_at_ttl, fund_queue_opened_at_margin) =
-        if env.storage().persistent().has(&fqoa_key) {
-            let ttl = crate::storage::persistent_ttl(env, &fqoa_key);
-        (ttl, ttl.map(|t| t as i64 - threshold))
-        } else {
-            (None, None)
-        };
-
-    let qr_key = StorageKey::QueueResolution(invoice_id);
-    let (queue_resolution_ttl, queue_resolution_margin) =
-        if env.storage().persistent().has(&qr_key) {
-            let ttl = crate::storage::persistent_ttl(env, &qr_key);
-        (ttl, ttl.map(|t| t as i64 - threshold))
-        } else {
-            (None, None)
-        };
-
-    FundQueueTtlMargins {
-        fund_queue_ttl,
-        fund_queue_margin,
-        fund_queue_opened_at_ttl,
-        fund_queue_opened_at_margin,
-        queue_resolution_ttl,
-        queue_resolution_margin,
-    }
-}
+// Fund-queue helpers live in `storage.rs` only, so the key set cleared by
+// `clear_fund_queue_state` cannot drift from the keys these helpers write
+// (Issue #1440). Re-exported here for existing `invoice::` imports.
+pub use crate::storage::{
+    clear_fund_queue_state, get_fund_queue, get_fund_queue_opened_at, get_queue_resolution,
+    save_fund_queue, save_queue_resolution, try_set_fund_queue_opened_at,
+};
 // Contract stats helpers
 // ----------------------------------------------------------------
 

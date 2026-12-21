@@ -75,6 +75,9 @@ Source of truth: [`contracts/insurance_pool/src/lib.rs`](../contracts/insurance_
 | 12 | `EvidenceRequired` | A claim gated by the review window was attempted before on-chain evidence was submitted. | `ReviewWindowSeconds > 0` and `submit_claim_evidence` was never called for the invoice (Issue #828). | Submit evidence via `submit_claim_evidence` before claiming, or disable the review gate. |
 | 13 | `ReviewWindowNotElapsed` | A claim gated by the review window was attempted before the window elapsed. | Evidence was submitted but `env.ledger().timestamp()` is still within `submitted_at + ReviewWindowSeconds` (Issue #828). | Retry the claim after the review window elapses. |
 | 14 | `InvalidBackstopAmount` | A backstop top-up was requested with a non-positive amount. | `top_up_backstop` called with `amount <= 0` (Issue #827). | Pass a positive stroop amount. |
+| 15 | `InvalidReputationSource` | The reputation source does not answer `lp_score(Address) -> u32`. | `set_lp_reputation_source` pointed at `reputation_bonus`, a non-contract, or a contract with a different signature (ADR-015). | Point it at the `invoice_liquidity` deployment. |
+| 16 | `ReputationLookupFailed` | The configured reputation source could not be read for this LP. | The source contract fails or was upgraded incompatibly. Premiums are priced with no discount. | Check the source contract; reconfigure with `set_lp_reputation_source`. |
+| 17 | `ReputationSourceNotSet` | No LP reputation source is configured. | `set_lp_reputation_source` was never called. Premiums carry no discount. | Configure the source if discounts are intended. |
 
 ---
 

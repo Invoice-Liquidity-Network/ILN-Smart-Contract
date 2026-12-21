@@ -35,6 +35,10 @@ New governance-controlled oracle registry (`register_oracle`, `remove_oracle`, `
 **Status:** Implemented  
 LP queue resolution now uses uniform random selection among tied reputation scores via `env.prng()`, eliminating front-runner predictability for tie-breaking. Reduces B1 (LP Queue Position Manipulation) from ⚠️ LOW-MEDIUM to ✅ LOW.
 
+### ✅ Fund-Queue State Cleared on Terminal Transitions (Issue #1440)
+**Status:** Implemented  
+Previously, cancelling or expiring an invoice left its `FundQueue`, `QueueResolution` and `FundQueueOpenedAt` entries in persistent storage. They cost rent, confused queue views and indexers, and kept a `QueueResolution` that named an "approved funder" for an invoice that could never be funded. Reclaiming that storage depended on a keeper. `cancel_invoice` and `expire_invoice` now call the single `storage::clear_fund_queue_state` helper inline and emit `FundQueueRecovered`. The duplicate queue helpers in `invoice.rs` were removed, so the cleared key set cannot drift from the written key set. **Residual risk:** invoices cancelled or expired before this change, and fully funded invoices, may still hold queue keys. The permissionless `recover_fund_queue` purges them. This is a rent/hygiene concern only, because `join_fund_queue` and `fund_invoice` already reject non-queueable statuses.
+
 ### ✅ Governance Contract (Issue #606)
 **Status:** Implemented  
 New `iln_governance` contract enables on-chain proposals, voting, delegation, and execution. Includes flash-loan vulnerability analysis (E3). See section E updates below.

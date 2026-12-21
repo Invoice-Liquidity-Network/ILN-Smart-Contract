@@ -16,7 +16,7 @@ The discount rate is the percentage of invoice face value the submitter gives up
 
 ## Effective Yield
 
-Effective yield is the LP's realized return after accounting for the funded amount, discount, and time until settlement. SDK funding helpers expose effective-yield values; see [SDK Integration](sdk-integration.md).
+Effective yield is the LP's return after accounting for the funded amount, discount, and time until settlement. `InvoiceFunded.effective_yield_bps` reports it as a simple annualized return (APR) on the LP's cost, in basis points. See the exact formula in [Events](events.md#invoicefunded). SDK funding helpers expose the same value; see [SDK Integration](sdk-integration.md).
 
 ## HMAC
 

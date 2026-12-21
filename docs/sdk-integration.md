@@ -277,8 +277,11 @@ const result = await fundInvoice(
 console.log(`Funded in ${result.txHash}, yield ${result.effectiveYieldBps} bps`);
 ```
 
-**Returns:** `{ txHash: string, effectiveYieldBps: number }` — the annualised
-yield derived from the discount rate and remaining days to maturity.
+**Returns:** `{ txHash: string, effectiveYieldBps: number }`: the simple
+annualised return (APR) on the LP's cost, derived from the discount rate and
+the exact seconds remaining to maturity. See the formula in
+[events.md](events.md#invoicefunded). `4294967295` (`u32::MAX`) means the
+invoice was funded on or after its due date.
 
 **Errors:** `ILNError` `InsufficientAllowance`, `InvalidStatus` (already funded),
 or `OracleStale` when `requireOracleVerification: true`.

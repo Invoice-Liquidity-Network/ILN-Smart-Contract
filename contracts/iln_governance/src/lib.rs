@@ -2946,8 +2946,13 @@ data: GovernanceUnpaused { admin },
                         vec![&env, token.into_val(&env), cap.into_val(&env)];
                     Self::invoke_and_check(&env, &iln_contract, "set_token_volume_cap", args)
                 }
-                ProposalAction::UpgradeContract(target, new_wasm_hash) => {
-                    Self::execute_upgrade(&env, &target, new_wasm_hash)
+                ProposalAction::UpdateLateSettlementParams(grace_period_secs, penalty_points) => {
+                    let args: Vec<soroban_sdk::Val> = vec![
+                        &env,
+                        grace_period_secs.into_val(&env),
+                        penalty_points.into_val(&env),
+                    ];
+                    Self::invoke_and_check(&env, &iln_contract, "set_late_settlement_params", args)
                 }
             };
 
