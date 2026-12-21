@@ -40,6 +40,8 @@ fn event_snapshot_reputation_bonus() {
 
     let defaulted = client.submit_invoice(&freelancer, &payer, &2_000, &1_800_000_000, &500);
     rec.capture(&env, "submit_invoice_2");
+    // Defaults are only accepted once the invoice is overdue.
+    env.ledger().set_timestamp(1_800_000_001);
     client.handle_default(&defaulted.id);
     rec.capture(&env, "handle_default");
 

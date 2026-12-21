@@ -1,12 +1,22 @@
 #!/usr/bin/env node
-import { rpc, Keypair, TransactionBuilder, Networks, Contract, Address, scValToNative, xdr } from "@stellar/stellar-sdk";
-import { readFileSync, existsSync, writeFileSync, unlinkSync } from "fs";
+import {
+  rpc,
+  Keypair,
+  TransactionBuilder,
+  Networks,
+  Contract,
+  Address,
+  StrKey,
+  scValToNative,
+  xdr,
+} from "@stellar/stellar-sdk";
+import { readFileSync, existsSync, writeFileSync, unlinkSync, copyFileSync } from "fs";
 import { resolve, join } from "path";
+import { pathToFileURL } from "url";
 import { createHash } from "crypto";
 import { execSync } from "child_process";
+import { core, identity, verifiedRelease, type Manifest } from "./release-manifest.ts";
 import { tmpdir } from "os";
-
-const NETWORK = process.env.NETWORK || "testnet";
 
 // Defaults are keyed off NETWORK so that setting NETWORK=mainnet without also
 // overriding SOROBAN_RPC_URL/NETWORK_PASSPHRASE does not silently fall back to
@@ -20,24 +30,125 @@ const DEFAULT_PASSPHRASES: Record<string, string> = {
   mainnet: Networks.PUBLIC,
 };
 
-const SOROBAN_RPC_URL = process.env.SOROBAN_RPC_URL || DEFAULT_RPC_URLS[NETWORK] || DEFAULT_RPC_URLS.testnet;
-const NETWORK_PASSPHRASE = process.env.NETWORK_PASSPHRASE || DEFAULT_PASSPHRASES[NETWORK] || Networks.TESTNET;
-const ENV_FILE = process.env.ENV_FILE || `.contracts-${NETWORK}.env`;
+export interface NetworkConfig {
+  network: string;
+  rpcUrl: string;
+  passphrase: string;
+  error?: never;
+}
+export interface NetworkConfigError {
+  network: string;
+  error: string;
+  rpcUrl?: never;
+  passphrase?: never;
+}
 
-// Local WASM artifacts, used for the on-chain WASM hash match check. Kept in
-// sync with the CONTRACTS map in scripts/deploy.ts.
-const LOCAL_WASM_PATHS: Record<string, string> = {
-  invoice_liquidity: "target/wasm32v1-none/release/invoice_liquidity.wasm",
-  iln_governance: "target/wasm32v1-none/release/iln_governance.wasm",
-  iln_distribution: "target/wasm32v1-none/release/iln_distribution.wasm",
-  reputation_bonus: "target/wasm32v1-none/release/reputation_bonus.wasm",
-  insurance_pool: "target/wasm32v1-none/release/insurance_pool.wasm",
-};
+/**
+ * Resolves the effective RPC endpoint and passphrase. Unknown networks must
+ * supply both explicitly; silently inheriting testnet defaults would make a
+ * "custom network" verification inspect the wrong chain.
+ */
+export function resolveNetworkConfig(env: NodeJS.ProcessEnv = process.env): NetworkConfig | NetworkConfigError {
+  const network = env.NETWORK || "testnet";
+  const rpcUrl = env.SOROBAN_RPC_URL || DEFAULT_RPC_URLS[network];
+  const passphrase = env.NETWORK_PASSPHRASE || DEFAULT_PASSPHRASES[network];
+  if (!rpcUrl || !passphrase) {
+    return {
+      network,
+      error:
+        `Network '${network}' has no built-in defaults. ` +
+        "Set SOROBAN_RPC_URL and NETWORK_PASSPHRASE explicitly.",
+    };
+  }
+  return { network, rpcUrl, passphrase };
+}
+
+const networkConfig = resolveNetworkConfig();
+if ("error" in networkConfig) {
+  console.error(`Refusing to run: ${networkConfig.error}`);
+  process.exit(1);
+}
+
+const NETWORK = networkConfig.network;
+const SOROBAN_RPC_URL = networkConfig.rpcUrl;
+const NETWORK_PASSPHRASE = networkConfig.passphrase;
+const ENV_FILE = process.env.ENV_FILE || `.contracts-${NETWORK}.env`;
+const SUMMARY_FILE =
+  process.env.SUMMARY_FILE ||
+  (NETWORK === "mainnet" ? "deploy-summary-mainnet.json" : "deploy-summary.json");
+
+import { artifacts as LOCAL_WASM_PATHS, dependencyGraph, printGraph } from "./deployment";
 
 interface ContractInfo {
   name: string;
   id: string;
   hasContractStats: boolean;
+}
+
+interface CheckResult {
+  name: string;
+  passed: boolean;
+  error?: string;
+}
+
+export interface RollbackResult {
+  performed: boolean;
+  restoredFrom?: string;
+  summaryRestored?: boolean;
+  error?: string;
+}
+
+/** A contract ID must be a checksummed 56-character StrKey starting with `C`. */
+export function isValidContractId(id: string): boolean {
+  return typeof id === "string" && StrKey.isValidContract(id);
+}
+
+/**
+ * Returns human-readable problems for malformed or duplicated contract IDs.
+ * Duplicate IDs mean two logical contracts are being verified against the
+ * same deployment, which would otherwise pass every per-contract check.
+ */
+export function validateContractIds(contracts: ContractInfo[]): string[] {
+  const problems: string[] = [];
+  const seen = new Map<string, string>();
+  for (const contract of contracts) {
+    if (!isValidContractId(contract.id)) {
+      problems.push(`${contract.name}: '${contract.id}' is not a valid contract ID`);
+      continue;
+    }
+    const previous = seen.get(contract.id);
+    if (previous) {
+      problems.push(`${contract.name}: reuses contract ID already assigned to ${previous}`);
+    } else {
+      seen.set(contract.id, contract.name);
+    }
+  }
+  return problems;
+}
+
+/**
+ * Restores the previous local deployment records after a failed verification.
+ * On-chain contracts are immutable here; this only points `.contracts-*.env`
+ * and the deployment summary back at the last known-good deployment.
+ */
+export function rollbackDeploymentRecords(
+  envFile = ENV_FILE,
+  summaryFile = SUMMARY_FILE,
+): RollbackResult {
+  const envSnapshot = `${envFile}.previous`;
+  if (!existsSync(envSnapshot)) {
+    return {
+      performed: false,
+      error: `No rollback snapshot found at ${envSnapshot}; deploy script must be rerun to create one.`,
+    };
+  }
+  copyFileSync(envSnapshot, envFile);
+
+  const summarySnapshot = `${summaryFile}.previous`;
+  const summaryRestored = existsSync(summarySnapshot);
+  if (summaryRestored) copyFileSync(summarySnapshot, summaryFile);
+
+  return { performed: true, restoredFrom: envSnapshot, summaryRestored };
 }
 
 /**
@@ -111,8 +222,10 @@ function fetchDeployedWasmHash(contractId: string, network: string): string | nu
 function checkWasmHashMatch(
   contractName: string,
   contractId: string
-): { name: string; passed: boolean; error?: string } | null {
-  const localPath = LOCAL_WASM_PATHS[contractName];
+): CheckResult | null {
+  const localPath = NETWORK === "mainnet"
+    ? `target/iln-release/${contractName}.wasm`
+    : LOCAL_WASM_PATHS[contractName];
   if (!localPath || !existsSync(resolve(localPath))) {
     return null;
   }
@@ -131,42 +244,14 @@ function checkWasmHashMatch(
   return { name: "wasm_hash_match", passed: true };
 }
 
-function loadContractIds(): ContractInfo[] {
-  const envPath = resolve(ENV_FILE);
-  if (!existsSync(envPath)) {
-    const ids: ContractInfo[] = [];
-    const envVarMap: Record<string, { varName: string; stats: boolean }> = {
-      invoice_liquidity: { varName: "INVOICE_LIQUIDITY_ID", stats: true },
-      iln_governance: { varName: "ILN_GOVERNANCE_ID", stats: false },
-      iln_distribution: { varName: "ILN_DISTRIBUTION_ID", stats: false },
-      reputation_bonus: { varName: "REPUTATION_BONUS_ID", stats: false },
-      insurance_pool: { varName: "INSURANCE_POOL_ID", stats: false },
-    };
-    for (const [name, cfg] of Object.entries(envVarMap)) {
-      const id = process.env[cfg.varName];
-      if (id) ids.push({ name, id, hasContractStats: cfg.stats });
-    }
-    if (ids.length === 0) {
-      console.error("No contract IDs found. Set INVOICE_LIQUIDITY_ID, ILN_GOVERNANCE_ID, etc.");
-      process.exit(1);
-    }
-    return ids;
+function deploymentSettings() {
+  if (!existsSync(ENV_FILE)) return process.env;
+  const settings: Record<string, string> = {};
+  for (const line of readFileSync(ENV_FILE, "utf8").split(/\r?\n/)) {
+    const match = /^([A-Z_]+)=(.*)$/.exec(line);
+    if (match) settings[match[1]] = match[2];
   }
-
-  const content = readFileSync(envPath, "utf-8");
-  const ids: ContractInfo[] = [];
-  const lines = content.split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const [key, value] = trimmed.split("=");
-    if (key === "INVOICE_LIQUIDITY_ID") ids.push({ name: "invoice_liquidity", id: value, hasContractStats: true });
-    else if (key === "ILN_GOVERNANCE_ID") ids.push({ name: "iln_governance", id: value, hasContractStats: false });
-    else if (key === "ILN_DISTRIBUTION_ID") ids.push({ name: "iln_distribution", id: value, hasContractStats: false });
-    else if (key === "REPUTATION_BONUS_ID") ids.push({ name: "reputation_bonus", id: value, hasContractStats: false });
-    else if (key === "INSURANCE_POOL_ID") ids.push({ name: "insurance_pool", id: value, hasContractStats: false });
-  }
-  return ids;
+  return settings;
 }
 
 function bigintToI128ScVal(value: bigint): xdr.ScVal {
@@ -200,7 +285,7 @@ async function simulateViewFunction(
     .setTimeout(30)
     .build();
   const simulated = await server.simulateTransaction(tx);
-  if (rpc.Api.isSimulateTransactionError(simulated)) {
+  if (rpc.Api.isSimulationError(simulated)) {
     throw new Error(`Simulation failed for '${functionName}': ${JSON.stringify(simulated.error)}`);
   }
   return simulated;
@@ -223,16 +308,16 @@ async function invokeContract(
     .setTimeout(30)
     .build();
   const simulated = await server.simulateTransaction(tx);
-  if (rpc.Api.isSimulateTransactionError(simulated)) {
+  if (rpc.Api.isSimulationError(simulated)) {
     throw new Error(`Simulation failed for '${functionName}': ${JSON.stringify(simulated.error)}`);
   }
   const txResult = rpc.assembleTransaction(tx, simulated).build();
   txResult.sign(signer);
   const response = await server.sendTransaction(txResult);
   if (response.status === "ERROR") {
-    throw new Error(`Send transaction failed: ${JSON.stringify(response.errorResultXdr)}`);
+    throw new Error(`Send transaction failed: ${JSON.stringify(response.errorResult)}`);
   }
-  let status = response.status;
+  let status: string = response.status;
   const txHash = response.hash;
   while (status === "PENDING") {
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -254,8 +339,8 @@ async function invokeContract(
 async function checkConstructorArgs(
   server: rpc.Server,
   contract: ContractInfo
-): Promise<{ name: string; passed: boolean; error?: string }[]> {
-  const tests: { name: string; passed: boolean; error?: string }[] = [];
+): Promise<CheckResult[]> {
+  const tests: CheckResult[] = [];
 
   if (contract.name === "invoice_liquidity") {
     const tokenChecks: Array<[string, string | undefined]> = [
@@ -322,31 +407,140 @@ async function checkConstructorArgs(
   return tests;
 }
 
-function parseArgs(argv: string[]) {
+/**
+ * Proves each contract was initialized, rather than merely deployed and
+ * responsive. `get_version` succeeds on a fresh, uninitialized deployment, so
+ * it cannot be used as an initialization signal.
+ */
+async function checkInitialization(
+  server: rpc.Server,
+  contract: ContractInfo,
+): Promise<CheckResult[]> {
+  const tests: CheckResult[] = [];
+
+  const run = async (testName: string, probe: () => Promise<void>): Promise<void> => {
+    try {
+      await probe();
+      console.log(`  PASS  ${testName}`);
+      tests.push({ name: testName, passed: true });
+    } catch (err: any) {
+      console.log(`  FAIL  ${testName}  => ${err.message}`);
+      tests.push({ name: testName, passed: false, error: err.message });
+    }
+  };
+
+  if (contract.name === "invoice_liquidity") {
+    await run("initialized:get_config", async () => {
+      const sim = await simulateViewFunction(server, contract.id, "get_config");
+      const config = sim.result?.retval ? scValToNative(sim.result.retval) : null;
+      if (!config) throw new Error("no config returned; contract is not initialized");
+      const expected: Array<[string, string | undefined]> = [
+        ["usdc_sac_address", process.env.EXPECTED_USDC_TOKEN],
+        ["eurc_sac_address", process.env.EXPECTED_EURC_TOKEN],
+        ["xlm_sac_address", process.env.EXPECTED_XLM_TOKEN],
+      ];
+      for (const [field, value] of expected) {
+        if (value && config[field] !== value) {
+          throw new Error(`${field} is ${config[field]}, expected ${value}`);
+        }
+      }
+    });
+  }
+
+  if (contract.name === "iln_distribution") {
+    await run("initialized:is_initialized", async () => {
+      const sim = await simulateViewFunction(server, contract.id, "is_initialized");
+      const value = sim.result?.retval ? scValToNative(sim.result.retval) : false;
+      if (value !== true) throw new Error("contract reports not initialized");
+    });
+  }
+
+  if (contract.name === "reputation_bonus") {
+    await run("initialized:get_admin", async () => {
+      const sim = await simulateViewFunction(server, contract.id, "get_admin");
+      const admin = sim.result?.retval ? scValToNative(sim.result.retval) : null;
+      if (!admin) throw new Error("no admin returned; contract is not initialized");
+      const expected = process.env.EXPECTED_ADMIN_ADDRESS;
+      if (expected && admin !== expected) {
+        throw new Error(`admin is ${admin}, expected ${expected}`);
+      }
+    });
+  }
+
+  if (contract.name === "iln_governance") {
+    await run("initialized:gov_token_total_supply", async () => {
+      const sim = await simulateViewFunction(server, contract.id, "get_gov_token_total_supply");
+      const supply = sim.result?.retval ? scValToNative(sim.result.retval) : null;
+      if (supply === null || supply === undefined) {
+        throw new Error("no supply returned; contract is not initialized");
+      }
+      const expected = process.env.EXPECTED_GOV_TOKEN_TOTAL_SUPPLY;
+      if (expected !== undefined && String(supply) !== expected) {
+        throw new Error(`gov token supply is ${supply}, expected ${expected}`);
+      }
+      if (expected === undefined && String(supply) === "0") {
+        throw new Error("gov token supply is zero; contract is likely not initialized");
+      }
+    });
+  }
+
+  return tests;
+}
+
+export function parseArgs(argv: string[]) {
   let reportFile: string | undefined;
+  let rollbackOnFailure = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--report" && i + 1 < argv.length) reportFile = argv[++i];
+    if (argv[i] === "--rollback-on-failure") rollbackOnFailure = true;
   }
-  return { reportFile: reportFile || process.env.VERIFICATION_REPORT_FILE || `verification-report.${NETWORK}.json` };
+  return {
+    reportFile: reportFile || process.env.VERIFICATION_REPORT_FILE || `verification-report.${NETWORK}.json`,
+    rollbackOnFailure,
+  };
 }
 
 async function main() {
-  const { reportFile } = parseArgs(process.argv.slice(2));
+  const { reportFile, rollbackOnFailure } = parseArgs(process.argv.slice(2));
   assertNetworkConsistency();
 
-  const results: { name: string; tests: { name: string; passed: boolean; error?: string }[] }[] = [];
+  const results: { name: string; id: string; tests: CheckResult[]; artifact: ReturnType<typeof identity> }[] = [];
+  const summary = existsSync(SUMMARY_FILE) ? JSON.parse(readFileSync(SUMMARY_FILE, "utf8")) : {};
+  let release: Manifest | undefined;
+  if (summary.release) {
+    try {
+      release = verifiedRelease();
+    } catch {
+      console.error("Cannot authenticate deployment artifacts. Check the manifest, key, commit and WASM files.");
+    }
+  }
   const server = new rpc.Server(SOROBAN_RPC_URL);
 
   const contracts = loadContractIds();
+  const idProblems = validateContractIds(contracts);
+  if (idProblems.length > 0) {
+    console.error("Contract ID validation failed:");
+    for (const problem of idProblems) console.error(`  - ${problem}`);
+    const rollback = rollbackOnFailure ? rollbackDeploymentRecords() : null;
+    if (rollback) {
+      if (rollback.performed) {
+        console.error(`Rolled local deployment records back to ${rollback.restoredFrom}.`);
+      } else {
+        console.error(`Rollback requested but not possible: ${rollback.error}`);
+      }
+    }
+    process.exit(1);
+  }
 
   for (const contract of contracts) {
-    const tests: { name: string; passed: boolean; error?: string }[] = [];
+    const tests: CheckResult[] = [];
     console.log(`\n--- ${contract.name} (${contract.id}) ---`);
 
     try {
       const sim = await simulateViewFunction(server, contract.id, "get_version");
       if (sim.result?.retval) {
         const version = scValToNative(sim.result.retval);
+        versions[contract.name] = String(version);
         console.log(`  PASS  get_version  => ${version}`);
         tests.push({ name: "get_version", passed: true });
       } else {
@@ -357,12 +551,22 @@ async function main() {
       tests.push({ name: "get_version", passed: false, error: err.message });
     }
 
+    const artifact = identity(contract.name, contract.id, summary, release);
     const wasmCheck = checkWasmHashMatch(contract.name, contract.id);
+    console.log("  Artifact:", artifact.sha256, "source:", artifact.sourceCommit);
+    if (NETWORK === "mainnet" || summary.release) {
+      tests.push({
+        name: "release_identity",
+        passed: artifact.status === "matched" && summary.network === NETWORK && wasmCheck?.passed === true,
+      });
+    }
+    if (!wasmCheck) console.log("  SKIPPED wasm_hash_match — missing artifact or unavailable fetch");
     if (wasmCheck) {
       console.log(`  ${wasmCheck.passed ? "PASS" : "FAIL"}  ${wasmCheck.name}${wasmCheck.error ? "  => " + wasmCheck.error : ""}`);
       tests.push(wasmCheck);
     }
 
+    tests.push(...(await checkInitialization(server, contract)));
     tests.push(...(await checkConstructorArgs(server, contract)));
 
     if (contract.hasContractStats) {
@@ -479,14 +683,16 @@ async function main() {
       }
     }
 
-    results.push({ name: contract.name, tests });
+    results.push({ name: contract.name, id: contract.id, artifact, tests });
   }
 
   console.log("\n=========================================");
   console.log("  VERIFICATION SUMMARY");
   console.log("=========================================");
   let totalPassed = 0;
-  let totalFailed = 0;
+  const missing = NETWORK === "mainnet" ? core.filter(name => !results.some(r => r.name === name)) : [];
+  for (const name of missing) console.error("Missing required contract:", name);
+  let totalFailed = missing.length;
   for (const r of results) {
     console.log(`  ${r.name}:`);
     for (const t of r.tests) {
@@ -499,22 +705,40 @@ async function main() {
   console.log(`\n  ${totalPassed} passed, ${totalFailed} failed`);
   console.log("=========================================");
 
+  let rollback: RollbackResult | null = null;
+  if (totalFailed > 0 && rollbackOnFailure) {
+    rollback = rollbackDeploymentRecords();
+    if (rollback.performed) {
+      console.error(`\nRolled local deployment records back to ${rollback.restoredFrom}.`);
+      console.error("On-chain contracts were not modified; only local deployment pointers changed.");
+    } else {
+      console.error(`\nRollback requested but not possible: ${rollback.error}`);
+    }
+  }
+
   const report = {
+    dependencies,
     network: NETWORK,
-    sorobanRpcUrl: SOROBAN_RPC_URL,
+    sorobanRpcUrl: new URL(SOROBAN_RPC_URL).origin,
     timestamp: new Date().toISOString(),
     totalPassed,
     totalFailed,
     allPassed: totalFailed === 0,
+    rollback,
     contracts: results,
   };
   writeFileSync(resolve(reportFile), JSON.stringify(report, null, 2) + "\n");
   console.log(`\nVerification report written to ${reportFile}`);
 
-  if (totalFailed > 0) process.exit(1);
+  if (!report.allPassed) process.exit(1);
 }
 
-main().catch((err) => {
-  console.error(`\n  FATAL  ${err.message}`);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(`\n  FATAL  ${err.message}`);
+    process.exit(1);
+  });
+}

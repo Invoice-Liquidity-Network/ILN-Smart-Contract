@@ -8,6 +8,7 @@ extern crate std;
 use std::format;
 
 use super::*;
+use insurance_pool::{InsurancePool, InsurancePoolClient};
 use reputation_bonus::{
     config::Config as RepBonusConfig, ReputationBonusContract, ReputationBonusContractClient,
 };
@@ -29,13 +30,10 @@ impl MockIln {
     pub fn update_max_discount(_env: Env, _rate: u32) {}
     pub fn update_decay_params(_env: Env, _rate_bps: u32, _period_ledgers: u64) {}
     pub fn update_fee_tiers(_env: Env, _tiers: Vec<FeeTierConfig>) {}
-    pub fn update_reward_params(
-        _env: Env,
-        _half_token: i128,
-        _hundred_usdc_stroops: i128,
-        _lp_multiplier: i128,
-    ) {
-    }
+    // Issue #1387: the distribution contract exposes no `update_reward_params`
+    // selector; the combined reward-parameter action is decoded into the three
+    // per-recipient setters below. This mock intentionally omits the old
+    // selector so a regression that re-introduces it fails to compile / invoke.
     pub fn upgrade(_env: Env, _new_wasm_hash: BytesN<32>) {}
     pub fn set_lp_reward_rate(_env: Env, _rate: i128) {}
     pub fn set_freelancer_reward_rate(_env: Env, _rate: i128) {}
@@ -71,6 +69,206 @@ mod mock_iln_failing {
     }
 }
 use mock_iln_failing::MockIlnFailing;
+
+/// Issue #1386: a recording ILN-core mock. Its insurance setters exist only to
+/// count invocations, so a test can prove that a governance insurance update
+/// routes to the configured insurance pool and never to the ILN core.
+mod mock_iln_recorder {
+    use soroban_sdk::{contract, contractimpl, Env, Symbol};
+
+    #[contract]
+    pub struct MockIlnRecorder;
+
+    #[contractimpl]
+    impl MockIlnRecorder {
+        pub fn set_coverage_via_governance(env: Env, _cap: i128) {
+            let key = Symbol::new(&env, "cov");
+            let c: u32 = env.storage().instance().get(&key).unwrap_or(0);
+            env.storage().instance().set(&key, &(c + 1));
+        }
+
+        pub fn set_premium_rate_via_governance(env: Env, _rate: u32) {
+            let key = Symbol::new(&env, "prem");
+            let c: u32 = env.storage().instance().get(&key).unwrap_or(0);
+            env.storage().instance().set(&key, &(c + 1));
+        }
+
+        pub fn coverage_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "cov"))
+                .unwrap_or(0)
+        }
+
+        pub fn premium_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "prem"))
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// Issue #1387: a recording distribution mock. Each per-recipient setter the
+/// combined reward-parameter action must decode into records both the exact
+/// value it received and how many times it was called, so a test can assert the
+/// precise selectors/values/configured address — and that the removed
+/// `update_reward_params` selector is never used.
+mod mock_distribution {
+    use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Env};
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    pub enum DistRecError {
+        Rejected = 1,
+    }
+
+    #[contracttype]
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum DistKey {
+        LpRate,
+        FreelancerRate,
+        PayerRate,
+        LpCalls,
+        FreelancerCalls,
+        PayerCalls,
+        FailPayer,
+    }
+
+    fn bump(env: &Env, key: DistKey) {
+        let c: u32 = env.storage().instance().get(&key).unwrap_or(0);
+        env.storage().instance().set(&key, &(c + 1));
+    }
+
+    #[contract]
+    pub struct MockDistributionRecorder;
+
+    #[contractimpl]
+    impl MockDistributionRecorder {
+        pub fn set_lp_reward_rate(env: Env, rate: i128) -> Result<(), DistRecError> {
+            env.storage().instance().set(&DistKey::LpRate, &rate);
+            bump(&env, DistKey::LpCalls);
+            Ok(())
+        }
+
+        pub fn set_freelancer_reward_rate(env: Env, rate: i128) -> Result<(), DistRecError> {
+            env.storage().instance().set(&DistKey::FreelancerRate, &rate);
+            bump(&env, DistKey::FreelancerCalls);
+            Ok(())
+        }
+
+        pub fn set_payer_reward_rate(env: Env, rate: i128) -> Result<(), DistRecError> {
+            let fail: bool = env
+                .storage()
+                .instance()
+                .get(&DistKey::FailPayer)
+                .unwrap_or(false);
+            if fail {
+                return Err(DistRecError::Rejected);
+            }
+            env.storage().instance().set(&DistKey::PayerRate, &rate);
+            bump(&env, DistKey::PayerCalls);
+            Ok(())
+        }
+
+        /// Test hook: make `set_payer_reward_rate` reject so a test can prove
+        /// the combined update is all-or-nothing.
+        pub fn set_fail_payer(env: Env, fail: bool) {
+            env.storage().instance().set(&DistKey::FailPayer, &fail);
+        }
+
+        pub fn lp_rate(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DistKey::LpRate)
+                .unwrap_or(-1)
+        }
+
+        pub fn freelancer_rate(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DistKey::FreelancerRate)
+                .unwrap_or(-1)
+        }
+
+        pub fn payer_rate(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DistKey::PayerRate)
+                .unwrap_or(-1)
+        }
+
+        pub fn lp_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&DistKey::LpCalls)
+                .unwrap_or(0)
+        }
+
+        pub fn freelancer_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&DistKey::FreelancerCalls)
+                .unwrap_or(0)
+        }
+
+        pub fn payer_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&DistKey::PayerCalls)
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// Issue #1386: an insurance pool that rejects every governance setter, so a
+/// test can prove a rejected update leaves the proposal retryable and never
+/// partially applied.
+mod rejecting_insurance_pool {
+    use soroban_sdk::{contract, contracterror, contractimpl, Address, Env};
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    pub enum RejectError {
+        Nope = 1,
+    }
+
+    #[contract]
+    pub struct RejectingInsurancePool;
+
+    #[contractimpl]
+    impl RejectingInsurancePool {
+        pub fn interface_version(_env: Env) -> u32 {
+            1
+        }
+
+        pub fn is_enrolled(_env: Env, _lp: Address) -> bool {
+            false
+        }
+
+        pub fn enroll(_env: Env, _lp: Address) {}
+
+        pub fn deposit_premium(_env: Env, _lp: Address, _amount: i128) {}
+
+        pub fn claim(_env: Env, _invoice_id: u64, _lp: Address) -> i128 {
+            0
+        }
+
+        pub fn get_pool_balance(_env: Env) -> i128 {
+            0
+        }
+
+        pub fn set_coverage_via_governance(_env: Env, _cap: i128) -> Result<(), RejectError> {
+            Err(RejectError::Nope)
+        }
+
+        pub fn set_premium_rate_via_governance(_env: Env, _rate: u32) -> Result<(), RejectError> {
+            Err(RejectError::Nope)
+        }
+    }
+}
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
@@ -124,7 +322,7 @@ pub(crate) fn setup() -> GovTestEnv {
     let rep_contract_id = env.register(ReputationBonusContract, (contract_id.clone(),));
     let rep_contract = ReputationBonusContractClient::new(&env, &rep_contract_id);
     rep_contract.set_config(&RepBonusConfig {
-        high_rep_threshold: 700,
+        high_rep_threshold: 70,
         bonus_bps: 100,
         min_discount_rate_bps: 50,
     });
@@ -146,6 +344,17 @@ pub(crate) fn setup() -> GovTestEnv {
     ledger.timestamp = 1_700_000_000;
     env.ledger().set(ledger);
 
+    // Issue #805: checkpoint every funded voter and age the checkpoints past
+    // MIN_VOTE_HOLD_LEDGERS, so votes/delegations in tests exercise the
+    // steady-state (eligible) path. Tests that fund new addresses mid-test
+    // must checkpoint + age them the same way (see `checkpoint_and_age`).
+    contract.checkpoint_balance(&voter_a);
+    contract.checkpoint_balance(&voter_b);
+    contract.checkpoint_balance(&proposer);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
     GovTestEnv {
         env,
         contract,
@@ -158,6 +367,128 @@ pub(crate) fn setup() -> GovTestEnv {
         proposer,
         admin,
     }
+}
+
+/// Issue #1386: identical to [`setup`] except the ILN core is a recording mock
+/// ([`mock_iln_recorder::MockIlnRecorder`]) so a test can assert its insurance
+/// setters are never invoked.
+fn setup_with_recording_iln() -> GovTestEnv {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_addr = token_id.address();
+
+    let gov_token = TokenClient::new(&env, &token_addr);
+    let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
+
+    let voter_a = Address::generate(&env);
+    let voter_b = Address::generate(&env);
+    let proposer = Address::generate(&env);
+    let admin = Address::generate(&env);
+
+    gov_token_admin.mint(&voter_a, &1_000);
+    gov_token_admin.mint(&voter_b, &2_000);
+    gov_token_admin.mint(&proposer, &1_000);
+
+    let iln_contract = env.register_contract(None, mock_iln_recorder::MockIlnRecorder);
+    let dist_contract = env.register_contract(None, MockIln);
+    let rep_contract_id = env.register_contract(None, MockIln);
+
+    let contract_id = Address::generate(&env);
+    let contract = GovContractClient::new(&env, &contract_id);
+    env.register_at(&contract_id, GovContract, (iln_contract.clone(), dist_contract.clone(), rep_contract_id.clone(), token_addr.clone(), admin.clone(), 10_000_i128,));
+
+    let mut ledger = env.ledger().get();
+    ledger.timestamp = 1_700_000_000;
+    env.ledger().set(ledger);
+
+    contract.checkpoint_balance(&voter_a);
+    contract.checkpoint_balance(&voter_b);
+    contract.checkpoint_balance(&proposer);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
+    GovTestEnv {
+        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
+        env,
+        contract,
+        gov_token,
+        gov_token_admin,
+        iln_contract,
+        voter_a,
+        voter_b,
+        proposer,
+        admin,
+    }
+}
+
+/// Issue #1387: identical to [`setup`] except the configured distribution
+/// contract is the recording mock; returns its address alongside the env.
+fn setup_with_recording_distribution() -> (GovTestEnv, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_addr = token_id.address();
+
+    let gov_token = TokenClient::new(&env, &token_addr);
+    let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
+
+    let voter_a = Address::generate(&env);
+    let voter_b = Address::generate(&env);
+    let proposer = Address::generate(&env);
+    let admin = Address::generate(&env);
+
+    gov_token_admin.mint(&voter_a, &1_000);
+    gov_token_admin.mint(&voter_b, &2_000);
+    gov_token_admin.mint(&proposer, &1_000);
+
+    let iln_contract = env.register_contract(None, MockIln);
+    let dist_contract = env.register_contract(None, mock_distribution::MockDistributionRecorder);
+    let rep_contract_id = env.register_contract(None, MockIln);
+
+    let contract_id = Address::generate(&env);
+    let contract = GovContractClient::new(&env, &contract_id);
+    env.register_at(&contract_id, GovContract, (iln_contract.clone(), dist_contract.clone(), rep_contract_id.clone(), token_addr.clone(), admin.clone(), 10_000_i128,));
+
+    let mut ledger = env.ledger().get();
+    ledger.timestamp = 1_700_000_000;
+    env.ledger().set(ledger);
+
+    contract.checkpoint_balance(&voter_a);
+    contract.checkpoint_balance(&voter_b);
+    contract.checkpoint_balance(&proposer);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
+    let t = GovTestEnv {
+        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
+        env,
+        contract,
+        gov_token,
+        gov_token_admin,
+        iln_contract,
+        voter_a,
+        voter_b,
+        proposer,
+        admin,
+    };
+    (t, dist_contract)
+}
+
+/// Issue #805: checkpoint `voter` and advance past MIN_VOTE_HOLD_LEDGERS so
+/// a mid-test-funded address becomes eligible on subsequently created
+/// proposals.
+fn checkpoint_and_age(t: &GovTestEnv, voter: &Address) {
+    t.contract.checkpoint_balance(voter);
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    t.env.ledger().set(ledger);
 }
 
 fn dummy_hash(env: &Env) -> BytesN<32> {
@@ -426,6 +757,64 @@ fn test_vote_receipt_available_within_ttl() {
     assert!(t.contract.has_voted(&t.voter_a, &id));
 }
 
+// ── Issue #1099: persistent vote/veto receipt mirror ─────────────────────────
+
+/// The durable receipt is written alongside the temporary one, with a TTL.
+#[test]
+fn test_vote_receipt_persistent_mirror_written_with_ttl() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let key = StorageKey::VoteReceipt(id, t.voter_a.clone());
+    let (has_mirror, weight) = t.env.as_contract(&t.contract.address, || {
+        (
+            t.env.storage().persistent().has(&key),
+            t.env
+                .storage()
+                .persistent()
+                .get::<StorageKey, i128>(&key),
+        )
+    });
+
+    assert!(has_mirror, "#1099: persistent receipt must be written");
+    assert_eq!(weight, Some(1_000));
+}
+
+/// Archiving (evicting) the temporary receipt must not resurrect the
+/// double-vote window or erase the applied weight.
+#[test]
+fn test_vote_receipt_survives_temporary_archival() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    // Simulate host archival of the temporary receipts.
+    let voted_key = StorageKey::HasVoted(id, t.voter_a.clone());
+    let weight_key = StorageKey::AppliedVoteWeight(id, t.voter_a.clone());
+    t.env.as_contract(&t.contract.address, || {
+        t.env.storage().temporary().remove(&voted_key);
+        t.env.storage().temporary().remove(&weight_key);
+    });
+
+    // #1099: fail-closed reads fall back to the durable mirror.
+    assert!(
+        t.contract.has_voted(&t.voter_a, &id),
+        "#1099: has_voted must survive temporary archival"
+    );
+    assert_eq!(
+        t.contract.get_applied_vote_weight(&id, &t.voter_a),
+        Some(1_000),
+        "#1099: applied weight must survive temporary archival"
+    );
+
+    // And a second vote must still be rejected.
+    assert_eq!(
+        t.contract.try_cast_vote(&t.voter_a, &id, &false),
+        Err(Ok(GovernanceError::AlreadyVoted))
+    );
+}
+
 #[test]
 #[should_panic]
 fn test_double_vote_rejected_with_already_voted_error() {
@@ -494,7 +883,6 @@ fn test_execute_before_voting_ends_fails() {
 }
 
 #[test]
-#[should_panic]
 fn test_execute_quorum_not_reached_rejected() {
     let t = setup();
     let id = create_fee_proposal(&t);
@@ -506,16 +894,19 @@ fn test_execute_quorum_not_reached_rejected() {
     ledger.timestamp += 259_201;
     t.env.ledger().set(ledger);
     t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Rejected);
 }
 
 #[test]
 fn test_execute_quorum_exact_threshold_is_allowed() {
     let t = setup();
-    let id = create_fee_proposal(&t);
 
-    // Create a voter with exactly 10% of total supply.
+    // Create a voter with exactly 10% of total supply. The checkpoint must
+    // predate the proposal, so fund + checkpoint + age before creating it.
     let voter = Address::generate(&t.env);
     t.gov_token_admin.mint(&voter, &1_000);
+    checkpoint_and_age(&t, &voter);
+    let id = create_fee_proposal(&t);
 
     t.contract.cast_vote(&voter, &id, &true);
 
@@ -542,11 +933,13 @@ fn test_execute_quorum_exact_threshold_is_allowed() {
 #[test]
 fn test_execute_quorum_not_met_fails_without_executing() {
     let t = setup();
-    let id = create_fee_proposal(&t);
 
-    // 500 votes, below 10% quorum for total_supply=10_000.
+    // 500 votes, below 10% quorum for total_supply=10_000. Fund +
+    // checkpoint + age before creating the proposal (Issue #805).
     let voter = Address::generate(&t.env);
     t.gov_token_admin.mint(&voter, &500);
+    checkpoint_and_age(&t, &voter);
+    let id = create_fee_proposal(&t);
     t.contract.cast_vote(&voter, &id, &true);
 
     let mut ledger = t.env.ledger().get();
@@ -556,7 +949,7 @@ fn test_execute_quorum_not_met_fails_without_executing() {
     let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    assert_eq!(res, Err(GovernanceError::QuorumNotReached));
+    assert_eq!(res, Ok(()));
 
     let p = t.contract.get_proposal(&id);
     assert_eq!(p.status, ProposalStatus::Rejected);
@@ -592,7 +985,6 @@ fn test_execute_quorum_met_passes_with_custom_quorum_bps() {
 }
 
 #[test]
-#[should_panic]
 fn test_proposal_rejected_when_against_wins() {
     let t = setup();
     let id = create_fee_proposal(&t);
@@ -601,7 +993,9 @@ fn test_proposal_rejected_when_against_wins() {
     let mut ledger = t.env.ledger().get();
     ledger.timestamp += 259_201;
     t.env.ledger().set(ledger);
+    // Issue #1007: the rejection is a committed, successful call.
     t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Rejected);
 }
 
 #[test]
@@ -667,6 +1061,8 @@ fn test_transitive_delegation_a_to_b_to_c() {
     let t = setup();
     let voter_c = Address::generate(&t.env);
     t.gov_token_admin.mint(&voter_c, &3_000);
+    // Issue #805: voter_c votes below, so its checkpoint must predate the proposal.
+    checkpoint_and_age(&t, &voter_c);
 
     // B → C first, then A → B
     t.contract.delegate_votes(&t.voter_b, &voter_c);
@@ -701,6 +1097,9 @@ fn test_cycle_prevention_indirect_a_b_c_a() {
     let t = setup();
     let voter_c = Address::generate(&t.env);
     t.gov_token_admin.mint(&voter_c, &500);
+    // Issue #805: checkpoint voter_c so the final leg reaches cycle
+    // detection (instead of being rejected for a missing checkpoint).
+    checkpoint_and_age(&t, &voter_c);
 
     t.contract.delegate_votes(&t.voter_a, &t.voter_b);
     t.contract.delegate_votes(&t.voter_b, &voter_c);
@@ -715,6 +1114,14 @@ fn build_delegation_chain(t: &GovTestEnv, length: u32) {
         t.gov_token_admin.mint(&a, &100);
         nodes.push(a);
     }
+    // Issue #805: checkpoint every node so the chain reaches the cycle/depth
+    // logic instead of being rejected for missing checkpoints.
+    for a in &nodes {
+        t.contract.checkpoint_balance(a);
+    }
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    t.env.ledger().set(ledger);
     for i in 0..(length - 1) {
         t.contract
             .delegate_votes(&nodes[i as usize], &nodes[(i + 1) as usize]);
@@ -762,31 +1169,130 @@ fn test_max_delegation_depth_cap_enforced() {
         .collect();
     for a in &nodes {
         t.gov_token_admin.mint(a, &100);
+        // Issue #805/#1098: the remediated delegation path requires an aged
+        // balance checkpoint before any weight is contributed. The legacy
+        // (pre-remediation) test delegated straight from a funded-but-not-aged
+        // address; that path now fails closed with InsufficientHoldingPeriod.
+        checkpoint_and_age(&t, a);
     }
 
     t.contract.delegate_votes(&nodes[0], &nodes[1]);
     t.contract.delegate_votes(&nodes[1], &nodes[2]);
     t.contract.delegate_votes(&nodes[2], &nodes[3]);
 
-    // Adding one more should exceed the cap of 3
+    // Issue #1098: three edges == the cap, so the chain is accepted as-is.
+    assert_eq!(t.contract.get_delegate(&nodes[0]), Some(nodes[1].clone()));
+    assert_eq!(t.contract.get_delegate(&nodes[1]), Some(nodes[2].clone()));
+    assert_eq!(t.contract.get_delegate(&nodes[2]), Some(nodes[3].clone()));
+    assert_eq!(t.contract.get_delegate(&nodes[3]), None);
 }
 
 #[test]
-#[should_panic]
 fn test_max_delegation_depth_cap_exceeded_panics() {
     extern crate std;
     let t = setup();
     t.env.mock_all_auths();
     t.contract.set_max_delegation_depth(&3);
 
-    let nodes: std::vec::Vec<soroban_sdk::Address> = (0..6)
+    let nodes: std::vec::Vec<soroban_sdk::Address> = (0..5)
         .map(|_| soroban_sdk::Address::generate(&t.env))
         .collect();
+    // Issue #805/#1098: age each node's checkpoint so the remediated delegation
+    // guard lets the depth check (not the holding-period guard) be the failure
+    // under test.
+    for a in &nodes {
+        t.gov_token_admin.mint(a, &100);
+        checkpoint_and_age(&t, a);
+    }
+    // Chain 0 -> 1 -> 2 -> 3 is exactly `max_depth` (3) edges: allowed.
+    t.contract.delegate_votes(&nodes[0], &nodes[1]);
     t.contract.delegate_votes(&nodes[1], &nodes[2]);
     t.contract.delegate_votes(&nodes[2], &nodes[3]);
-    t.contract.delegate_votes(&nodes[3], &nodes[4]);
-    t.contract.delegate_votes(&nodes[4], &nodes[5]);
-    t.contract.delegate_votes(&nodes[0], &nodes[1]); // should panic: walk from nodes[1] exceeds max_depth of 3
+
+    // Issue #1098: appending 3 -> 4 would make node 0's chain 4 edges long.
+    // The remediated guard observes the delegator's inbound depth (not just the
+    // delegate's forward chain, which is empty here) and rejects with the
+    // typed error rather than the host's numeric panic.
+    let res = t.contract.try_delegate_votes(&nodes[3], &nodes[4]);
+    assert_eq!(
+        res,
+        Err(Ok(GovernanceError::MaxDelegationDepthExceeded))
+    );
+
+    // The rejected edge left no trace.
+    assert_eq!(t.contract.get_delegate(&nodes[3]), None);
+}
+
+#[test]
+fn test_delegation_depth_relaxes_after_undelegate() {
+    extern crate std;
+    let t = setup();
+    t.env.mock_all_auths();
+    t.contract.set_max_delegation_depth(&3);
+
+    let nodes: std::vec::Vec<soroban_sdk::Address> = (0..5)
+        .map(|_| soroban_sdk::Address::generate(&t.env))
+        .collect();
+    for a in &nodes {
+        t.gov_token_admin.mint(a, &100);
+        checkpoint_and_age(&t, a);
+    }
+
+    // 0 -> 1 -> 2 -> 3 is exactly the cap.
+    t.contract.delegate_votes(&nodes[0], &nodes[1]);
+    t.contract.delegate_votes(&nodes[1], &nodes[2]);
+    t.contract.delegate_votes(&nodes[2], &nodes[3]);
+
+    // Node 3 already sits 3 hops deep (0 -> 1 -> 2 -> 3), so extending it with
+    // 3 -> 4 would produce a 4-edge chain: rejected.
+    assert_eq!(
+        t.contract.try_delegate_votes(&nodes[3], &nodes[4]),
+        Err(Ok(GovernanceError::MaxDelegationDepthExceeded))
+    );
+
+    // Issue #1098: undelegating the head must drop the 0 -> 1 reverse edge, so
+    // node 3's inbound depth relaxes to 2 (1 -> 2 -> 3) and the same edge is
+    // now legal.
+    t.contract.undelegate_votes(&nodes[0]);
+    t.contract.delegate_votes(&nodes[3], &nodes[4]); // 1 -> 2 -> 3 -> 4 (depth 3)
+
+    assert_eq!(t.contract.get_delegate(&nodes[3]), Some(nodes[4].clone()));
+}
+
+#[test]
+fn test_delegation_depth_relaxes_after_redelegation() {
+    extern crate std;
+    let t = setup();
+    t.env.mock_all_auths();
+    t.contract.set_max_delegation_depth(&3);
+
+    let nodes: std::vec::Vec<soroban_sdk::Address> = (0..5)
+        .map(|_| soroban_sdk::Address::generate(&t.env))
+        .collect();
+    for a in &nodes {
+        t.gov_token_admin.mint(a, &100);
+        checkpoint_and_age(&t, a);
+    }
+
+    t.contract.delegate_votes(&nodes[0], &nodes[1]);
+    t.contract.delegate_votes(&nodes[1], &nodes[2]);
+    t.contract.delegate_votes(&nodes[2], &nodes[3]);
+
+    // Node 3 is 3 hops deep, so this extension is rejected.
+    assert_eq!(
+        t.contract.try_delegate_votes(&nodes[3], &nodes[4]),
+        Err(Ok(GovernanceError::MaxDelegationDepthExceeded))
+    );
+
+    // Re-delegate node 0 away from node 1. The 0 -> 1 reverse edge must be
+    // removed from node 1's predecessor set; node 3's inbound depth relaxes to
+    // 2 (via 1 -> 2 -> 3) and the extension becomes legal. Stale reverse
+    // adjacency would keep the inbound depth at 3 and wrongly reject it.
+    t.contract.delegate_votes(&nodes[0], &nodes[2]);
+    t.contract.delegate_votes(&nodes[3], &nodes[4]); // 1 -> 2 -> 3 -> 4 (depth 3)
+
+    assert_eq!(t.contract.get_delegate(&nodes[0]), Some(nodes[2].clone()));
+    assert_eq!(t.contract.get_delegate(&nodes[3]), Some(nodes[4].clone()));
 }
 
 #[test]
@@ -794,6 +1300,8 @@ fn test_redelegation_moves_weight_to_new_delegate() {
     let t = setup();
     let voter_c = Address::generate(&t.env);
     t.gov_token_admin.mint(&voter_c, &500);
+    // Issue #805: voter_c votes below, so its checkpoint must predate the proposal.
+    checkpoint_and_age(&t, &voter_c);
 
     t.contract.delegate_votes(&t.voter_a, &t.voter_b); // A → B
     t.contract.delegate_votes(&t.voter_a, &voter_c); // A → C (re-delegate)
@@ -836,7 +1344,9 @@ fn test_undelegate_votes_emits_votes_undelegated_event() {
 fn test_zero_balance_voter_with_delegation_can_vote() {
     let t = setup();
     let receiver = Address::generate(&t.env);
-    // receiver has 0 own tokens
+    // receiver has 0 own tokens. Issue #805: even a zero-balance voter needs
+    // an aged (zero) checkpoint before it can vote with delegated weight.
+    checkpoint_and_age(&t, &receiver);
 
     t.contract.delegate_votes(&t.voter_a, &receiver);
 
@@ -1134,7 +1644,6 @@ fn test_emit_timelock_schedule_and_execution_events() {
 }
 
 #[test]
-#[should_panic]
 fn test_execute_failed_proposal_fails() {
     let t = setup();
     let id = create_fee_proposal(&t);
@@ -1145,8 +1654,9 @@ fn test_execute_failed_proposal_fails() {
     ledger.timestamp = voting_end + 1;
     t.env.ledger().set(ledger);
 
-    // Execution should panic because quorum is not met (QuorumNotReached)
+    // Issue #1007: quorum miss commits `Rejected` instead of reverting.
     t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Rejected);
 }
 
 #[test]
@@ -1354,6 +1864,8 @@ fn test_veto_power_enabled_after_init() {
 #[test]
 fn test_disable_veto_power_succeeds() {
     let t = setup();
+    // Issue #981: an active timelock is a precondition for disabling the veto.
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
     t.contract.disable_veto_power();
     assert!(!t.contract.is_veto_power_enabled());
 }
@@ -1365,7 +1877,8 @@ fn test_veto_after_disable_returns_error() {
     setup_veto_multisig(&t);
     let id = create_fee_proposal(&t);
 
-    // Governance disables veto power.
+    // Governance disables veto power (Issue #981: timelock must be active).
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
     t.contract.disable_veto_power();
 
     // Admin tries to veto — must fail.
@@ -1373,6 +1886,66 @@ fn test_veto_after_disable_returns_error() {
         GovContract::veto_proposal(t.env.clone(), t.admin.clone(), id, reason_hash(&t.env))
     });
     assert_eq!(res, Err(GovernanceError::VetoPowerDisabled));
+}
+
+// ── Issue #1099: durable veto approval receipts ──────────────────────────────
+
+/// A collected veto approval must survive archival of the temporary approval
+/// list, and must not be re-countable by the same signer.
+#[test]
+fn test_veto_approval_receipt_survives_archival_and_dedups() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+
+    let signer_a = t.admin.clone();
+    let signer_b = Address::generate(&t.env);
+    let signers = soroban_sdk::vec![&t.env, signer_a.clone(), signer_b.clone()];
+    t.contract.configure_veto_multisig(&signers, &2);
+
+    // First approval: below threshold, proposal stays Active.
+    t.contract
+        .veto_proposal(&signer_a, &id, &reason_hash(&t.env));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Active);
+
+    let receipt = StorageKey::VetoApprovalReceipt(id, signer_a.clone());
+    let mirror_written = t.env.as_contract(&t.contract.address, || {
+        t.env.storage().persistent().has(&receipt)
+    });
+    assert!(mirror_written, "#1099: per-signer veto receipt must be durable");
+
+    // Simulate host archival of the temporary approval list.
+    let approvals_key = StorageKey::VetoApprovals(id);
+    t.env.as_contract(&t.contract.address, || {
+        t.env.storage().temporary().remove(&approvals_key);
+    });
+
+    // The approval is still counted from the durable mirror.
+    let approvals = t.contract.get_veto_approvals(&id);
+    assert_eq!(approvals.len(), 1);
+    assert!(approvals.contains(&signer_a));
+
+    // Re-approving is rejected despite the archived temporary list.
+    let res = t.env.as_contract(&t.contract.address, || {
+        GovContract::veto_proposal(t.env.clone(), signer_a.clone(), id, reason_hash(&t.env))
+    });
+    assert_eq!(res, Err(GovernanceError::VetoAlreadyApproved));
+
+    // Second distinct signer reaches the threshold and executes the veto.
+    t.contract
+        .veto_proposal(&signer_b, &id, &reason_hash(&t.env));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Vetoed);
+
+    // Receipts are cleared once the veto settles.
+    assert!(t.contract.get_veto_approvals(&id).is_empty());
+    let cleared = t.env.as_contract(&t.contract.address, || {
+        !t.env.storage().persistent().has(&receipt)
+    });
+    assert!(cleared, "#1099: veto receipts cleared after execution");
+
+    let res = t.env.as_contract(&t.contract.address, || {
+        GovContract::veto_proposal(t.env.clone(), signer_b.clone(), id, reason_hash(&t.env))
+    });
+    assert_eq!(res, Err(GovernanceError::NotVetoable));
 }
 
 /// Veto of a non-existent proposal returns ProposalNotFound.
@@ -1611,33 +2184,33 @@ fn test_list_proposals_pagination_and_ordering() {
     }
 
     // Test page 0, size 10 (should return ids 25 down to 16)
-    let page0 = t.contract.list_proposals(&None, &0, &10);
+    let page0 = t.contract.list_proposals(&None, &None, &10);
     assert_eq!(page0.len(), 10);
     assert_eq!(page0.get(0).unwrap().id, 25);
     assert_eq!(page0.get(9).unwrap().id, 16);
 
-    // Test page 1, size 10 (should return ids 15 down to 6)
-    let page1 = t.contract.list_proposals(&None, &1, &10);
+    // Test page 1 using cursor from page 0, size 10 (should return ids 15 down to 6)
+    let page1 = t.contract.list_proposals(&None, &Some(16), &10);
     assert_eq!(page1.len(), 10);
     assert_eq!(page1.get(0).unwrap().id, 15);
     assert_eq!(page1.get(9).unwrap().id, 6);
 
-    // Test page 2, size 10 (should return ids 5 down to 1)
-    let page2 = t.contract.list_proposals(&None, &2, &10);
+    // Test page 2 using cursor from page 1, size 10 (should return ids 5 down to 1)
+    let page2 = t.contract.list_proposals(&None, &Some(6), &10);
     assert_eq!(page2.len(), 5);
     assert_eq!(page2.get(0).unwrap().id, 5);
     assert_eq!(page2.get(4).unwrap().id, 1);
 
-    // Test empty page
-    let page3 = t.contract.list_proposals(&None, &3, &10);
+    // Test empty page (cursor at or below 1)
+    let page3 = t.contract.list_proposals(&None, &Some(1), &10);
     assert_eq!(page3.len(), 0);
 
     // Test zero page size
-    let page_zero = t.contract.list_proposals(&None, &0, &0);
+    let page_zero = t.contract.list_proposals(&None, &None, &0);
     assert_eq!(page_zero.len(), 0);
 
     // Test max page size enforced (request 30, get 20)
-    let page_max = t.contract.list_proposals(&None, &0, &30);
+    let page_max = t.contract.list_proposals(&None, &None, &30);
     assert_eq!(page_max.len(), 20);
     assert_eq!(page_max.get(0).unwrap().id, 25);
     assert_eq!(page_max.get(19).unwrap().id, 6);
@@ -1687,37 +2260,91 @@ fn test_list_proposals_status_filtering() {
     // List active
     let active_list = t
         .contract
-        .list_proposals(&Some(ProposalStatus::Active), &0, &10);
+        .list_proposals(&Some(ProposalStatus::Active), &None, &10);
     assert_eq!(active_list.len(), 1);
     assert_eq!(active_list.get(0).unwrap().id, id1);
 
     // List vetoed
     let vetoed_list = t
         .contract
-        .list_proposals(&Some(ProposalStatus::Vetoed), &0, &10);
+        .list_proposals(&Some(ProposalStatus::Vetoed), &None, &10);
     assert_eq!(vetoed_list.len(), 1);
     assert_eq!(vetoed_list.get(0).unwrap().id, id2);
 
     // List rejected
     let rejected_list = t
         .contract
-        .list_proposals(&Some(ProposalStatus::Rejected), &0, &10);
+        .list_proposals(&Some(ProposalStatus::Rejected), &None, &10);
     assert_eq!(rejected_list.len(), 1);
     assert_eq!(rejected_list.get(0).unwrap().id, id3);
 
     // List passed (none)
     let passed_list = t
         .contract
-        .list_proposals(&Some(ProposalStatus::Passed), &0, &10);
+        .list_proposals(&Some(ProposalStatus::Passed), &None, &10);
     assert_eq!(passed_list.len(), 0);
 
     // List all
-    let all_list = t.contract.list_proposals(&None, &0, &10);
+    let all_list = t.contract.list_proposals(&None, &None, &10);
     assert_eq!(all_list.len(), 3);
     // Order is most recent first (id3, id2, id1)
     assert_eq!(all_list.get(0).unwrap().id, id3);
     assert_eq!(all_list.get(1).unwrap().id, id2);
     assert_eq!(all_list.get(2).unwrap().id, id1);
+}
+
+#[test]
+fn test_list_proposals_concurrent_write_stability() {
+    let t = setup();
+    let action = ProposalAction::UpdateFeeRate(100);
+
+    // Create 20 baseline proposals (ids 1..=20).
+    for _ in 0..20 {
+        t.contract
+            .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &0);
+    }
+
+    // Full unpaginated baseline read of the 20 proposals (most-recent-first: ids 20 down to 1).
+    let unpaginated = t.contract.list_proposals(&None, &None, &20);
+    assert_eq!(unpaginated.len(), 20);
+
+    // Fetch page 1 (cursor: None, page_size: 10) -> returns ids 20 down to 11.
+    let page1 = t.contract.list_proposals(&None, &None, &10);
+    assert_eq!(page1.len(), 10);
+    assert_eq!(page1.get(0).unwrap().id, 20);
+    let last_id_page1 = page1.get(9).unwrap().id;
+    assert_eq!(last_id_page1, 11);
+
+    // Concurrently create a new proposal (id 21) while client was between page 1 and page 2.
+    let new_id = t
+        .contract
+        .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &0);
+    assert_eq!(new_id, 21);
+
+    // Fetch page 2 using the stable cursor from the end of page 1 (cursor: Some(11), page_size: 10).
+    let page2 = t.contract.list_proposals(&None, &Some(last_id_page1), &10);
+    assert_eq!(page2.len(), 10);
+    assert_eq!(page2.get(0).unwrap().id, 10);
+    assert_eq!(page2.get(9).unwrap().id, 1);
+
+    // Confirm no proposal from the original dataset is skipped or duplicated across the two calls.
+    let mut combined_ids = soroban_sdk::Vec::new(&t.env);
+    for p in page1.iter() {
+        combined_ids.push_back(p.id);
+    }
+    for p in page2.iter() {
+        assert!(
+            !combined_ids.contains(&p.id),
+            "proposal {} duplicated across paginated calls",
+            p.id
+        );
+        combined_ids.push_back(p.id);
+    }
+
+    assert_eq!(combined_ids.len(), 20);
+    for i in 0..20 {
+        assert_eq!(combined_ids.get(i).unwrap(), unpaginated.get(i).unwrap().id);
+    }
 }
 
 // ── Issue #545: UpdateDecayParams proposal ──────────────────────────────────
@@ -2085,12 +2712,12 @@ fn test_upgrade_contract_upgrades_reputation_bonus_and_cannot_replay() {
         &Symbol::new(&t.env, "instance_get"),
         vec![&t.env, reputation_bonus::config::ConfigKey::Config.into_val(&t.env)],
     );
-    assert_eq!(config.map(|c| c.high_rep_threshold), Some(700));
+    assert_eq!(config.map(|c| c.high_rep_threshold), Some(70));
 
     // Replay: an executed proposal cannot run again.
     assert_eq!(
         t.contract.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::AlreadyResolved))
+        Err(Ok(GovernanceError::ProposalAlreadyExecuted))
     );
 }
 
@@ -2107,7 +2734,7 @@ fn test_upgrade_contract_failure_leaves_proposal_passed() {
     advance_ledger_sequence(&t.env, MIN_UPGRADE_EXECUTION_DELAY_LEDGERS + 1);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::ExecutionFailed))
+        Ok(Ok(()))
     );
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 }
@@ -2125,8 +2752,9 @@ fn test_upgrade_contract_rejected_when_governance_is_not_authority() {
     t.env.set_auths(&[]);
     assert_eq!(
         t.contract.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::ExecutionFailed))
+        Ok(Ok(()))
     );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
     assert_eq!(
         ReputationBonusContractClient::new(&t.env, &foreign).get_storage_version(),
         reputation_bonus::config::CURRENT_STORAGE_VERSION
@@ -2334,6 +2962,7 @@ fn test_linear_voting_weight_unchanged_when_disabled() {
     let t = setup();
     let whale = Address::generate(&t.env);
     t.gov_token_admin.mint(&whale, &10_000);
+    checkpoint_and_age(&t, &whale);
 
     let id = create_fee_proposal(&t);
     t.contract.cast_vote(&whale, &id, &true);
@@ -2352,6 +2981,7 @@ fn test_quadratic_voting_weight_is_sqrt_of_balance() {
 
     let whale = Address::generate(&t.env);
     t.gov_token_admin.mint(&whale, &10_000); // sqrt(10_000) = 100
+    checkpoint_and_age(&t, &whale);
 
     let id = create_fee_proposal(&t);
     t.contract.cast_vote(&whale, &id, &true);
@@ -2372,6 +3002,8 @@ fn test_quadratic_voting_reduces_whale_dominance_ratio() {
     let minnow = Address::generate(&t.env);
     t.gov_token_admin.mint(&whale, &1_000_000); // sqrt = 1_000
     t.gov_token_admin.mint(&minnow, &10_000); // sqrt = 100
+    checkpoint_and_age(&t, &whale);
+    checkpoint_and_age(&t, &minnow);
 
     let id_whale = create_fee_proposal(&t);
     t.contract.cast_vote(&whale, &id_whale, &true);
@@ -2411,6 +3043,18 @@ fn test_quadratic_voting_realistic_distribution_audit() {
         t.gov_token_admin.mint(&a, &5_000);
         shrimps.push(a);
     }
+
+    // Issue #805: every voting address needs a checkpoint predating the proposal.
+    t.contract.checkpoint_balance(&whale);
+    for dolphin in &dolphins {
+        t.contract.checkpoint_balance(dolphin);
+    }
+    for shrimp in &shrimps {
+        t.contract.checkpoint_balance(shrimp);
+    }
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    t.env.ledger().set(ledger);
 
     t.contract.set_quadratic_voting_enabled(&true);
 
@@ -2470,6 +3114,7 @@ fn test_get_applied_vote_weight_returns_quadratic_receipt() {
 
     let whale = Address::generate(&t.env);
     t.gov_token_admin.mint(&whale, &10_000); // sqrt = 100
+    checkpoint_and_age(&t, &whale);
 
     let id = create_fee_proposal(&t);
     assert_eq!(t.contract.get_applied_vote_weight(&id, &whale), None);
@@ -2567,6 +3212,13 @@ fn setup_with_failing_iln() -> FailingGovTestEnv {
     );
     let contract = GovContractClient::new(&env, &contract_id);
 
+    // Issue #805: age the voter's checkpoint so the execution-path tests
+    // exercise the eligible path.
+    contract.checkpoint_balance(&voter);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
     FailingGovTestEnv {
         env,
         contract,
@@ -2607,7 +3259,7 @@ fn test_execute_proposal_call_failure_reverts_to_passed() {
     let res_exec = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    assert_eq!(res_exec, Err(GovernanceError::ExecutionFailed));
+    assert_eq!(res_exec, Ok(()));
     assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 }
 
@@ -2639,7 +3291,7 @@ fn test_execute_proposal_failure_allows_repeated_retry() {
         let res = t.env.as_contract(&t.contract.address, || {
             GovContract::execute_proposal(t.env.clone(), id)
         });
-        assert_eq!(res, Err(GovernanceError::ExecutionFailed));
+        assert_eq!(res, Ok(()));
         assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
     }
 }
@@ -2669,7 +3321,8 @@ fn test_execute_proposal_failure_emits_event() {
     let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    assert_eq!(res, Err(GovernanceError::ExecutionFailed));
+    // Issue #1007: `Ok`, so the failure event is committed.
+    assert_eq!(res, Ok(()));
     let all_events = t.env.events().all();
     assert!(
         !all_events.events().is_empty(),
@@ -2713,9 +3366,9 @@ fn test_governance_reputation_bonus_params_e2e() {
     let t = setup();
     let hash = dummy_hash(&t.env);
 
-    // Baseline set in setup(): high_rep_threshold=700, bonus_bps=100,
+    // Baseline set in setup(): high_rep_threshold=70, bonus_bps=100,
     // min_discount_rate_bps=50. Propose a genuine change to all three.
-    let new_threshold = 800_u32;
+    let new_threshold = 80_u32;
     let new_bonus_bps = 150_u32;
     let new_min_discount_rate_bps = 75_u32;
 
@@ -2756,7 +3409,7 @@ fn test_governance_reputation_bonus_params_e2e() {
     // reputation_bonus's Config must still hold the pre-proposal values —
     // nothing should change before the timelock actually expires.
     let mid_config = t.rep_contract.get_config();
-    assert_eq!(mid_config.high_rep_threshold, 700);
+    assert_eq!(mid_config.high_rep_threshold, 70);
     assert_eq!(mid_config.bonus_bps, 100);
     assert_eq!(mid_config.min_discount_rate_bps, 50);
 
@@ -2859,11 +3512,13 @@ fn test_deposit_forfeited_on_reject_quorum_not_reached() {
     t.contract.set_min_proposal_deposit(&200);
     let sink = Address::generate(&t.env);
     t.contract.set_proposal_deposit_sink(&Some(sink.clone()));
-    let id = create_fee_proposal(&t);
-    let proposer_before_forfeit = t.gov_token.balance(&t.proposer);
-    // Only 500 votes vs quorum 1_000 -> expired without quorum.
+    // Only 500 votes vs quorum 1_000 -> expired without quorum. Fund +
+    // checkpoint + age before creating the proposal (Issue #805).
     let voter = Address::generate(&t.env);
     t.gov_token_admin.mint(&voter, &500);
+    checkpoint_and_age(&t, &voter);
+    let id = create_fee_proposal(&t);
+    let proposer_before_forfeit = t.gov_token.balance(&t.proposer);
     t.contract.cast_vote(&voter, &id, &true);
     let mut ledger = t.env.ledger().get();
     ledger.timestamp += 259_201;
@@ -2871,11 +3526,8 @@ fn test_deposit_forfeited_on_reject_quorum_not_reached() {
     let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    assert_eq!(res, Err(GovernanceError::QuorumNotReached));
-    assert_eq!(
-        t.contract.get_proposal(&id).status,
-        ProposalStatus::Rejected
-    );
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Rejected);
     // Proposer not refunded; sink received the forfeit.
     assert_eq!(t.gov_token.balance(&t.proposer), proposer_before_forfeit);
     assert_eq!(t.gov_token.balance(&sink), 200);
@@ -2897,11 +3549,8 @@ fn test_deposit_forfeited_on_majority_reject() {
     let res = t.env.as_contract(&t.contract.address, || {
         GovContract::execute_proposal(t.env.clone(), id)
     });
-    assert_eq!(res, Err(GovernanceError::ProposalRejected));
-    assert_eq!(
-        t.contract.get_proposal(&id).status,
-        ProposalStatus::Rejected
-    );
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Rejected);
     assert_eq!(t.gov_token.balance(&sink), 100);
     assert!(t.contract.is_proposal_deposit_settled(&id));
 }
@@ -2911,6 +3560,180 @@ fn test_set_min_proposal_deposit_rejects_negative() {
     let t = setup();
     let res = t.contract.try_set_min_proposal_deposit(&-1);
     assert_eq!(res, Err(Ok(GovernanceError::InvalidProposalDeposit)));
+}
+
+// ── Issue #805: flash-loan-resistant first-vote snapshot ────────────────────
+
+/// Repro of the Issue #805 attack shape: flash-borrowed funds arrive in the
+/// same transaction as the voter's first-ever vote, so no pre-proposal
+/// checkpoint exists. The vote must be rejected, not snapshotted.
+#[test]
+fn test_first_vote_without_aged_checkpoint_rejected() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    let attacker = Address::generate(&t.env);
+    // Simulated flash funds: minted in the same ledger as the vote.
+    t.gov_token_admin.mint(&attacker, &50_000);
+    let res = t.contract.try_cast_vote(&attacker, &id, &true);
+    assert_eq!(res, Err(Ok(GovernanceError::InsufficientHoldingPeriod)));
+}
+
+/// An aged checkpoint bounds the vote to proven funds: inflating the live
+/// balance after checkpointing (the flash-loan shape) does not inflate the
+/// recorded weight, which stays at `min(checkpoint, current)`.
+#[test]
+fn test_aged_checkpoint_bounds_post_checkpoint_inflation() {
+    let t = setup();
+    let holder = Address::generate(&t.env);
+    t.gov_token_admin.mint(&holder, &1_000);
+    checkpoint_and_age(&t, &holder);
+
+    let id = create_fee_proposal(&t);
+    // Flash-loan shape: balance explodes between checkpoint and vote.
+    t.gov_token_admin.mint(&holder, &99_000);
+    t.contract.cast_vote(&holder, &id, &true);
+
+    let p = t.contract.get_proposal(&id);
+    assert_eq!(p.votes_for, 1_000); // proven funds, not the inflated 100_000
+    let snapshot: i128 = t.env.as_contract(&t.contract.address, || {
+        t.env
+            .storage()
+            .persistent()
+            .get(&StorageKey::VoteWeightSnapshot(id, holder.clone()))
+            .unwrap()
+    });
+    assert_eq!(snapshot, 1_000);
+}
+
+/// Honest steady-state flow: checkpoint, wait out the holding period, then
+/// vote with the full balance on a later proposal.
+#[test]
+fn test_checkpoint_then_vote_carries_full_weight() {
+    let t = setup();
+    let holder = Address::generate(&t.env);
+    t.gov_token_admin.mint(&holder, &2_500);
+    checkpoint_and_age(&t, &holder);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&holder, &id, &true);
+
+    let p = t.contract.get_proposal(&id);
+    assert_eq!(p.votes_for, 2_500);
+}
+
+/// `checkpoint_balance` records the live balance and ledger, and both are
+/// queryable for indexers and front-ends.
+#[test]
+fn test_checkpoint_balance_is_queryable() {
+    let t = setup();
+    let holder = Address::generate(&t.env);
+    t.gov_token_admin.mint(&holder, &1_750);
+    assert_eq!(t.contract.get_voter_checkpoint(&holder), None);
+    t.contract.checkpoint_balance(&holder);
+    let cp = t.contract.get_voter_checkpoint(&holder).unwrap();
+    assert_eq!(cp.balance, 1_750);
+    assert_eq!(cp.ledger, t.env.ledger().sequence());
+    assert_eq!(
+        t.contract.get_proposal_created_ledger(&create_fee_proposal(&t)),
+        Some(t.env.ledger().sequence())
+    );
+}
+
+/// Delegation entries are gated too: a fresh flash-funded address cannot
+/// permanently inflate a terminal's `DelegatedToMe` tally.
+#[test]
+fn test_delegate_without_aged_checkpoint_rejected() {
+    let t = setup();
+    let attacker = Address::generate(&t.env);
+    t.gov_token_admin.mint(&attacker, &50_000);
+    let res = t.contract.try_delegate_votes(&attacker, &t.voter_b);
+    assert_eq!(res, Err(Ok(GovernanceError::InsufficientHoldingPeriod)));
+    // No tally was written.
+    let p = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_b, &p, &true);
+    assert_eq!(t.contract.get_proposal(&p).votes_for, 2_000);
+}
+
+// ── Issue #808: quorum reads the on-chain-tracked total supply ─────────────
+
+/// The quorum denominator is the stored `GovTokenTotalSupply` (seeded at
+/// `initialize`, updatable only via the ILN-gated
+/// `set_gov_token_total_supply`) — never a caller-supplied argument.
+/// Expanding the tracked supply mid-window (the mint case) raises quorum;
+/// shrinking it (the burn case) lowers quorum.
+#[test]
+fn test_quorum_uses_stored_total_supply_across_supply_changes() {
+    let t = setup();
+
+    // Mint case: tracked supply 100_000 → quorum 10_000; voter_a's 1_000
+    // falls short even though it met quorum at the seeded 10_000.
+    t.contract.set_gov_token_total_supply(&100_000);
+    assert_eq!(t.contract.get_gov_token_total_supply(), 100_000);
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += 259_201;
+    t.env.ledger().set(ledger);
+    let res = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    // Issue #1007: a quorum miss commits `Rejected` and returns `Ok`.
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        t.contract.get_proposal(&id).status,
+        ProposalStatus::Rejected
+    );
+
+    // Burn case: tracked supply 5_000 → quorum 500; the same 1_000 vote now
+    // passes and executes.
+    t.contract.set_gov_token_total_supply(&5_000);
+    let id2 = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_a, &id2, &true);
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += 259_201;
+    t.env.ledger().set(ledger);
+    let res2 = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id2)
+    });
+    assert!(res2.is_ok());
+    advance_ledger_sequence(&t.env, 1);
+    let res2 = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id2)
+    });
+    assert!(res2.is_ok());
+    assert_eq!(
+        t.contract.get_proposal(&id2).status,
+        ProposalStatus::Executed
+    );
+}
+
+// ── Issue #809: quadratic Sybil-split containment ───────────────────────────
+
+/// Splitting one balance across N addresses multiplies quadratic weight by
+/// ~sqrt(N) — but only for addresses that *vote*. Every Sybil still needs
+/// its own aged pre-proposal checkpoint, so a flash-funded Sybil swarm
+/// cannot materialise inside one transaction: uncheckpointed Sybils are
+/// rejected and contribute nothing.
+#[test]
+fn test_quadratic_sybil_split_needs_aged_checkpoint_per_address() {
+    let t = setup();
+    t.contract.set_quadratic_voting_enabled(&true);
+
+    // Attacker splits 10_000 across two Sybils; only the first ages a checkpoint.
+    let sybil_a = Address::generate(&t.env);
+    let sybil_b = Address::generate(&t.env);
+    t.gov_token_admin.mint(&sybil_a, &5_000);
+    t.gov_token_admin.mint(&sybil_b, &5_000);
+    checkpoint_and_age(&t, &sybil_a);
+
+    let id = create_fee_proposal(&t);
+    // isqrt(5_000) = 70 (70^2 = 4900, 71^2 = 5041).
+    t.contract.cast_vote(&sybil_a, &id, &true);
+    let res = t.contract.try_cast_vote(&sybil_b, &id, &true);
+    assert_eq!(res, Err(Ok(GovernanceError::InsufficientHoldingPeriod)));
+
+    let p = t.contract.get_proposal(&id);
+    assert_eq!(p.votes_for, 70); // only the aged Sybil counted
 }
 
 // ── #844 / #1447: no pre-init window ──────────────────────────────
@@ -2926,4 +3749,1497 @@ fn test_deploy_without_constructor_args_is_rejected() {
         env.register(GovContract, ());
     }));
     assert!(res.is_err());
+}
+
+// ── Issue #983: Prevent delay reduction from bypassing scheduled proposals ──
+
+#[test]
+fn test_delay_reduction_blocked_while_proposals_scheduled() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    let voting_end = t.contract.get_proposal(&id).voting_end;
+    ledger.timestamp = voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    // Schedule proposal (transitions Active -> Passed, eta_ledger = initial + 100)
+    t.contract.execute_proposal(&id);
+    let p = t.contract.get_proposal(&id);
+    assert_eq!(p.status, ProposalStatus::Passed);
+
+    // Attempting to reduce delay to 50 while current_ledger < max_scheduled_eta must fail
+    let res = t.contract.try_set_execution_delay(&t.admin, &50);
+    assert_eq!(res, Err(Ok(GovernanceError::DelayReductionBypassesScheduled)));
+
+    // Increasing delay is always safe and permitted
+    let res_inc = t.contract.try_set_execution_delay(&t.admin, &150);
+    assert!(res_inc.is_ok());
+}
+
+#[test]
+fn test_delay_reduction_allowed_after_timelock_elapsed() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    let voting_end = t.contract.get_proposal(&id).voting_end;
+    ledger.timestamp = voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    t.contract.execute_proposal(&id);
+
+    // Advance ledger past the timelock
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 101;
+    t.env.ledger().set(ledger);
+
+    // Now delay reduction is allowed because current_ledger >= max_scheduled_eta
+    let res = t.contract.try_set_execution_delay(&t.admin, &50);
+    assert!(res.is_ok());
+    assert_eq!(t.contract.get_execution_delay(), 50);
+}
+
+#[test]
+fn test_scheduled_eta_cannot_bypass_earlier_scheduled_proposals() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+
+    let id1 = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id1, &true);
+    t.contract.cast_vote(&t.voter_a, &id1, &true);
+
+    let mut ledger = t.env.ledger().get();
+    let voting_end = t.contract.get_proposal(&id1).voting_end;
+    ledger.timestamp = voting_end + 1;
+    t.env.ledger().set(ledger);
+
+    t.contract.execute_proposal(&id1);
+    let p1 = t.contract.get_proposal(&id1);
+    let eta1 = p1.eta_ledger;
+
+    // Second proposal created and scheduled
+    let id2 = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id2, &true);
+    t.contract.cast_vote(&t.voter_a, &id2, &true);
+
+    let mut ledger = t.env.ledger().get();
+    let voting_end2 = t.contract.get_proposal(&id2).voting_end;
+    ledger.timestamp = voting_end2 + 1;
+    t.env.ledger().set(ledger);
+
+    t.contract.execute_proposal(&id2);
+    let p2 = t.contract.get_proposal(&id2);
+    // eta2 must be >= eta1, preventing bypass
+    assert!(p2.eta_ledger >= eta1);
+}
+
+// ── Issue #984: Add emergency pause semantics that cannot skip timelock ──────
+
+#[test]
+fn test_emergency_pause_blocks_execution() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &10);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += VOTING_PERIOD_SECS + 1;
+    t.env.ledger().set(ledger);
+
+    // Pause contract
+    t.contract.pause(&t.admin);
+    assert!(t.contract.is_paused());
+
+    // Execution is blocked while paused
+    let res = t.contract.try_execute_proposal(&id);
+    assert_eq!(res, Err(Ok(GovernanceError::ContractPaused)));
+}
+
+#[test]
+fn test_emergency_pause_cannot_skip_timelock_on_unpause() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += VOTING_PERIOD_SECS + 1;
+    t.env.ledger().set(ledger);
+
+    // Schedule proposal
+    t.contract.execute_proposal(&id);
+
+    // Admin emergency pauses
+    t.contract.pause(&t.admin);
+
+    // While paused, execution fails with ContractPaused
+    let res = t.contract.try_execute_proposal(&id);
+    assert_eq!(res, Err(Ok(GovernanceError::ContractPaused)));
+
+    // Admin unpauses — but timelock has NOT elapsed yet!
+    t.contract.unpause(&t.admin);
+    assert!(!t.contract.is_paused());
+
+    // Execution MUST NOT skip timelock: returns TimelockNotExpired
+    let res_unpaused = t.contract.try_execute_proposal(&id);
+    assert_eq!(res_unpaused, Err(Ok(GovernanceError::TimelockNotExpired)));
+
+    // Advance sequence past timelock
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 101;
+    t.env.ledger().set(ledger);
+
+    // Now execution succeeds
+    let res_final = t.contract.try_execute_proposal(&id);
+    assert!(res_final.is_ok());
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_non_admin_cannot_pause() {
+    let t = setup();
+    let non_admin = Address::generate(&t.env);
+    let res = t.contract.try_pause(&non_admin);
+    assert_eq!(res, Err(Ok(GovernanceError::Unauthorized)));
+}
+
+// ── Issue #986: Add replay protection for delayed executions ────────────────
+
+#[test]
+fn test_delayed_execution_replay_protection() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &50);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += VOTING_PERIOD_SECS + 1;
+    t.env.ledger().set(ledger);
+
+    t.contract.execute_proposal(&id);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 51;
+    t.env.ledger().set(ledger);
+
+    assert_eq!(t.contract.get_execution_nonce(), 0);
+    assert!(!t.contract.is_proposal_executed(&id));
+
+    // First execution succeeds
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+    assert!(t.contract.is_proposal_executed(&id));
+    assert_eq!(t.contract.get_execution_nonce(), 1);
+
+    // Replay attempt fails with ProposalAlreadyExecuted
+    let res = t.contract.try_execute_proposal(&id);
+    assert_eq!(res, Err(Ok(GovernanceError::ProposalAlreadyExecuted)));
+}
+
+// ── Issue #988: Require explicit consent for veto transitions ───────────────
+
+#[test]
+fn test_veto_empty_reason_hash_fails_consent() {
+    let t = setup();
+    setup_veto_multisig(&t);
+    let id = create_fee_proposal(&t);
+
+    let empty_hash = BytesN::from_array(&t.env, &[0u8; 32]);
+    let res = t.contract.try_veto_proposal(&t.admin, &id, &empty_hash);
+    assert_eq!(res, Err(Ok(GovernanceError::ConsentRequired)));
+}
+
+#[test]
+fn test_veto_reason_hash_mismatch_fails() {
+    let t = setup();
+    let signer1 = Address::generate(&t.env);
+    let signer2 = Address::generate(&t.env);
+    let signers = vec![&t.env, signer1.clone(), signer2.clone()];
+    t.contract.configure_veto_multisig(&signers, &2);
+
+    let id = create_fee_proposal(&t);
+
+    let hash_a = BytesN::from_array(&t.env, &[0xAAu8; 32]);
+    let hash_b = BytesN::from_array(&t.env, &[0xBBu8; 32]);
+
+    // Signer 1 consents with hash_a
+    t.contract.veto_proposal(&signer1, &id, &hash_a);
+    assert_eq!(t.contract.get_veto_approvals(&id).len(), 1);
+    assert_eq!(t.contract.get_veto_reason_hash(&id), Some(hash_a.clone()));
+
+    // Signer 2 tries to approve with different hash_b — fails explicit consent
+    let res = t.contract.try_veto_proposal(&signer2, &id, &hash_b);
+    assert_eq!(res, Err(Ok(GovernanceError::VetoReasonMismatch)));
+
+    // Signer 2 consents with matching hash_a — succeeds and executes veto
+    let res_ok = t.contract.try_veto_proposal(&signer2, &id, &hash_a);
+    assert!(res_ok.is_ok());
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Vetoed);
+    assert_eq!(t.contract.get_veto_reason_hash(&id), None);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// #995 execution-before-eta, #999 state monotonicity,
+// #1002 finalized votes vs deposits, #1005 administrative authorization
+// ════════════════════════════════════════════════════════════════════════════
+
+fn advance_past_voting(t: &GovTestEnv) {
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += 259_201;
+    t.env.ledger().set(ledger);
+}
+
+fn advance_ledgers(t: &GovTestEnv, n: u32) {
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += n;
+    t.env.ledger().set(ledger);
+}
+
+/// Creates a fee proposal that has voted yes and been moved Active -> Passed
+/// under the given execution delay. Returns the proposal id.
+fn passed_proposal_with_delay(t: &GovTestEnv, delay: u32) -> u64 {
+    t.contract.set_execution_delay(&t.admin, &delay);
+    let id = create_fee_proposal(t);
+    t.contract.cast_vote(&t.voter_b, &id, &true);
+    advance_past_voting(t);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    id
+}
+
+fn rank(s: &ProposalStatus) -> u32 {
+    match s {
+        ProposalStatus::Active => 0,
+        ProposalStatus::Passed => 1,
+        _ => 2,
+    }
+}
+
+// ── #995: no execution before eta ───────────────────────────────────────────
+
+#[test]
+fn test_eta_is_frozen_when_delay_is_lowered_after_passing() {
+    let t = setup();
+    let id = passed_proposal_with_delay(&t, 100);
+    let eta = t.contract.get_proposal(&id).eta_ledger;
+
+    // Adversarial: the admin tries to drop the delay after the proposal passed.
+    // The delay cannot be lowered while a proposal is scheduled.
+    assert_eq!(
+        t.contract.try_set_execution_delay(&t.admin, &0),
+        Err(Ok(GovernanceError::DelayReductionBypassesScheduled))
+    );
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    assert_eq!(t.contract.get_proposal(&id).eta_ledger, eta);
+}
+
+#[test]
+fn test_eta_boundary_one_ledger_before_and_at_eta() {
+    let t = setup();
+    let id = passed_proposal_with_delay(&t, 10);
+    let eta = t.contract.get_proposal(&id).eta_ledger;
+
+    advance_ledgers(&t, 9);
+    assert_eq!(t.env.ledger().sequence(), eta - 1);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    advance_ledgers(&t, 1);
+    assert_eq!(t.env.ledger().sequence(), eta);
+    // Issue #979: the eta ledger itself is still too early.
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+
+    advance_ledgers(&t, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_queueing_and_execution_never_happen_in_one_call_with_delay() {
+    let t = setup();
+    let id = passed_proposal_with_delay(&t, 5);
+    // Queueing call must not have executed anything.
+    assert_ne!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_failed_execution_retry_keeps_original_eta() {
+    let t = setup();
+    let id = passed_proposal_with_delay(&t, 10);
+    let eta = t.contract.get_proposal(&id).eta_ledger;
+    advance_ledgers(&t, 10);
+    // Raising the delay leaves the stored eta alone but extends the effective
+    // one: the larger delay is re-applied from the queue ledger (Issue #982).
+    t.contract.set_execution_delay(&t.admin, &1_000);
+    assert_eq!(t.contract.get_proposal(&id).eta_ledger, eta);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_ledgers(&t, 991);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_execution_delay_cap_enforced() {
+    let t = setup();
+    t.contract
+        .set_execution_delay(&t.admin, &MAX_EXECUTION_DELAY_LEDGERS);
+    assert_eq!(t.contract.get_execution_delay(), MAX_EXECUTION_DELAY_LEDGERS);
+    assert_eq!(
+        t.contract
+            .try_set_execution_delay(&t.admin, &(MAX_EXECUTION_DELAY_LEDGERS + 1)),
+        Err(Ok(GovernanceError::InvalidExecutionDelay))
+    );
+    assert_eq!(t.contract.get_execution_delay(), MAX_EXECUTION_DELAY_LEDGERS);
+}
+
+#[test]
+fn test_assert_executable_fails_closed_on_every_bad_combination() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    let base = t.contract.get_proposal(&id);
+
+    let check = |p: &GovernanceProposal| {
+        t.env
+            .as_contract(&t.contract.address, || GovContract::assert_executable(&t.env, p))
+    };
+
+    // Active / terminal states are never executable.
+    for s in [
+        ProposalStatus::Active,
+        ProposalStatus::Rejected,
+        ProposalStatus::Executed,
+        ProposalStatus::Vetoed,
+    ] {
+        let mut p = base.clone();
+        p.status = s;
+        assert_eq!(check(&p), Err(GovernanceError::InvalidStateTransition));
+    }
+
+    // Passed but voting window still open.
+    let mut p = base.clone();
+    p.status = ProposalStatus::Passed;
+    assert_eq!(check(&p), Err(GovernanceError::VotingOngoing));
+
+    // Passed, window closed, eta in the future.
+    advance_past_voting(&t);
+    p.eta_ledger = t.env.ledger().sequence() + 1;
+    assert_eq!(check(&p), Err(GovernanceError::TimelockNotExpired));
+
+    // Passed, window closed, eta reached.
+    p.eta_ledger = t.env.ledger().sequence();
+    assert_eq!(check(&p), Ok(()));
+}
+
+// ── #999: proposal state monotonicity ───────────────────────────────────────
+
+#[test]
+fn test_legal_transition_table_is_exactly_the_forward_edges() {
+    use ProposalStatus::*;
+    let all = [Active, Passed, Rejected, Executed, Vetoed];
+    let legal = [
+        (Active, Passed),
+        (Active, Rejected),
+        (Active, Vetoed),
+        (Passed, Executed),
+        (Passed, Vetoed),
+    ];
+    for from in all.iter() {
+        for to in all.iter() {
+            let expected = legal.iter().any(|(f, g)| f == from && g == to);
+            assert_eq!(
+                GovContract::is_legal_transition(from, to),
+                expected,
+                "{:?} -> {:?}",
+                from,
+                to
+            );
+            // Monotonic: every legal edge strictly increases rank.
+            if expected {
+                assert!(rank(to) > rank(from));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_terminal_states_reject_every_transition_and_leave_storage_untouched() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    for terminal in [
+        ProposalStatus::Rejected,
+        ProposalStatus::Executed,
+        ProposalStatus::Vetoed,
+    ] {
+        let mut p = t.contract.get_proposal(&id);
+        p.status = terminal.clone();
+        for next in [
+            ProposalStatus::Active,
+            ProposalStatus::Passed,
+            ProposalStatus::Rejected,
+            ProposalStatus::Executed,
+            ProposalStatus::Vetoed,
+        ] {
+            let res = t.env.as_contract(&t.contract.address, || {
+                GovContract::transition_status(&t.env, &mut p.clone(), next)
+            });
+            assert_eq!(res, Err(GovernanceError::InvalidStateTransition));
+        }
+    }
+    // Nothing was persisted by the rejected attempts.
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Active);
+}
+
+#[test]
+fn test_executed_and_vetoed_proposals_cannot_be_re_executed() {
+    let t = setup();
+    setup_veto_multisig(&t);
+
+    let executed = passed_proposal_with_delay(&t, 0);
+    advance_ledgers(&t, 1);
+    t.contract.execute_proposal(&executed);
+    assert_eq!(
+        t.contract.try_execute_proposal(&executed),
+        Err(Ok(GovernanceError::ProposalAlreadyExecuted))
+    );
+
+    let vetoed = create_fee_proposal(&t);
+    t.contract
+        .veto_proposal(&t.admin, &vetoed, &reason_hash(&t.env));
+    advance_past_voting(&t);
+    assert_eq!(
+        t.contract.try_execute_proposal(&vetoed),
+        Err(Ok(GovernanceError::ProposalCancelled))
+    );
+    assert_eq!(
+        t.contract
+            .try_veto_proposal(&t.admin, &vetoed, &reason_hash(&t.env)),
+        Err(Ok(GovernanceError::NotVetoable))
+    );
+    assert_eq!(t.contract.get_proposal(&vetoed).status, ProposalStatus::Vetoed);
+}
+
+#[test]
+fn test_veto_during_timelock_is_terminal_and_blocks_execution() {
+    let t = setup();
+    setup_veto_multisig(&t);
+    let id = passed_proposal_with_delay(&t, 50);
+    t.contract.veto_proposal(&t.admin, &id, &reason_hash(&t.env));
+    advance_ledgers(&t, 1_000);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::ProposalCancelled))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Vetoed);
+}
+
+#[test]
+fn test_status_rank_never_decreases_across_an_operation_sequence() {
+    let t = setup();
+    setup_veto_multisig(&t);
+    let id = create_fee_proposal(&t);
+    t.contract.set_execution_delay(&t.admin, &20);
+    let mut last = rank(&t.contract.get_proposal(&id).status);
+
+    let mut observe = |t: &GovTestEnv| {
+        let r = rank(&t.contract.get_proposal(&id).status);
+        assert!(r >= last, "status regressed");
+        last = r;
+    };
+
+    t.contract.cast_vote(&t.voter_b, &id, &true);
+    observe(&t);
+    let _ = t.contract.try_execute_proposal(&id); // too early
+    observe(&t);
+    advance_past_voting(&t);
+    let _ = t.contract.try_cast_vote(&t.voter_a, &id, &true); // window closed
+    observe(&t);
+    let _ = t.contract.try_execute_proposal(&id); // -> Passed
+    observe(&t);
+    let _ = t.contract.try_execute_proposal(&id); // timelock
+    observe(&t);
+    advance_ledgers(&t, 21);
+    let _ = t.contract.try_execute_proposal(&id); // -> Executed
+    observe(&t);
+    let _ = t.contract.try_veto_proposal(&t.admin, &id, &reason_hash(&t.env));
+    observe(&t);
+    let _ = t.contract.try_execute_proposal(&id);
+    observe(&t);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+// ── #1002: finalized votes cannot be altered ─────────────────────────────────
+
+#[test]
+fn test_extra_deposit_after_vote_does_not_change_recorded_vote() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    let before = t.contract.get_proposal(&id);
+
+    // voter_a receives a large extra deposit and tries to vote again.
+    t.gov_token_admin.mint(&t.voter_a, &50_000);
+    assert_eq!(
+        t.contract.try_cast_vote(&t.voter_a, &id, &true),
+        Err(Ok(GovernanceError::AlreadyVoted))
+    );
+    assert_eq!(
+        t.contract.try_cast_vote(&t.voter_a, &id, &false),
+        Err(Ok(GovernanceError::AlreadyVoted))
+    );
+
+    let after = t.contract.get_proposal(&id);
+    assert_eq!(after.votes_for, before.votes_for);
+    assert_eq!(after.votes_against, before.votes_against);
+    assert_eq!(t.contract.get_applied_vote_weight(&id, &t.voter_a), Some(1_000));
+}
+
+#[test]
+fn test_votes_frozen_once_proposal_is_no_longer_active() {
+    let t = setup();
+    let id = passed_proposal_with_delay(&t, 100);
+    let frozen = t.contract.get_proposal(&id);
+
+    let late = Address::generate(&t.env);
+    t.gov_token_admin.mint(&late, &9_000);
+    // Window closed: late voters are rejected, tally is untouched.
+    assert_eq!(
+        t.contract.try_cast_vote(&late, &id, &false),
+        Err(Ok(GovernanceError::VotingEnded))
+    );
+    let after = t.contract.get_proposal(&id);
+    assert_eq!(after.votes_for, frozen.votes_for);
+    assert_eq!(after.votes_against, frozen.votes_against);
+}
+
+#[test]
+fn test_vote_receipt_outlives_voting_window() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+
+    // Last ledger of the voting window (51_840 ledgers at 5 s).
+    advance_ledgers(&t, (VOTING_PERIOD_SECS / 5) as u32);
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += VOTING_PERIOD_SECS - 1;
+    t.env.ledger().set(ledger);
+
+    assert!(t.contract.has_voted(&t.voter_a, &id));
+    assert_eq!(
+        t.contract.try_cast_vote(&t.voter_a, &id, &false),
+        Err(Ok(GovernanceError::AlreadyVoted))
+    );
+}
+
+#[test]
+fn test_deposit_settles_exactly_once_across_pass_execute_and_veto() {
+    let t = setup();
+    setup_veto_multisig(&t);
+    t.contract.set_min_proposal_deposit(&300);
+    t.contract.set_execution_delay(&t.admin, &10);
+    let sink = Address::generate(&t.env);
+    t.contract.set_proposal_deposit_sink(&Some(sink.clone()));
+
+    let proposer_start = t.gov_token.balance(&t.proposer);
+    let id = create_fee_proposal(&t);
+    assert_eq!(t.gov_token.balance(&t.proposer), proposer_start - 300);
+    t.contract.cast_vote(&t.voter_b, &id, &true);
+    advance_past_voting(&t);
+    t.contract.execute_proposal(&id); // Passed -> refund
+    assert_eq!(t.gov_token.balance(&t.proposer), proposer_start);
+    assert!(t.contract.is_proposal_deposit_settled(&id));
+
+    // Vetoing a Passed proposal must neither forfeit nor re-pay the deposit.
+    t.contract.veto_proposal(&t.admin, &id, &reason_hash(&t.env));
+    assert_eq!(t.gov_token.balance(&t.proposer), proposer_start);
+    assert_eq!(t.gov_token.balance(&sink), 0);
+    assert_eq!(t.gov_token.balance(&t.contract.address), 0);
+}
+
+#[test]
+fn test_settlement_helpers_are_idempotent() {
+    let t = setup();
+    t.contract.set_min_proposal_deposit(&200);
+    let id = create_fee_proposal(&t);
+    let start = t.gov_token.balance(&t.proposer);
+
+    let (first, second, third) = t.env.as_contract(&t.contract.address, || {
+        (
+            GovContract::refund_proposal_deposit(&t.env, id, &t.proposer),
+            GovContract::refund_proposal_deposit(&t.env, id, &t.proposer),
+            GovContract::forfeit_proposal_deposit(&t.env, id, &t.proposer),
+        )
+    });
+    assert_eq!(first, Ok(true));
+    assert_eq!(second, Ok(false));
+    assert_eq!(third, Ok(false));
+    assert_eq!(t.gov_token.balance(&t.proposer), start + 200);
+}
+
+// ── #1005: administrative authorization ──────────────────────────────────────
+
+#[test]
+fn test_set_execution_delay_rejects_non_admin() {
+    let t = setup();
+    let attacker = Address::generate(&t.env);
+    assert_eq!(
+        t.contract.try_set_execution_delay(&attacker, &1),
+        Err(Ok(GovernanceError::Unauthorized))
+    );
+    assert_eq!(t.contract.get_execution_delay(), 0);
+}
+
+#[test]
+fn test_admin_surface_requires_real_authorization() {
+    let t = setup();
+    let env = &t.env;
+    let attacker = Address::generate(env);
+    let signers = soroban_sdk::vec![env, attacker.clone()];
+
+    // Switch from mock_all_auths to enforcing mode with no authorizations.
+    env.set_auths(&[]);
+
+    assert!(t.contract.try_set_execution_delay(&t.admin, &5).is_err());
+    assert!(t.contract.try_set_min_quorum_bps(&500).is_err());
+    assert!(t.contract.try_set_min_proposal_balance(&1).is_err());
+    assert!(t.contract.try_set_min_proposal_deposit(&1).is_err());
+    assert!(t.contract.try_set_proposal_deposit_sink(&Some(attacker.clone())).is_err());
+    assert!(t.contract.try_set_gov_token_total_supply(&1).is_err());
+    assert!(t.contract.try_set_max_delegation_depth(&1).is_err());
+    assert!(t.contract.try_set_quadratic_voting_enabled(&true).is_err());
+    assert!(t.contract.try_disable_veto_power().is_err());
+    assert!(t.contract.try_configure_veto_multisig(&signers, &1).is_err());
+
+    // No state changed.
+    assert_eq!(t.contract.get_execution_delay(), 0);
+    assert_eq!(t.contract.get_min_quorum_bps(), DEFAULT_MIN_QUORUM_BPS);
+    assert_eq!(t.contract.get_min_proposal_deposit(), 0);
+    assert_eq!(t.contract.get_gov_token_total_supply(), 10_000);
+    assert!(t.contract.is_veto_power_enabled());
+    assert!(t.contract.get_veto_signers().is_empty());
+}
+
+#[test]
+fn test_admin_surface_positive_control_with_correct_signer() {
+    use soroban_sdk::{testutils::{MockAuth, MockAuthInvoke}, IntoVal};
+    let t = setup();
+    let env = &t.env;
+    env.set_auths(&[]);
+
+    // The admin's own signature authorizes set_execution_delay…
+    t.contract
+        .mock_auths(&[MockAuth {
+            address: &t.admin,
+            invoke: &MockAuthInvoke {
+                contract: &t.contract.address,
+                fn_name: "set_execution_delay",
+                args: (t.admin.clone(), 7_u32).into_val(env),
+                sub_invokes: &[],
+            },
+        }])
+        .set_execution_delay(&t.admin, &7);
+    assert_eq!(t.contract.get_execution_delay(), 7);
+
+    // …but the same admin signature does NOT authorize an ILN-gated setter.
+    t.contract
+        .mock_auths(&[MockAuth {
+            address: &t.admin,
+            invoke: &MockAuthInvoke {
+                contract: &t.contract.address,
+                fn_name: "set_min_quorum_bps",
+                args: (500_u32,).into_val(env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_set_min_quorum_bps(&500)
+        .unwrap_err();
+    assert_eq!(t.contract.get_min_quorum_bps(), DEFAULT_MIN_QUORUM_BPS);
+}
+
+#[test]
+fn test_veto_requires_configured_signer_and_signer_auth() {
+    let t = setup();
+    setup_veto_multisig(&t);
+    let id = create_fee_proposal(&t);
+    let outsider = Address::generate(&t.env);
+
+    assert_eq!(
+        t.contract.try_veto_proposal(&outsider, &id, &reason_hash(&t.env)),
+        Err(Ok(GovernanceError::NotVetoSigner))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Active);
+
+    t.env.set_auths(&[]);
+    assert!(t
+        .contract
+        .try_veto_proposal(&t.admin, &id, &reason_hash(&t.env))
+        .is_err());
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Active);
+}
+
+// ── Issue #981: active timelock required before veto disablement ─────────────
+
+fn pass_and_queue(t: &GovTestEnv) -> u64 {
+    let id = create_fee_proposal(t);
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp = t.contract.get_proposal(&id).voting_end + 1;
+    t.env.ledger().set(ledger);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    id
+}
+
+fn advance_env_ledgers(env: &Env, n: u32) {
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += n;
+    env.ledger().set(ledger);
+}
+
+#[test]
+fn test_disable_veto_power_rejected_without_timelock() {
+    let t = setup();
+    assert_eq!(t.contract.get_execution_delay(), 0);
+    assert_eq!(
+        t.contract.try_disable_veto_power(),
+        Err(Ok(GovernanceError::TimelockNotActive))
+    );
+    assert!(t.contract.is_veto_power_enabled());
+}
+
+#[test]
+fn test_disable_veto_power_rejected_one_ledger_below_floor() {
+    let t = setup();
+    t.contract
+        .set_execution_delay(&t.admin, &(MIN_ACTIVE_TIMELOCK_LEDGERS - 1));
+    assert_eq!(
+        t.contract.try_disable_veto_power(),
+        Err(Ok(GovernanceError::TimelockNotActive))
+    );
+    assert!(t.contract.is_veto_power_enabled());
+}
+
+#[test]
+fn test_disable_veto_power_succeeds_exactly_at_floor() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    assert_eq!(t.contract.try_disable_veto_power(), Ok(Ok(())));
+    assert!(!t.contract.is_veto_power_enabled());
+}
+
+#[test]
+fn test_disable_veto_power_requires_iln_contract_auth() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    // Drop the blanket auth mock: an unauthorized caller must not succeed.
+    t.env.set_auths(&[]);
+    assert!(t.contract.try_disable_veto_power().is_err());
+    assert!(t.contract.is_veto_power_enabled());
+}
+
+#[test]
+fn test_execution_delay_cannot_drop_below_floor_after_veto_disabled() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    t.contract.disable_veto_power();
+
+    assert_eq!(
+        t.contract.try_set_execution_delay(&t.admin, &0),
+        Err(Ok(GovernanceError::TimelockNotActive))
+    );
+    assert_eq!(
+        t.contract
+            .try_set_execution_delay(&t.admin, &(MIN_ACTIVE_TIMELOCK_LEDGERS - 1)),
+        Err(Ok(GovernanceError::TimelockNotActive))
+    );
+    assert_eq!(t.contract.get_execution_delay(), MIN_ACTIVE_TIMELOCK_LEDGERS);
+
+    // Raising the delay is still allowed.
+    t.contract
+        .set_execution_delay(&t.admin, &(MIN_ACTIVE_TIMELOCK_LEDGERS * 2));
+    assert_eq!(t.contract.get_execution_delay(), MIN_ACTIVE_TIMELOCK_LEDGERS * 2);
+}
+
+#[test]
+fn test_execution_delay_can_be_lowered_while_veto_enabled() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    t.contract.set_execution_delay(&t.admin, &0);
+    assert_eq!(t.contract.get_execution_delay(), 0);
+}
+
+// ── Issue #982: timelock policy version persisted on proposals ───────────────
+
+#[test]
+fn test_policy_version_starts_at_one_and_bumps_on_change() {
+    let t = setup();
+    assert_eq!(t.contract.get_timelock_policy_version(), 1);
+
+    t.contract.set_execution_delay(&t.admin, &100);
+    assert_eq!(t.contract.get_timelock_policy_version(), 2);
+
+    // Re-setting the same value is not a policy change.
+    t.contract.set_execution_delay(&t.admin, &100);
+    assert_eq!(t.contract.get_timelock_policy_version(), 2);
+
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    t.contract.disable_veto_power();
+    assert_eq!(t.contract.get_timelock_policy_version(), 4);
+}
+
+#[test]
+fn test_rejected_policy_change_does_not_bump_version() {
+    let t = setup();
+    let stranger = Address::generate(&t.env);
+    let _ = t.contract.try_set_execution_delay(&stranger, &100);
+    let _ = t.contract.try_disable_veto_power();
+    assert_eq!(t.contract.get_timelock_policy_version(), 1);
+}
+
+#[test]
+fn test_proposal_persists_creation_policy() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+    let id = create_fee_proposal(&t);
+
+    let p = t.contract.get_proposal_timelock_policy(&id).unwrap();
+    assert_eq!(p.created_version, 2);
+    assert_eq!(p.created_delay, 100);
+    assert!(p.created_veto_enabled);
+    assert!(!p.queued);
+    assert_eq!(p.applied_delay, 0);
+}
+
+#[test]
+fn test_queue_records_policy_and_eta() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+    let id = pass_and_queue(&t);
+
+    let seq = t.env.ledger().sequence();
+    let p = t.contract.get_proposal_timelock_policy(&id).unwrap();
+    assert!(p.queued);
+    assert_eq!(p.queued_version, 2);
+    assert_eq!(p.queued_ledger, seq);
+    assert_eq!(p.applied_delay, 100);
+    assert_eq!(t.contract.get_proposal(&id).eta_ledger, seq + 100);
+}
+
+/// Adversarial: lowering the delay while a proposal is still voting must not
+/// shorten its timelock — the creation-time delay is honored.
+#[test]
+fn test_delay_reduction_during_voting_does_not_shorten_timelock() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+    let id = create_fee_proposal(&t);
+    t.contract.set_execution_delay(&t.admin, &0);
+
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp = t.contract.get_proposal(&id).voting_end + 1;
+    t.env.ledger().set(ledger);
+    t.contract.execute_proposal(&id);
+
+    let seq = t.env.ledger().sequence();
+    let p = t.contract.get_proposal_timelock_policy(&id).unwrap();
+    assert_eq!(p.created_version, 2);
+    assert_eq!(p.queued_version, 3);
+    assert_eq!(p.applied_delay, 100);
+    assert_eq!(t.contract.get_proposal(&id).eta_ledger, seq + 100);
+
+    advance_env_ledgers(&t.env, 100);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_env_ledgers(&t.env, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+/// Adversarial: lowering the delay after a proposal is queued must not let it
+/// execute before its recorded eta.
+#[test]
+fn test_delay_reduction_after_queue_does_not_shorten_timelock() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+    let id = pass_and_queue(&t);
+    // The delay cannot be lowered while a proposal is scheduled.
+    assert_eq!(
+        t.contract.try_set_execution_delay(&t.admin, &0),
+        Err(Ok(GovernanceError::DelayReductionBypassesScheduled))
+    );
+
+    advance_env_ledgers(&t.env, 100);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_env_ledgers(&t.env, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+/// A proposal queued under a zero delay while the veto was live must not
+/// execute instantly once the veto is retired: the policy change re-applies
+/// the active timelock from the queue ledger.
+#[test]
+fn test_veto_disablement_extends_already_queued_proposal() {
+    let t = setup();
+    let id = pass_and_queue(&t);
+    let queued_at = t.env.ledger().sequence();
+    assert_eq!(t.contract.get_proposal(&id).eta_ledger, queued_at);
+
+    t.contract.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    t.contract.disable_veto_power();
+
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_env_ledgers(&t.env, MIN_ACTIVE_TIMELOCK_LEDGERS);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_env_ledgers(&t.env, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+/// Raising the delay after queueing applies the new delay from the queue
+/// ledger (fail-closed), while an unchanged policy keeps the original eta.
+#[test]
+fn test_delay_increase_after_queue_extends_timelock() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &10);
+    let id = pass_and_queue(&t);
+    t.contract.set_execution_delay(&t.admin, &50);
+
+    advance_env_ledgers(&t.env, 50);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_env_ledgers(&t.env, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+/// Upgrade path: a proposal stored by a pre-#982 build has no policy snapshot.
+/// It is queued under the current policy and gets a snapshot at that point.
+#[test]
+fn test_legacy_proposal_without_snapshot_is_queued_under_current_policy() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &30);
+    let id = create_fee_proposal(&t);
+    t.env.as_contract(&t.contract.address, || {
+        t.env
+            .storage()
+            .persistent()
+            .remove(&StorageKey::ProposalTimelockPolicy(id));
+    });
+    assert!(t.contract.get_proposal_timelock_policy(&id).is_none());
+
+    t.contract.cast_vote(&t.proposer, &id, &true);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp = t.contract.get_proposal(&id).voting_end + 1;
+    t.env.ledger().set(ledger);
+    t.contract.execute_proposal(&id);
+
+    let p = t.contract.get_proposal_timelock_policy(&id).unwrap();
+    assert!(p.queued);
+    assert_eq!(p.applied_delay, 30);
+    assert_eq!(
+        t.contract.get_proposal(&id).eta_ledger,
+        t.env.ledger().sequence() + 30
+    );
+}
+
+/// Upgrade path: a proposal already `Passed` under a pre-#982 build (no
+/// snapshot, unknown queue ledger) fails closed to `eta_ledger + delay`.
+#[test]
+fn test_legacy_queued_proposal_fails_closed_to_eta_plus_delay() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &20);
+    let id = pass_and_queue(&t);
+    let eta = t.contract.get_proposal(&id).eta_ledger;
+    t.env.as_contract(&t.contract.address, || {
+        t.env
+            .storage()
+            .persistent()
+            .remove(&StorageKey::ProposalTimelockPolicy(id));
+    });
+
+    advance_env_ledgers(&t.env, eta - t.env.ledger().sequence() + 20);
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::TimelockNotExpired))
+    );
+    advance_env_ledgers(&t.env, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+#[test]
+fn test_policy_update_emits_event() {
+    let t = setup();
+    t.contract.set_execution_delay(&t.admin, &100);
+    let events = t.env.events().all();
+    let found = events
+        .events()
+        .iter()
+        .any(|e| std::format!("{:?}", e).contains("timelock_policy_updated"));
+    assert!(found, "TimelockPolicyUpdated event should be emitted");
+}
+
+// ── Storage layout migration tests ───────────────────────────────────────────
+//
+// Soroban upgrades replace the WASM and keep storage, so a new build must read
+// whatever an older build left behind. These tests recreate the older layouts
+// by deleting or corrupting entries directly, then pin the observable result.
+// See docs/governance-storage-migration.md for the full key classification.
+
+fn remove_instance_key(t: &GovTestEnv, key: StorageKey) {
+    t.env.as_contract(&t.contract.address, || {
+        t.env.storage().instance().remove(&key);
+    });
+}
+
+/// Optional instance keys introduced after the first release must read as their
+/// documented default when absent, and a full proposal lifecycle must still work.
+#[test]
+fn test_migration_layout_without_optional_keys_reads_defaults() {
+    let t = setup();
+    for key in [
+        StorageKey::ExecutionDelay,
+        StorageKey::TimelockPolicyVersion,
+        StorageKey::MaxScheduledEta,
+        StorageKey::Paused,
+        StorageKey::ExecutionNonce,
+        StorageKey::MinProposalDeposit,
+        StorageKey::QuadraticVotingEnabled,
+        StorageKey::MaxDelegationDepth,
+    ] {
+        remove_instance_key(&t, key);
+    }
+
+    assert_eq!(t.contract.get_execution_delay(), 0);
+    assert_eq!(t.contract.get_timelock_policy_version(), 0);
+    assert_eq!(t.contract.get_max_scheduled_eta(), 0);
+    assert!(!t.contract.is_paused());
+    assert_eq!(t.contract.get_execution_nonce(), 0);
+    assert_eq!(t.contract.get_min_proposal_deposit(), 0);
+    assert!(!t.contract.is_quadratic_voting_enabled());
+    assert_eq!(t.contract.get_max_delegation_depth(), 10);
+
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_b, &id, &true);
+    advance_past_voting(&t);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    advance_ledgers(&t, 1);
+    t.contract.execute_proposal(&id);
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+}
+
+/// Required configuration is preserved across a hostile or repeated
+/// `initialize` call (e.g. an operator re-running deployment after an upgrade).
+#[test]
+fn test_migration_reinitialize_is_rejected_and_config_unchanged() {
+    let t = setup();
+    let supply_before = t.contract.get_gov_token_total_supply();
+    let quorum_before = t.contract.get_min_quorum_bps();
+    let other = Address::generate(&t.env);
+
+    // Absent in the default build, `AlreadyInitialized` under `legacy-init`.
+    let o = || other.clone().into_val(&t.env);
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "initialize"),
+        soroban_sdk::vec![&t.env, o(), o(), o(), o(), o(), 1_i128.into_val(&t.env)],
+    );
+    assert!(res.is_err());
+
+    assert_eq!(t.contract.get_gov_token_total_supply(), supply_before);
+    assert_eq!(t.contract.get_min_quorum_bps(), quorum_before);
+    // The original admin is still the only one who can drive admin setters.
+    assert_eq!(
+        t.contract.try_set_execution_delay(&other, &5),
+        Err(Ok(GovernanceError::Unauthorized))
+    );
+    t.contract.set_execution_delay(&t.admin, &5);
+}
+
+/// Interrupted migration: a proposal id that was issued but whose record is
+/// missing must fail closed (`ProposalStorageCorrupt`), never look nonexistent.
+#[test]
+fn test_migration_missing_proposal_record_fails_closed() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    t.env.as_contract(&t.contract.address, || {
+        t.env
+            .storage()
+            .persistent()
+            .remove(&StorageKey::Proposal(id));
+    });
+
+    assert_eq!(
+        t.contract.try_get_proposal(&id),
+        Err(Ok(GovernanceError::ProposalStorageCorrupt))
+    );
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::ProposalStorageCorrupt))
+    );
+}
+
+/// Interrupted migration: a record stored under the wrong key (id mismatch)
+/// must fail closed instead of executing another proposal's action.
+#[test]
+fn test_migration_proposal_id_mismatch_fails_closed() {
+    let t = setup();
+    let first = create_fee_proposal(&t);
+    let second = create_fee_proposal(&t);
+    let first_record = t.contract.get_proposal(&first);
+    t.env.as_contract(&t.contract.address, || {
+        t.env
+            .storage()
+            .persistent()
+            .set(&StorageKey::Proposal(second), &first_record);
+    });
+
+    assert_eq!(
+        t.contract.try_get_proposal(&second),
+        Err(Ok(GovernanceError::ProposalStorageCorrupt))
+    );
+    // The untouched proposal is unaffected.
+    assert_eq!(t.contract.get_proposal(&first).id, first);
+}
+
+/// Ids that were never issued are `ProposalNotFound`, which stays distinct from
+/// the corruption case above.
+#[test]
+fn test_migration_unissued_proposal_ids_are_not_found() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+
+    assert_eq!(
+        t.contract.try_get_proposal(&0),
+        Err(Ok(GovernanceError::ProposalNotFound))
+    );
+    assert_eq!(
+        t.contract.try_get_proposal(&(id + 1)),
+        Err(Ok(GovernanceError::ProposalNotFound))
+    );
+}
+
+/// Interrupted migration: if the quorum config is missing at settlement time,
+/// settlement fails closed and the proposal is left untouched (still `Active`).
+#[test]
+fn test_migration_missing_quorum_config_fails_closed_without_mutation() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    t.contract.cast_vote(&t.voter_b, &id, &true);
+    advance_past_voting(&t);
+    remove_instance_key(&t, StorageKey::MinQuorumBps);
+
+    assert_eq!(
+        t.contract.try_execute_proposal(&id),
+        Err(Ok(GovernanceError::QuorumDataMissing))
+    );
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Active);
+}
+
+/// Interrupted migration: a missing governed-contract address fails closed with
+/// `NotInitialized` and does not change any stored parameter.
+#[test]
+fn test_migration_missing_iln_contract_key_fails_closed() {
+    let t = setup();
+    let quorum_before = t.contract.get_min_quorum_bps();
+    remove_instance_key(&t, StorageKey::IlnContract);
+
+    assert_eq!(
+        t.contract.try_set_min_quorum_bps(&2_000),
+        Err(Ok(GovernanceError::NotInitialized))
+    );
+    assert_eq!(t.contract.get_min_quorum_bps(), quorum_before);
+}
+
+/// Stored configuration and proposal data survive ledger advancement (the
+/// shape of an upgrade: new code, same storage, later ledger).
+#[test]
+fn test_migration_config_and_proposal_survive_ledger_advance() {
+    let t = setup();
+    let id = create_fee_proposal(&t);
+    let before = t.contract.get_proposal(&id);
+    let supply = t.contract.get_gov_token_total_supply();
+    let quorum = t.contract.get_min_quorum_bps();
+
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 5_000;
+    t.env.ledger().set(ledger);
+
+    let after = t.contract.get_proposal(&id);
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.proposer, before.proposer);
+    assert_eq!(after.action_type, before.action_type);
+    assert_eq!(after.voting_end, before.voting_end);
+    assert_eq!(t.contract.get_gov_token_total_supply(), supply);
+    assert_eq!(t.contract.get_min_quorum_bps(), quorum);
+}
+
+// ── Issue #1386: governance insurance updates route to the configured pool ───
+//
+// Before #1386, `UpdateInsuranceCoverageCap` / `UpdateInsurancePremiumRate`
+// were dispatched to the ILN *core* address, which has no such setters — so a
+// passed proposal could never actually change the pool's policy. These tests
+// wire a real insurance pool (admin = the governance contract) through the new
+// `set_insurance_pool` entry point and assert the update lands on the pool.
+
+/// Deploy a real insurance pool whose admin is the governance contract, so
+/// `set_coverage_via_governance` / `set_premium_rate_via_governance` authorize
+/// the governance-originated call.
+fn deploy_gov_owned_pool(
+    t: &GovTestEnv,
+    coverage: i128,
+) -> (Address, InsurancePoolClient<'static>) {
+    let pool_id = Address::generate(&t.env);
+    let pool = InsurancePoolClient::new(&t.env, &pool_id);
+    t.env.register_at(&pool_id, InsurancePool, (t.contract.address.clone(), coverage.clone(), t.gov_token.address.clone(), Address::generate(&t.env),));
+    (pool_id, pool)
+}
+
+/// Vote a freshly created proposal to `Passed` and advance past the voting
+/// window. Returns the proposal id. Does not dispatch yet.
+fn pass_proposal_with_value(t: &GovTestEnv, action: ProposalAction, value: i128) -> u64 {
+    let id = t
+        .contract
+        .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &value);
+    t.gov_token_admin.mint(&t.voter_a, &10_000);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    t.env
+        .ledger()
+        .set_timestamp(t.env.ledger().timestamp() + VOTING_PERIOD_SECS + 1);
+    let _ = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    id
+}
+
+/// Advance the ledger well past any scheduled timelock, then execute.
+fn execute_past_timelock(t: &GovTestEnv, id: u64) -> Result<(), GovernanceError> {
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1_000;
+    t.env.ledger().set(ledger);
+    t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    })
+}
+
+#[test]
+fn test_governance_insurance_coverage_cap_updates_configured_pool_e2e() {
+    let t = setup_with_recording_iln();
+    let initial_cap = 50_000_000_i128;
+    let new_cap = 90_000_000_i128;
+    let (pool_id, pool) = deploy_gov_owned_pool(&t, initial_cap);
+
+    // Route governance insurance updates to this pool, not the ILN core.
+    t.contract.set_insurance_pool(&pool_id);
+    assert_eq!(
+        t.contract.get_insurance_pool_contract(),
+        Some(pool_id.clone())
+    );
+
+    let id = pass_proposal_with_value(&t, ProposalAction::UpdateInsuranceCoverageCap(new_cap), new_cap);
+
+    // Nothing changes before the timelock expires.
+    assert_eq!(pool.get_coverage(), initial_cap);
+
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+
+    // The configured pool's stored policy reflects the governance change...
+    assert_eq!(pool.get_coverage(), new_cap);
+
+    // ...and the ILN core was never asked to apply it.
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+#[test]
+fn test_governance_insurance_premium_rate_updates_configured_pool_e2e() {
+    let t = setup_with_recording_iln();
+    let (pool_id, pool) = deploy_gov_owned_pool(&t, 50_000_000_i128);
+    t.contract.set_insurance_pool(&pool_id);
+
+    // Default base premium rate is 500 bps.
+    assert_eq!(pool.get_base_premium_rate_bps(), 500);
+
+    let id = pass_proposal_with_value(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
+    assert_eq!(pool.get_base_premium_rate_bps(), 500);
+
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+    assert_eq!(pool.get_base_premium_rate_bps(), 300);
+
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+#[test]
+fn test_governance_insurance_update_without_configured_pool_fails_closed() {
+    let t = setup_with_recording_iln();
+    // No pool ever configured.
+
+    let id = pass_proposal_with_value(
+        &t,
+        ProposalAction::UpdateInsuranceCoverageCap(90_000_000),
+        90_000_000,
+    );
+
+    // Dispatching with no configured pool fails closed: the error propagates
+    // and the proposal stays retryable (never marked Executed).
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Err(GovernanceError::NotInitialized));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+#[test]
+fn test_governance_insurance_update_rejected_by_pool_stays_passed() {
+    let t = setup_with_recording_iln();
+    let pool_id = t
+        .env
+        .register_contract(None, rejecting_insurance_pool::RejectingInsurancePool);
+    t.contract.set_insurance_pool(&pool_id);
+
+    let id = pass_proposal_with_value(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
+
+    // A rejecting pool leaves the proposal `Passed` (retryable) and returns Ok,
+    // so the failure event is committed — never a partial/half-applied update.
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+// ── Issue #1387: combined distribution reward-parameter action ──────────────
+//
+// The distribution contract exposes no `update_reward_params` selector, so the
+// combined `UpdateDistributionRewardParams` payload must be decoded into the
+// three existing per-recipient setters, applied atomically.
+
+#[test]
+fn test_governance_distribution_reward_params_routes_to_per_recipient_setters() {
+    let (t, dist_id) = setup_with_recording_distribution();
+    let dist = mock_distribution::MockDistributionRecorderClient::new(&t.env, &dist_id);
+
+    let lp = 12_345_678_i128;
+    let freelancer = 2_000_000_000_i128;
+    let payer = 9_876_543_i128;
+
+    let id = pass_proposal_with_value(
+        &t,
+        ProposalAction::UpdateDistributionRewardParams(lp, freelancer, payer),
+        lp,
+    );
+
+    // No distribution setter is touched until the timelock actually expires.
+    assert_eq!(dist.lp_calls(), 0);
+    assert_eq!(dist.freelancer_calls(), 0);
+    assert_eq!(dist.payer_calls(), 0);
+
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+
+    // Each payload field was decoded into its matching per-recipient setter,
+    // on the configured distribution address, exactly once, with the exact
+    // proposed value.
+    assert_eq!(dist.lp_calls(), 1);
+    assert_eq!(dist.freelancer_calls(), 1);
+    assert_eq!(dist.payer_calls(), 1);
+    assert_eq!(dist.lp_rate(), lp);
+    assert_eq!(dist.freelancer_rate(), freelancer);
+    assert_eq!(dist.payer_rate(), payer);
+}
+
+#[test]
+fn test_governance_distribution_reward_params_all_or_nothing_on_rejection() {
+    let (t, dist_id) = setup_with_recording_distribution();
+    let dist = mock_distribution::MockDistributionRecorderClient::new(&t.env, &dist_id);
+
+    // The last of the three setters rejects, so the strict invoke traps and the
+    // whole execution rolls back: none of the three rates may be applied.
+    dist.set_fail_payer(&true);
+
+    let lp = 12_345_678_i128;
+    let freelancer = 2_000_000_000_i128;
+    let payer = 9_876_543_i128;
+
+    let id = pass_proposal_with_value(
+        &t,
+        ProposalAction::UpdateDistributionRewardParams(lp, freelancer, payer),
+        lp,
+    );
+
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1_000;
+    t.env.ledger().set(ledger);
+
+    // The strict cross-contract invoke traps when a callee rejects. Go through
+    // the client so the host rolls the failed invocation back.
+    assert!(
+        t.contract.try_execute_proposal(&id).is_err(),
+        "a rejecting setter must trap the strict distribution execution"
+    );
+
+    // All-or-nothing: no partial rate change survived the rolled-back call.
+    assert_eq!(dist.lp_rate(), -1);
+    assert_eq!(dist.freelancer_rate(), -1);
+    assert_eq!(dist.payer_rate(), -1);
+
+    // And the proposal stays Passed (retryable), never Executed.
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 }

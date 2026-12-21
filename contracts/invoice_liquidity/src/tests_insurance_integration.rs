@@ -2,7 +2,7 @@
 
 //! Tests for Issue #529 — insurance pool integration in claim_default().
 //!
-//! Uses the REAL `insurance_pool` crate (now a regular dependency, not a
+//! Uses the REAL `insurance_pool` crate (a dev-dependency, not a
 //! mock) since claim_default() calls into it via the generated
 //! `InsurancePoolInterfaceClient`.
 //!

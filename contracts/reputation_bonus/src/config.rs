@@ -36,15 +36,36 @@ pub fn set_storage_version(env: &Env, version: u32) {
         .set(&ConfigKey::StorageVersion, &version);
 }
 
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClaimGateReason {
+    Eligible,
+    AlreadyClaimed,
+    NoEvidence,
+    ReviewWindowOpen,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimStatus {
+    pub evidence_present: bool,
+    /// evidence submission time + review window; None when there is no evidence
+    pub earliest_eligible_at: Option<u64>,
+    pub claimed: bool,
+    pub gate_reason: ClaimGateReason,
+}
+
 #[contracterror]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Unauthorized = 1,
     InvalidBonusBps = 2,
     InvalidMinDiscountRate = 3,
+    InvalidHighRepThreshold = 4,
 }
 
 const MAX_BONUS_BPS: u32 = 500;
+const MAX_REPUTATION_SCORE: u32 = 100;
 
 pub fn get_admin(env: &Env) -> Result<Address, ConfigError> {
     env.storage()
@@ -55,6 +76,16 @@ pub fn get_admin(env: &Env) -> Result<Address, ConfigError> {
 
 pub fn has_admin(env: &Env) -> bool {
     env.storage().instance().has(&ConfigKey::Admin)
+}
+
+/// Load the stored admin and require its authorization.
+///
+/// This is the single gate for admin-only writes. Fails with
+/// `ConfigError::Unauthorized` before `init` has stored an admin.
+pub fn require_admin(env: &Env) -> Result<Address, ConfigError> {
+    let admin = get_admin(env)?;
+    admin.require_auth();
+    Ok(admin)
 }
 
 pub fn set_admin(env: &Env, admin: &Address) {
@@ -69,6 +100,9 @@ pub fn get_config(env: &Env) -> Result<Config, ConfigError> {
 }
 
 pub fn set_config(env: &Env, config: &Config) -> Result<(), ConfigError> {
+    if config.high_rep_threshold > MAX_REPUTATION_SCORE {
+        return Err(ConfigError::InvalidHighRepThreshold);
+    }
     if config.bonus_bps > MAX_BONUS_BPS {
         return Err(ConfigError::InvalidBonusBps);
     }

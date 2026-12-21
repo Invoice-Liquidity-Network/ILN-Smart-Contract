@@ -55,8 +55,10 @@ fn deploy() -> Protocol {
     let xlm = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
+    // Issue #861: the distribution contract must administer its reward token.
+    let dist_id = Address::generate(&env);
     let gov_token = env
-        .register_stellar_asset_contract_v2(human_admin.clone())
+        .register_stellar_asset_contract_v2(dist_id.clone())
         .address();
 
     // Governance's address is reserved first (a salted deploy on chain) so
@@ -71,7 +73,8 @@ fn deploy() -> Protocol {
         InsurancePool,
         (iln_id.clone(), COVERAGE, pay_token.clone(), gov_id.clone()),
     );
-    let dist_id = env.register(
+    env.register_at(
+        &dist_id,
         IlnDistribution,
         (iln_id.clone(), gov_token.clone(), gov_id.clone()),
     );
@@ -95,6 +98,12 @@ fn deploy() -> Protocol {
     let lp = Address::generate(&env);
     gov_token_admin.mint(&proposer, &1_000);
     gov_token_admin.mint(&voter, &5_000);
+    // Voting weight needs a checkpoint older than the minimum holding period.
+    let gov = GovContractClient::new(&env, &gov_id);
+    gov.checkpoint_balance(&proposer);
+    gov.checkpoint_balance(&voter);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 11);
     StellarAssetClient::new(&env, &pay_token).mint(&lp, &10_000_000_000);
 
     Protocol {
@@ -209,7 +218,7 @@ fn test_upgrade_every_contract_through_timelocked_governance() {
     assert!(core.is_some(), "invoice survives the upgrade");
     assert_eq!(
         p.gov.try_execute_proposal(&id),
-        Err(Ok(GovernanceError::AlreadyResolved)),
+        Err(Ok(GovernanceError::ProposalAlreadyExecuted)),
         "an executed upgrade cannot be replayed"
     );
 

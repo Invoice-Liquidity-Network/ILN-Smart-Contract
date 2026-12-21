@@ -954,7 +954,10 @@ dependencies = [
 name = "iln_governance"
 version = "0.0.0"
 dependencies = [
+ "insurance_pool",
+ "proptest",
  "reputation_bonus",
+ "serde_json",
  "soroban-sdk",
 ]
 
@@ -1007,6 +1010,7 @@ dependencies = [
  "rand 0.10.1",
  "reputation_bonus",
  "serde_json",
+ "soroban-env-host",
  "soroban-sdk",
 ]
 

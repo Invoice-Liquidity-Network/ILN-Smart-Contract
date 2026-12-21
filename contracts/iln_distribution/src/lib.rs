@@ -1,7 +1,10 @@
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, token::StellarAssetClient, Address,
+    contract, contracterror, contractevent, contractimpl, contracttype, token::StellarAssetClient, Address,
     BytesN, ContractExecutable, Env, Symbol,
 };
 
@@ -17,9 +20,20 @@ const DEFAULT_PAYER_REWARD_RATE: i128 = HALF_TOKEN;
 /// at 7-decimal stroops). Prevents a compromised/misconfigured ILN from
 /// accruing absurd volumes in one invocation.
 pub const MAX_LP_ACCRUAL_PER_CALL: i128 = 10_000_000_000_000; // 1e13
+/// Issue #1385: interface version reported by `interface_version`. Must stay
+/// in sync with `invoice_liquidity`'s `SUPPORTED_DISTRIBUTION_INTERFACE_VERSION`.
+pub const DISTRIBUTION_INTERFACE_VERSION: u32 = 1;
 /// Issue #1444: storage schema version written by this code. Bump it, and
 /// add a step to `migrate`, whenever the storage layout changes.
 pub const CURRENT_STORAGE_VERSION: u32 = 1;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum DistributionError {
+    /// Contract has already been initialized.
+    AlreadyInitialized = 1,
+}
 
 #[contracttype]
 pub enum StorageKey {
@@ -259,6 +273,23 @@ pub struct IlnDistribution;
 
 #[contractimpl]
 impl IlnDistribution {
+    /// Interface-version handshake (Issue #1385).
+    ///
+    /// Returns the distribution interface version this contract implements.
+    /// The ILN core contract calls this via a raw cross-contract invoke while
+    /// configuring the distribution dependency and rejects any address that
+    /// does not report `DISTRIBUTION_INTERFACE_VERSION`, so the address is
+    /// never stored unless the interface is known to be compatible.
+    ///
+    /// # Access
+    /// * Anyone.
+    ///
+    /// # Returns
+    /// * The current `DISTRIBUTION_INTERFACE_VERSION`.
+    pub fn interface_version(_env: Env) -> u32 {
+        DISTRIBUTION_INTERFACE_VERSION
+    }
+
     /// Issue #1447: one-time initialization, run atomically with deployment.
     ///
     /// # Arguments
@@ -355,6 +386,28 @@ impl IlnDistribution {
             new_authority,
         }
         .publish(&env);
+    }
+
+    /// Re-check the governance-token mint authority invariant (Issue #861).
+    ///
+    /// `claim_tokens` mints through `StellarAssetClient::mint`, which only
+    /// the SAC admin may call, so a governance token administered by an
+    /// EOA/multisig would make every non-empty claim revert at runtime.
+    /// `initialize` enforces the invariant at construction; this view
+    /// re-checks it against live chain state for deployment tooling
+    /// (`scripts/smoke-test.ts`).
+    ///
+    /// # Returns
+    /// * `true` when the governance token's SAC admin is this contract.
+    ///
+    /// # Panics
+    /// * Panics with `"not initialized"` if `initialize` has not run.
+    pub fn verify_mint_authority(env: Env) -> bool {
+        let gov_token: Address = match env.storage().instance().get(&StorageKey::GovToken) {
+            Some(token) => token,
+            None => panic!("not initialized"),
+        };
+        StellarAssetClient::new(&env, &gov_token).admin() == env.current_contract_address()
     }
 
     /// Record LP-funded volume for reward accrual.
@@ -807,39 +860,60 @@ impl IlnDistribution {
         .publish(env);
     }
 
-    /// Set LP reward rate (requires governance contract authorization).
+    /// Set LP reward rate.
     ///
     /// Applies only to LP volume units recorded after this call; units
     /// already recorded keep their earlier rate (Issue #1316).
+    ///
+    /// # Access
+    /// * Restricted to the ILN core contract via `require_auth` — the same
+    ///   address that gates `accrue_lp`; there is no separate governance
+    ///   contract. See docs/distribution-funding-settlement.md.
     pub fn set_lp_reward_rate(env: Env, new_rate: i128) {
         Self::set_rate(&env, RewardRole::Lp, new_rate, "lp_reward");
     }
 
-    /// Set freelancer reward rate (requires governance contract authorization).
+    /// Set freelancer reward rate.
     ///
     /// Applies only to settlements recorded after this call (Issue #1316).
+    ///
+    /// # Access
+    /// * Restricted to the ILN core contract via `require_auth` — the same
+    ///   address that gates `accrue_lp`; there is no separate governance
+    ///   contract. See docs/distribution-funding-settlement.md.
     pub fn set_freelancer_reward_rate(env: Env, new_rate: i128) {
         Self::set_rate(&env, RewardRole::Freelancer, new_rate, "freelancer_reward");
     }
 
-    /// Set payer reward rate (requires governance contract authorization).
+    /// Set payer reward rate.
     ///
     /// Applies only to on-time settlements recorded after this call (Issue #1316).
+    ///
+    /// # Access
+    /// * Restricted to the ILN core contract via `require_auth` — the same
+    ///   address that gates `accrue_lp`; there is no separate governance
+    ///   contract. See docs/distribution-funding-settlement.md.
     pub fn set_payer_reward_rate(env: Env, new_rate: i128) {
         Self::set_rate(&env, RewardRole::Payer, new_rate, "payer_reward");
     }
 
     /// Get current LP reward rate.
+    ///
+    /// Access: Anyone
     pub fn get_lp_reward_rate(env: Env) -> i128 {
         Self::current_rate(&env, RewardRole::Lp)
     }
 
     /// Get current freelancer reward rate.
+    ///
+    /// Access: Anyone
     pub fn get_freelancer_reward_rate(env: Env) -> i128 {
         Self::current_rate(&env, RewardRole::Freelancer)
     }
 
     /// Get current payer reward rate.
+    ///
+    /// Access: Anyone
     pub fn get_payer_reward_rate(env: Env) -> i128 {
         Self::current_rate(&env, RewardRole::Payer)
     }
@@ -861,10 +935,24 @@ impl IlnDistribution {
             .unwrap();
         iln_contract.require_auth();
     }
+
+    /// Issue #861 — the governance token must be a SAC administered by this
+    /// contract, otherwise `claim_tokens` cannot mint and every claim
+    /// reverts at runtime. Panics with a stable message so deployment tooling
+    /// and tests can assert on it; also exposed as `verify_mint_authority`.
+    fn require_gov_token_mint_authority(env: &Env, gov_token: &Address) {
+        let admin = StellarAssetClient::new(env, gov_token).admin();
+        if admin != env.current_contract_address() {
+            panic!("governance token SAC admin must be the distribution contract");
+        }
+    }
 }
 
 impl IlnDistribution {
     fn init_state(env: &Env, iln_contract: Address, gov_token: Address) {
+        // Issue #861: checked before any state is written.
+        Self::require_gov_token_mint_authority(env, &gov_token);
+
         env.storage()
             .instance()
             .set(&StorageKey::Initialized, &true);
@@ -910,7 +998,7 @@ impl IlnDistribution {
 impl IlnDistribution {
     pub fn initialize(env: Env, iln_contract: Address, gov_token: Address) {
         if env.storage().instance().has(&StorageKey::Initialized) {
-            panic!("already initialized");
+            soroban_sdk::panic_with_error!(&env, DistributionError::AlreadyInitialized);
         }
         Self::init_state(&env, iln_contract, gov_token);
     }
@@ -929,10 +1017,16 @@ mod test {
 
     #[contractimpl]
     impl MockIln {
+        /// `accrue_lp` contract entry point.
+        ///
+        /// Access: Anyone
         pub fn accrue_lp(env: Env, dist: Address, lp: Address, amount: i128) {
             IlnDistributionClient::new(&env, &dist).accrue_lp(&lp, &amount);
         }
 
+        /// `accrue_settlement` contract entry point.
+        ///
+        /// Access: Anyone
         pub fn accrue_settlement(
             env: Env,
             dist: Address,
@@ -1212,9 +1306,10 @@ mod test {
         );
     }
 
-    /// #838 / #1447 — once the constructor has run, the old `initialize`
-    /// entry point is either absent (default build) or rejected
-    /// (`legacy-init` build), so nobody can re-point accruals or the token.
+    /// #838 / #1264 / #1447 — once the constructor has run, the old
+    /// `initialize` entry point is either absent (default build) or rejected
+    /// with `AlreadyInitialized` (`legacy-init` build), so nobody can re-point
+    /// accruals or the token.
     #[test]
     fn initialize_cannot_run_after_constructor() {
         let env = Env::default();
@@ -1433,6 +1528,140 @@ mod test {
         });
     }
 
+    /// Issue #861 — a governance token administered by any address other
+    /// than this contract cannot be minted by `claim_tokens`, so `initialize`
+    /// must reject it instead of shipping a distribution contract whose every
+    /// non-empty claim reverts at runtime.
+    #[test]
+    #[should_panic(expected = "governance token SAC admin must be the distribution contract")]
+    fn initialize_rejects_governance_token_with_foreign_sac_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let iln_id = env.register_contract(None, MockIln);
+        let dist_id = Address::generate(&env);
+        let dist = IlnDistributionClient::new(&env, &dist_id);
+
+        // SAC administered by an unrelated address (EOA/multisig stand-in).
+        let gov_token_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address(), Address::generate(&env),));
+    }
+
+    /// Issue #861 — the happy path: a SAC administered by the distribution
+    /// contract passes the invariant check and `verify_mint_authority`
+    /// re-confirms it against live chain state.
+    #[test]
+    fn verify_mint_authority_accepts_distribution_owned_sac() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let iln_id = env.register_contract(None, MockIln);
+        let dist_id = Address::generate(&env);
+        let dist = IlnDistributionClient::new(&env, &dist_id);
+
+        let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address(), Address::generate(&env),));
+
+        assert!(dist.verify_mint_authority());
+    }
+
+    /// Issue #1385 — the distribution contract advertises its interface
+    /// version so the ILN core contract can perform the version handshake
+    /// before wiring the dependency in.
+    #[test]
+    fn interface_version_reports_constant() {
+        let env = Env::default();
+        let dist_id = Address::generate(&env);
+        let token = env.register_stellar_asset_contract_v2(dist_id.clone());
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (Address::generate(&env), token.address(), Address::generate(&env)),
+        );
+        let dist = IlnDistributionClient::new(&env, &dist_id);
+
+        assert_eq!(dist.interface_version(), DISTRIBUTION_INTERFACE_VERSION);
+    }
+
+    /// Issue #861 / #1264 — deploying with a governance token whose SAC admin
+    /// is not this contract aborts the whole deployment; a retry with a
+    /// correctly administered token succeeds.
+    #[test]
+    fn constructor_rejects_token_without_mint_authority() {
+        let env = Env::default();
+        let iln_id = env.register(MockIln, ());
+        let foreign_token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        let args = (iln_id.clone(), foreign_token, Address::generate(&env));
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.register(IlnDistribution, args);
+        }));
+        assert!(rejected.is_err());
+
+        let env = Env::default();
+        let iln_id = env.register(MockIln, ());
+        let dist_id = Address::generate(&env);
+        let owned_token = env.register_stellar_asset_contract_v2(dist_id.clone());
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id, owned_token.address(), Address::generate(&env)),
+        );
+        assert!(IlnDistributionClient::new(&env, &dist_id).verify_mint_authority());
+    }
+
+    /// Issue #1264 — the mint path (`claim_tokens`) only runs with the
+    /// claimer's own authorization; nobody can mint on a participant's
+    /// behalf, and a failed claim mints nothing.
+    #[test]
+    fn claim_requires_claimer_auth_and_mints_nothing_without_it() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let iln_id = env.register_contract(None, MockIln);
+        let dist_id = Address::generate(&env);
+        let dist = IlnDistributionClient::new(&env, &dist_id);
+        let gov_token = env
+            .register_stellar_asset_contract_v2(dist_id.clone())
+            .address();
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone(), Address::generate(&env),));
+
+        let lp = Address::generate(&env);
+        MockIlnClient::new(&env, &iln_id).accrue_lp(&dist_id, &lp, &HUNDRED_USDC_STROOPS);
+
+        env.set_auths(&[]);
+        assert!(dist.try_claim_tokens(&lp).is_err());
+        assert_eq!(TokenClient::new(&env, &gov_token).balance(&lp), 0);
+    }
+
+    /// Issue #1264 — reward-rate setters are gated on the bound `IlnContract`
+    /// address; an unauthorized call fails and leaves the rate unchanged.
+    #[test]
+    fn reward_rate_setters_reject_unauthorized_caller() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let iln_id = env.register_contract(None, MockIln);
+        let dist_id = Address::generate(&env);
+        let dist = IlnDistributionClient::new(&env, &dist_id);
+        let gov_token = env
+            .register_stellar_asset_contract_v2(dist_id.clone())
+            .address();
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone(), Address::generate(&env),));
+
+        env.set_auths(&[]);
+        assert!(dist.try_set_lp_reward_rate(&1).is_err());
+        assert!(dist.try_set_freelancer_reward_rate(&1).is_err());
+        assert!(dist.try_set_payer_reward_rate(&1).is_err());
+        assert_eq!(dist.get_lp_reward_rate(), DEFAULT_LP_REWARD_RATE);
+        assert_eq!(
+            dist.get_freelancer_reward_rate(),
+            DEFAULT_FREELANCER_REWARD_RATE
+        );
+        assert_eq!(dist.get_payer_reward_rate(), DEFAULT_PAYER_REWARD_RATE);
+    }
+
     /// Issue #660 / #661 — property-based tests for the reward-conservation
     /// invariant documented in `docs/formal-verification-distribution.md`.
     /// Randomized sequences of accrual, reward-rate updates, and claims
@@ -1598,9 +1827,13 @@ mod test {
 }
 
 #[cfg(test)]
+mod tests_custody;
+#[cfg(test)]
 mod tests_distribution_proptest;
 #[cfg(test)]
 mod tests_emission_budget;
+#[cfg(test)]
+mod tests_lp_withdrawal_auth;
 #[cfg(test)]
 mod tests_reward_accounting;
 #[cfg(test)]

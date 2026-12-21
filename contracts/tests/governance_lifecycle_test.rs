@@ -62,9 +62,9 @@ fn setup() -> LifecycleTestEnv {
     let iln_id = env.register_contract(None, MockIln);
     let iln = MockIlnClient::new(&env, &iln_id);
 
-    let governance_id = env.register_contract(None, GovContract);
+    let governance_id = Address::generate(&env);
     let governance = GovContractClient::new(&env, &governance_id);
-    governance.initialize(&iln_id, &gov_token);
+    env.register_at(&governance_id, GovContract, (iln_id.clone(), gov_token.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

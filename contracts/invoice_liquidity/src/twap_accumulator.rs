@@ -123,11 +123,7 @@ pub fn record_observation(
 ///
 /// ## Invariant I3 Check
 /// Returned TWAP is bounded by min/max of observations in the window.
-pub fn get_twap(
-    env: &Env,
-    token: &Address,
-    lookback_seconds: u64,
-) -> Result<i128, TWAPError> {
+pub fn get_twap(env: &Env, token: &Address, lookback_seconds: u64) -> Result<i128, TWAPError> {
     let state = match get_twap_state(env, token) {
         Some(s) => s,
         None => return Ok(0),

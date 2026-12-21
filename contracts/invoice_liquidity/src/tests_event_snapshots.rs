@@ -22,6 +22,17 @@ const AMOUNT: i128 = 1_000_000_000;
 const RATE: u32 = 300;
 const DUE: u64 = 60 * 60 * 24 * 30;
 
+/// Issue #1385: `set_distribution_contract` checks the interface version.
+#[contract]
+struct SnapshotDistribution;
+
+#[contractimpl]
+impl SnapshotDistribution {
+    pub fn interface_version(_env: Env) -> u32 {
+        crate::SUPPORTED_DISTRIBUTION_INTERFACE_VERSION
+    }
+}
+
 #[contract]
 struct SnapshotOracle;
 
@@ -205,7 +216,7 @@ fn event_snapshot_invoice_liquidity() {
     rec.capture(env, "update_max_discount");
     let _ = c.try_update_decay_params(&60, &20_000);
     rec.capture(env, "update_decay_params");
-    let dist = Address::generate(env);
+    let dist = env.register(SnapshotDistribution, ());
     let _ = c.try_set_distribution_contract(&dist);
     rec.capture(env, "set_distribution_contract");
     let oracle = env.register(SnapshotOracle, ());

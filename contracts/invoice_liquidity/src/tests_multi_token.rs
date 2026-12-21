@@ -62,7 +62,7 @@ fn setup() -> MultiTokenTestEnv {
     xlm.admin_client.mint(&payer, &100_000_000_000);
     xlm.admin_client.mint(&lp, &100_000_000_000);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // Mint tokens to the contract for refunds
@@ -70,7 +70,7 @@ fn setup() -> MultiTokenTestEnv {
     eurc.admin_client.mint(&contract.address, &1_000_000_000_000);
     xlm.admin_client.mint(&contract.address, &1_000_000_000_000);
 
-    contract.initialize(&admin, &usdc.address, &eurc.address, &xlm.address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.address.clone(), eurc.address.clone(), xlm.address.clone(),));
 
     let mut ledger_info = env.ledger().get();
     ledger_info.timestamp = 1_700_000_000;
@@ -458,9 +458,9 @@ fn test_add_token_rejects_fee_on_transfer_token() {
     let xlm_contract_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_address = xlm_contract_id.address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone(),));
 
     // Register a fee-on-transfer token
     let fee_token_admin = Address::generate(&env);
@@ -497,9 +497,9 @@ fn test_add_token_normal_token_succeeds() {
     let xlm_contract_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_address = xlm_contract_id.address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    contract.initialize(&admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone(),));
 
     // Register a normal token
     let normal_token_admin = Address::generate(&env);

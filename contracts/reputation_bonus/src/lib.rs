@@ -10,8 +10,8 @@ pub mod reputation;
 #[cfg(feature = "legacy-init")]
 use crate::config::has_admin;
 use crate::config::{
-    get_admin, get_config, get_storage_version, set_admin, set_config, set_storage_version,
-    update_config, Config, CURRENT_STORAGE_VERSION,
+    get_admin, get_config, get_storage_version, require_admin, set_admin, set_config,
+    set_storage_version, update_config, Config, CURRENT_STORAGE_VERSION,
 };
 use crate::errors::ContractError;
 use crate::events::{emit_config_set, emit_initialized, ContractUpgraded, StorageMigrated};
@@ -83,8 +83,29 @@ impl ReputationBonusContract {
         get_admin(&env).map_err(|_| ContractError::ConfigErrorUnauthorized)
     }
 
+    /// Replaces the full bonus config. Requires the stored admin's signature.
+    ///
+    /// # Arguments
+    /// * `env` — host environment
+    /// * `config` — new config; bounds are validated before it is stored
+    ///
+    /// # Returns
+    /// * `Ok(())` once the config is stored and `config_set` is emitted
+    ///
+    /// # Errors
+    /// * `ConfigErrorUnauthorized` before `init`
+    /// * `ConfigErrorInvalidHighRepThreshold`, `ConfigErrorInvalidBonusBps`,
+    ///   `ConfigErrorInvalidMinDiscountRate` for out-of-range fields
+    ///
+    /// Access: Admin only
     pub fn set_config(env: Env, config: Config) -> Result<(), ContractError> {
-        set_config(&env, &config).map_err(|_| ContractError::ConfigErrorUnauthorized)?;
+        require_admin(&env).map_err(|_| ContractError::ConfigErrorUnauthorized)?;
+        set_config(&env, &config).map_err(|e| match e {
+            crate::config::ConfigError::InvalidHighRepThreshold => ContractError::ConfigErrorInvalidHighRepThreshold,
+            crate::config::ConfigError::InvalidBonusBps => ContractError::ConfigErrorInvalidBonusBps,
+            crate::config::ConfigError::InvalidMinDiscountRate => ContractError::ConfigErrorInvalidMinDiscountRate,
+            crate::config::ConfigError::Unauthorized => ContractError::ConfigErrorUnauthorized,
+        })?;
         emit_config_set(
             &env,
             config.high_rep_threshold,
@@ -94,10 +115,16 @@ impl ReputationBonusContract {
         Ok(())
     }
 
-    pub fn get_config(env: Env) -> Result<Config, ContractError> {
+    /// `get_config` contract entry point.
+///
+/// Access: Anyone
+pub fn get_config(env: Env) -> Result<Config, ContractError> {
         get_config(&env).map_err(|_| ContractError::ConfigErrorUnauthorized)
     }
 
+    /// Updates the bonus config. `caller` must sign and equal the stored admin.
+    ///
+    /// Access: Admin only
     pub fn update_config(
         env: Env,
         caller: Address,
@@ -112,13 +139,24 @@ impl ReputationBonusContract {
             bonus_bps,
             min_discount_rate_bps,
         )
-        .map_err(|_| ContractError::ConfigErrorUnauthorized)
+        .map_err(|e| match e {
+            crate::config::ConfigError::InvalidHighRepThreshold => ContractError::ConfigErrorInvalidHighRepThreshold,
+            crate::config::ConfigError::InvalidBonusBps => ContractError::ConfigErrorInvalidBonusBps,
+            crate::config::ConfigError::InvalidMinDiscountRate => ContractError::ConfigErrorInvalidMinDiscountRate,
+            crate::config::ConfigError::Unauthorized => ContractError::ConfigErrorUnauthorized,
+        })
     }
 
-    pub fn get_reputation(env: Env, address: Address) -> ReputationScore {
+    /// `get_reputation` contract entry point.
+///
+/// Access: Anyone
+pub fn get_reputation(env: Env, address: Address) -> ReputationScore {
         read_reputation(&env, &address)
     }
 
+    /// Records an invoice. Requires the freelancer's signature.
+    ///
+    /// Access: Freelancer only
     pub fn submit_invoice(
         env: Env,
         freelancer: Address,
@@ -137,10 +175,17 @@ impl ReputationBonusContract {
         )
     }
 
+    /// Marks an invoice paid. Requires the invoice payer's signature.
+    ///
+    /// Access: Payer only
     pub fn mark_paid(env: Env, invoice_id: u64) -> Result<(), ContractError> {
         mark_paid(&env, invoice_id)
     }
 
+    /// Marks an overdue invoice as defaulted. Permissionless, but fails with
+    /// `InvoiceNotOverdue` until the ledger timestamp is past `due_date`.
+    ///
+    /// Access: Anyone
     pub fn handle_default(env: Env, invoice_id: u64) -> Result<(), ContractError> {
         handle_default(&env, invoice_id)
     }

@@ -65,7 +65,7 @@ fn event_snapshot_iln_governance() {
     // A proposal that passes and executes (reputation_bonus params).
     let id = gov.create_proposal(
         &t.proposer,
-        &ProposalAction::UpdateReputationBonusParams(650, 120, 60),
+        &ProposalAction::UpdateReputationBonusParams(65, 120, 60),
         &BytesN::from_array(env, &[1u8; 32]),
         &0_i128,
     );
@@ -91,6 +91,9 @@ fn event_snapshot_iln_governance() {
     rec.capture(env, "configure_veto_multisig");
     gov.veto_proposal(&t.admin, &veto_id, &BytesN::from_array(env, &[3u8; 32]));
     rec.capture(env, "veto_proposal");
+    // Issue #981: retiring the veto needs an active timelock.
+    gov.set_execution_delay(&t.admin, &MIN_ACTIVE_TIMELOCK_LEDGERS);
+    rec.capture(env, "set_execution_delay_2");
     gov.disable_veto_power();
     rec.capture(env, "disable_veto_power");
 
