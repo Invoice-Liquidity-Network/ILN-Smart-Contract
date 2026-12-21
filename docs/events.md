@@ -316,8 +316,37 @@ Topics: `["funded", invoice_id, funder]`
 | `discount_rate` | `u32` | Applied discount rate |
 | `funded_at` | `Option<u64>` | Ledger timestamp when fully funded |
 | `status` | `InvoiceStatus` | Current status |
-| `effective_yield_bps` | `u32` | Effective annualized yield in bps |
+| `effective_yield_bps` | `u32` | Simple annualized return (APR) on the LP's cost, in bps. See the formula below |
 | `timestamp` | `u64` | Ledger timestamp of this funding event |
+
+**`effective_yield_bps` formula (Issue #1441).** This is a simple (non-compounding)
+APR on what the LP pays (`amount − discount`) to receive `amount` at the due
+date. It uses a 365-day year and the exact seconds remaining:
+
+```text
+seconds_to_due = max(due_date − timestamp, 0)
+effective_yield_bps = floor( discount_rate × 10_000 × 31_536_000
+                             / ((10_000 − discount_rate) × seconds_to_due) )
+```
+
+The value is computed in `i128` with checked math (`rate_logic::annualized_yield_bps`).
+Special cases:
+
+| Case | Value |
+| ---- | ----- |
+| `discount_rate == 0` | `0` |
+| `seconds_to_due == 0` (funded on/after the due date) | `u32::MAX` (unbounded) |
+| `discount_rate >= 10_000` | `u32::MAX` |
+| result exceeds `u32::MAX` (e.g. a few seconds to due) | `u32::MAX` |
+
+Example: a 300 bps discount with 30 days to due gives `3762` (≈37.6% APR).
+
+> **Indexer / analytics note:** events emitted before this change used
+> `discount_rate × whole_days_to_due / 365`, which is **not** annualized. For
+> the example above it reported `24`, and it reported `0` for anything due in
+> under 24h. Treat `effective_yield_bps` values from contract versions before
+> the Issue #1441 upgrade as non-annualized. Recompute them from
+> `discount_rate`, `due_date` and `timestamp` with the formula above if needed.
 
 ### InvoiceTransferred
 

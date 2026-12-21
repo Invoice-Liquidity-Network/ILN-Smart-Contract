@@ -2208,9 +2208,10 @@ impl InvoiceLiquidityContract {
             0
         };
 
-        let days_to_due = seconds_to_due / (24 * 60 * 60);
-
-        let effective_yield_bps = ((invoice.discount_rate as u64 * days_to_due) / 365) as u32;
+        // Issue #1441: simple APR on the LP's cost over the exact seconds
+        // remaining (u32::MAX when funded on/after the due date).
+        let effective_yield_bps =
+            rate_logic::annualized_yield_bps(invoice.discount_rate, seconds_to_due);
 
         env.events().publish(
             (Symbol::new(&env, "funded"), invoice.id, funder.clone()),
@@ -3780,3 +3781,5 @@ mod tests_nft_event_emission;
 mod tests_nft_transfer_consistency;
 // Issue #1440: fund-queue state cleared on cancel / expire
 mod tests_fund_queue_cleanup;
+// Issue #1441: annualized effective_yield_bps on InvoiceFunded
+mod tests_effective_yield;

@@ -48,6 +48,17 @@ protocol on Stellar. Key highlights for users and integrators:
 
 ## [Unreleased]
 
+### ⚠ Semantic changes for indexer consumers
+
+- **`InvoiceFunded.effective_yield_bps` is now a true annualized yield** (#1441).
+  It was `discount_rate × days_to_due / 365`, which scaled the discount down
+  instead of annualizing it: 24 bps for a 300 bps / 30-day invoice, and 0 under
+  24h. It is now the simple APR on the LP's cost,
+  `discount_rate × 10_000 × 31_536_000 / ((10_000 − discount_rate) × seconds_to_due)`
+  (3762 bps for the same invoice), with `u32::MAX` when funded on/after the due
+  date. The field name and type are unchanged. Values indexed from earlier
+  contract versions are **not** annualized. See `docs/events.md#invoicefunded`.
+
 ### Features
 
 - Wire full EURC token support into fund and pay instructions

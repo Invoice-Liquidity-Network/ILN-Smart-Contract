@@ -184,7 +184,7 @@ This checklist guides auditors and maintainers through a structured security rev
 #### Settlement & Accounting
 - [ ] Invoice amounts, LP yields, LP payouts, and default refunds sum to zero (conservation of funds).
 - [ ] Partial payments increment `amountPaid` but do not change `amountFunded`; funding and payment are independent.
-- [ ] Discount rate logic is deterministic: `effectiveYieldBps = max(discountRate, minYield) * (daysUntilDue / 365)` (no time-dependent rounding).
+- [ ] Discount rate logic is deterministic: `effective_yield_bps = discount_rate × 10_000 × 31_536_000 / ((10_000 − discount_rate) × seconds_to_due)`, checked `i128` math saturating to `u32::MAX` (Issue #1441, see [events.md](events.md#invoicefunded)).
 - [ ] Default compensation is bounded by coverage cap and pool balance.
 - [ ] All settlement math uses integer arithmetic (stroops); decimal representation is in SDK, not contract.
 - **Audit command**: `grep -A 10 "amountPaid\|amountFunded\|yield\|payout" contracts/invoice_liquidity/src/settlement.rs 2>/dev/null | head -30`
