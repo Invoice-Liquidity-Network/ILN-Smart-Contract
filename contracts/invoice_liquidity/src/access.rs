@@ -172,7 +172,14 @@ pub fn with_reentrancy_lock<T>(
 //     - Economic params: ECONOMIC_PARAM_COOLDOWN_LEDGERS (360 ledgers ≈ 30min)
 //     - General: DEFAULT_RATE_LIMIT_LEDGERS (120 ledgers ≈ 10min)
 //
-//   Emergency functions (pause/unpause) are deliberately exempt.
+//   Emergency functions (pause/unpause) are deliberately exempt, on both the
+//   direct-admin and the multisig path (Issue #1439): an incident response
+//   must never wait out a cooldown.
+//
+//   Issue #1439: the multisig path (`execute_proposal`) uses the *same* keys
+//   as the equivalent direct-admin entry point ("update_fee_rate",
+//   "update_max_discount", "remove_token"), so alternating paths cannot
+//   double the rate at which a parameter changes.
 
 /// Check whether the given rate-limited function may be called.
 /// Returns `RateLimited` if the cooldown has not yet elapsed since this
@@ -242,7 +249,9 @@ pub struct AdminActionRecord {
     /// Name of the admin entry point that was called (e.g. "pause",
     /// "add_token").
     pub action: Symbol,
-    /// The admin address that authorized the call.
+    /// The admin address that authorized the call. For an action executed
+    /// through the multisig path this is the executing signer (Issue #1439);
+    /// see `get_admin_action_origin`.
     pub admin: Address,
     /// Ledger sequence at which the action executed.
     pub ledger: u32,
@@ -259,6 +268,65 @@ pub fn record_admin_action(env: &Env, action: &str) {
         Some(admin) => admin,
         None => return,
     };
+    append_admin_action(env, action, admin);
+}
+
+/// Issue #1439: provenance of an admin action executed through the multisig
+/// path (`execute_proposal`). Stored beside the ring-buffer slot of the
+/// `AdminActionRecord` it describes, so `AdminActionRecord` keeps its shape
+/// (no ABI/storage change for existing log consumers, e.g. #886 alerting).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultisigActionOrigin {
+    /// `seq` of the `AdminActionRecord` this origin belongs to.
+    pub seq: u64,
+    /// The multisig proposal that authorized the action.
+    pub proposal_id: u64,
+    /// The signer that called `execute_proposal` (also recorded as the
+    /// record's `admin`).
+    pub executor: Address,
+    /// Approvals from current signers counted toward the threshold.
+    pub signer_count: u32,
+}
+
+/// Issue #1439: record an admin action executed via `execute_proposal`.
+/// The log entry uses the same `action` name as the equivalent direct-admin
+/// call (so monitoring rules match either path) with `executor` as the
+/// actor; `get_admin_action_origin(seq)` identifies it as multisig.
+pub fn record_multisig_admin_action(
+    env: &Env,
+    action: &str,
+    proposal_id: u64,
+    executor: &Address,
+    signer_count: u32,
+) {
+    let seq = append_admin_action(env, action, executor.clone());
+    let slot = (seq % ADMIN_ACTION_LOG_CAPACITY as u64) as u32;
+    env.storage().persistent().set(
+        &StorageKey::AdminActionOrigin(slot),
+        &MultisigActionOrigin {
+            seq,
+            proposal_id,
+            executor: executor.clone(),
+            signer_count,
+        },
+    );
+}
+
+/// Issue #1439: the multisig provenance of admin action `seq`, or `None` if
+/// it was a direct-admin action (or has left the ring buffer). A slot's
+/// origin entry is only returned when its `seq` matches, so an entry left
+/// behind by an overwritten multisig record is never misattributed.
+pub fn get_admin_action_origin(env: &Env, seq: u64) -> Option<MultisigActionOrigin> {
+    let slot = (seq % ADMIN_ACTION_LOG_CAPACITY as u64) as u32;
+    env.storage()
+        .persistent()
+        .get::<StorageKey, MultisigActionOrigin>(&StorageKey::AdminActionOrigin(slot))
+        .filter(|origin| origin.seq == seq)
+}
+
+/// Write one ring-buffer entry and return its `seq`.
+fn append_admin_action(env: &Env, action: &str, actor: Address) -> u64 {
     let seq: u64 = env
         .storage()
         .instance()
@@ -267,7 +335,7 @@ pub fn record_admin_action(env: &Env, action: &str) {
     let record = AdminActionRecord {
         seq,
         action: Symbol::new(env, action),
-        admin,
+        admin: actor,
         ledger: env.ledger().sequence(),
         timestamp: env.ledger().timestamp(),
     };
@@ -278,6 +346,7 @@ pub fn record_admin_action(env: &Env, action: &str) {
     env.storage()
         .instance()
         .set(&StorageKey::AdminActionCount, &(seq + 1));
+    seq
 }
 
 /// Return up to `limit` most recent admin actions, newest first. `limit`

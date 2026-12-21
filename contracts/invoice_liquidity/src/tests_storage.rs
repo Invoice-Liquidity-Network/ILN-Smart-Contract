@@ -1697,6 +1697,11 @@ fn test_resource_envelope_declares_every_bounded_collection() {
         Some(ADMIN_ACTION_LOG_CAPACITY)
     );
     assert_eq!(
+        envelope_cap("admin_action_origin_entries"),
+        Some(ADMIN_ACTION_LOG_CAPACITY),
+        "one multisig-origin slot per admin-action slot (Issue #1439)"
+    );
+    assert_eq!(
         envelope_cap("governance_log_read_fanout"),
         Some(ADMIN_ACTION_LOG_CAPACITY),
         "the governance-log read loop is bounded by the same log cap (Issue #1060)"

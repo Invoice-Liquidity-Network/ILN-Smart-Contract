@@ -137,6 +137,27 @@ pub fn threshold_reached(
     current >= threshold
 }
 
+/// Issue #1439: number of approvals on `proposal_id` that count toward the
+/// threshold under the current signer set (the same rule as
+/// `threshold_reached`). Recorded in the admin action log on execution.
+pub fn counted_approvals(env: &Env, proposal_id: u64) -> u32 {
+    let (Ok(config), Some(proposal)) = (
+        load_config(env),
+        env.storage()
+            .persistent()
+            .get::<DataKey, MultisigProposal>(&DataKey::MultisigProposal(proposal_id)),
+    ) else {
+        return 0;
+    };
+    let mut count: u32 = 0;
+    for approver in proposal.signers_approved.iter() {
+        if is_signer(env, &config.signers, &approver) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Check if proposal has expired
 pub fn is_expired(env: &Env, proposal: &MultisigProposal) -> bool {
     u64::from(env.ledger().sequence()) >= proposal.expires_at

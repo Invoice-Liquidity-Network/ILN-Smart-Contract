@@ -111,10 +111,27 @@ The same effect can be reached through up to three paths. They are **not** equiv
 | Property | Direct admin | Contract multisig | Governance |
 |----------|--------------|-------------------|------------|
 | Parameter bounds (fee, discount) | ✅ | ✅ at propose **and** execute | ✅ (enforced by ILN) |
-| Rate limit / cooldown | ✅ | ❌ (F-08) | n/a (timelock instead) |
-| `record_admin_action` audit log | ✅ | ❌ (F-08) | ILN logs the call |
+| Rate limit / cooldown | ✅ (pause/unpause exempt) | ✅ shared keys with direct path; pause/unpause exempt; `UpdateMultisig`/`RotateSigner` not cooldown-gated (F-08, #1439) | n/a (timelock instead) |
+| `record_admin_action` audit log | ✅ | ✅ actor = executor; `get_admin_action_origin(seq)` gives proposal id, executor, signer count (F-08, #1439) | ILN logs the call |
 | Vote + timelock + veto | ❌ | ❌ | ✅ |
 | Actions available | all | pause, unpause, remove token, fee rate, max discount, signer set | the `ProposalAction` list |
+
+**Multisig audit and rate-limit parity (Issue #1439).** `execute_proposal`
+records each executed action in the admin action log under the same name as
+the direct entry point (`pause`, `unpause`, `remove_token`, `update_fee_rate`,
+`update_max_discount`), plus `update_multisig` and `rotate_signer`, which have
+no direct equivalent. The record's `admin` field is the executing signer, and
+`get_admin_action_origin(seq)` returns the proposal id, executor and counted
+approvals; it returns `None` for direct-admin entries. `AdminActionRecord`
+keeps its shape, so existing log consumers (indexer, #886 alerting) are
+unaffected. Fee, max-discount and token-removal executions use the same
+cooldown keys as the direct path, so two changes of one parameter inside one
+cooldown window fail with `RateLimited` whichever path each takes. A rejected
+execution rolls back and leaves the proposal pending, so it can be executed
+after the cooldown. Emergency pause/unpause stays cooldown-exempt on both
+paths, so an incident response never waits on a cooldown. Signer-set changes
+are logged but not cooldown-gated: `UpdateMultisig` already needs the current
+threshold, and rotations sit behind their own timelock.
 
 So while the multisig and governance paths coexist, `threshold` multisig signers can pause, remove a token or change fees **without** a governance vote or timelock. This is the intended emergency path in [incident-response-runbook.md §4](incident-response-runbook.md#4-decision-authority-for-pause), but operators should treat multisig signers as fully trusted for those actions.
 

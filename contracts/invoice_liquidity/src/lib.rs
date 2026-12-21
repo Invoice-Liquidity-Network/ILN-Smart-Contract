@@ -1527,8 +1527,17 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
         proposal_id: u64,
     ) -> Result<(), ContractError> {
         let action = multisig::execute(&env, &caller, proposal_id)?;
+        // Issue #1439: counted before the action runs — `UpdateMultisig`
+        // replaces the signer set the count is taken against.
+        let signer_count = multisig::counted_approvals(&env, proposal_id);
+        let log = |name: &str| {
+            record_multisig_admin_action(&env, name, proposal_id, &caller, signer_count)
+        };
         match action {
+            // Issue #1439: pause/unpause are exempt from cooldowns on both
+            // paths (see the rate-limiting notes in access.rs) but are logged.
             multisig::AdminAction::Pause => {
+                log("pause");
                 set_paused(&env, true);
                 ContractPausedEvent {
                     data: ContractPaused {
@@ -1538,6 +1547,7 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
                 .publish(&env);
             }
             multisig::AdminAction::Unpause => {
+                log("unpause");
                 set_paused(&env, false);
                 ContractUnpausedEvent {
                     data: ContractUnpaused {
@@ -1547,6 +1557,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
                 .publish(&env);
             }
             multisig::AdminAction::RemoveToken(token) => {
+                // Issue #1439: same cooldown key as direct `remove_token`.
+                check_rate_limit(&env, "remove_token", DEFAULT_RATE_LIMIT_LEDGERS)?;
+                log("remove_token");
                 env.storage()
                     .persistent()
                     .set(&StorageKey::ApprovedToken(token.clone()), &false);
@@ -1570,6 +1583,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
             }
             multisig::AdminAction::SetFeeRate(rate) => {
                 validate_fee_rate(rate)?;
+                // Issue #1439: same cooldown key as direct `update_fee_rate`.
+                check_rate_limit(&env, "update_fee_rate", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
+                log("update_fee_rate");
                 let old_rate: u32 = env
                     .storage()
                     .instance()
@@ -1591,6 +1607,13 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
             }
             multisig::AdminAction::SetMaxDiscount(rate) => {
                 validate_max_discount(rate)?;
+                // Issue #1439: same cooldown key as direct `update_max_discount`.
+                check_rate_limit(
+                    &env,
+                    "update_max_discount",
+                    ECONOMIC_PARAM_COOLDOWN_LEDGERS,
+                )?;
+                log("update_max_discount");
                 let old_rate: u32 = env
                     .storage()
                     .instance()
@@ -1616,6 +1639,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
                 if !multisig::is_valid_config(&new_signers, new_threshold) {
                     return Err(ContractError::InvalidMultisigConfig);
                 }
+                // No direct-admin equivalent: logged, not cooldown-gated (a
+                // signer-set change already needs the current threshold).
+                log("update_multisig");
                 let updated = multisig::MultisigAdmin {
                     signers: new_signers,
                     threshold: new_threshold,
@@ -1627,6 +1653,9 @@ pub fn unpause(env: Env) -> Result<(), ContractError> {
             multisig::AdminAction::RotateSigner(old_signer, new_signer) => {
                 let rotation =
                     multisig::schedule_rotation(&env, old_signer.clone(), new_signer.clone())?;
+                // No direct-admin equivalent: logged, not cooldown-gated (the
+                // swap itself sits behind the rotation timelock).
+                log("rotate_signer");
                 SignerRotationScheduledEvent {
                     data: SignerRotationScheduled {
                         old_signer,
@@ -1696,6 +1725,15 @@ pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ContractError>
     /// Access: Anyone
     pub fn get_recent_admin_actions(env: Env, limit: u32) -> Vec<AdminActionRecord> {
         access::get_recent_admin_actions(&env, limit)
+    }
+
+    /// Issue #1439: for the admin action log entry `seq`, the multisig
+    /// proposal id, executing signer and counted approvals if it was
+    /// executed via `execute_proposal`; `None` for a direct-admin action or
+    /// an entry no longer in the ring buffer.
+    /// Access: Anyone
+    pub fn get_admin_action_origin(env: Env, seq: u64) -> Option<MultisigActionOrigin> {
+        access::get_admin_action_origin(&env, seq)
     }
 
     /// Issue #1444: the address allowed to call `upgrade` (the admin), so
@@ -5853,3 +5891,5 @@ mod tests_funder_yield_breakdown;
 mod tests_payer_invoice_history;
 // Issue #1438: reentrancy lock is routed through one guarded wrapper
 mod tests_reentrancy_guard;
+// Issue #1439: multisig admin path is audit-logged and rate-limited
+mod tests_multisig_admin_audit;
