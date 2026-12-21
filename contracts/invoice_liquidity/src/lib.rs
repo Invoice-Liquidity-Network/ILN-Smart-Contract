@@ -52,11 +52,11 @@ use soroban_sdk::{
     Symbol, Vec,
 };
 
-use crate::storage::get_admin;
+use crate::storage::{get_admin, get_fee_recipient, set_fee_recipient as store_fee_recipient};
 use events::{
     AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
     ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
-    DistributionContractUpdated, FundQueueRecovered, FundQueueResolutionAttempted, FundQueueResolved,
+    DistributionContractUpdated, FeeRecipientChanged, FundQueueRecovered, FundQueueResolutionAttempted, FundQueueResolved,
     FundQueueTieBroken, FundRequested, RollbackRehearsalCompleted, TokenDecimalsCorrected,
     InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
     InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
@@ -414,6 +414,57 @@ pub fn update_fee_rate(env: Env, rate: u32) -> Result<(), ContractError> {
             },
         );
         Ok(())
+    }
+
+/// `set_fee_recipient` contract entry point (Issue #1390).
+///
+/// Configures a dedicated protocol-fee recipient, separate from Admin. This
+/// matters once governance becomes the admin: a governance contract has no
+/// path to withdraw an arbitrary payment token, so fees sent to it would be
+/// stranded even though settlement succeeds. `mark_paid` resolves the fee
+/// destination through [`resolve_fee_recipient`], which prefers this value
+/// and falls back to Admin when it is unset — existing deployments keep
+/// working with no migration required.
+///
+/// # Authorization
+/// Admin only (`require_admin`), matching every other economic-parameter
+/// setter in this contract.
+///
+/// # Errors
+/// * `Unauthorized` — caller is not the current admin.
+/// * `InvalidFeeRecipient` — `recipient` is the contract's own address,
+///   which can never move funds out as a fee.
+///
+/// Access: Admin only
+pub fn set_fee_recipient(env: Env, recipient: Address) -> Result<(), ContractError> {
+        require_admin(&env)?;
+        if recipient == env.current_contract_address() {
+            return Err(ContractError::InvalidFeeRecipient);
+        }
+        check_rate_limit(&env, "set_fee_recipient", ECONOMIC_PARAM_COOLDOWN_LEDGERS)?;
+        record_admin_action(&env, "set_fee_recipient");
+
+        let old_recipient = get_fee_recipient(&env);
+        store_fee_recipient(&env, &recipient);
+        let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        env.events().publish(
+            (Symbol::new(&env, "fee_recipient_changed"),),
+            FeeRecipientChanged {
+                old_recipient,
+                new_recipient: recipient,
+                updated_by,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+/// View: the fee destination `mark_paid` will actually use — the configured
+/// `FeeRecipient` if one has been set, otherwise Admin (Issue #1390).
+///
+/// Access: Anyone
+pub fn get_fee_recipient_address(env: Env) -> Option<Address> {
+        get_fee_recipient(&env).or_else(|| get_admin(&env))
     }
 
 /// `update_max_discount` contract entry point.
@@ -3972,15 +4023,19 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         let protocol_fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
 
         if protocol_fee > 0 {
-            // Issue #1167: the fee recipient is the admin; resolve it through
-            // the checked helper so a missing Admin key returns `Unauthorized`
-            // instead of trapping mid-settlement.
-            let admin: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
-            // Issue #1072: a frozen fee recipient must not block settlement.
+            // Issue #1390: the dedicated FeeRecipient if one is configured,
+            // otherwise Admin (Issue #1167) — resolved through the checked
+            // helper so a missing destination returns `Unauthorized` instead
+            // of trapping mid-settlement.
+            let fee_destination: Address =
+                get_fee_recipient(&env).or_else(|| get_admin(&env)).ok_or(ContractError::Unauthorized)?;
+            // Issue #1072: a frozen or otherwise unreceiving fee recipient
+            // (e.g. a governance contract with no token-withdrawal path)
+            // must not block settlement — it is escrowed and claimable later.
             token_safety::pay_or_escrow(
                 &env,
                 &invoice.token,
-                &admin,
+                &fee_destination,
                 protocol_fee,
                 invoice_id,
                 token_safety::PayoutReason::SettlementFeePayout,
