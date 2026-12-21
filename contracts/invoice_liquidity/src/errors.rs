@@ -104,4 +104,7 @@ pub enum ContractError {
     RotationAlreadyPending = 57,
     RotationNotFound = 58,
     RotationTimelockNotExpired = 59,
+    /// Issue #1440: `recover_fund_queue` was called on an invoice that is
+    /// still `Pending` / `PartiallyFunded`, whose queue is live.
+    FundQueueStillActive = 60,
 }

@@ -842,55 +842,13 @@ pub fn set_lp_score(env: &Env, lp: &Address, score: u32) {
     }
 }
 
-/// Return all queued LP requests for an invoice
-pub fn get_fund_queue(env: &Env, invoice_id: u64) -> soroban_sdk::Vec<LpFundRequest> {
-    env.storage()
-        .persistent()
-        .get(&StorageKey::FundQueue(invoice_id))
-        .unwrap_or(soroban_sdk::Vec::new(env))
-}
-
-/// Persist the queue
-pub fn save_fund_queue(env: &Env, invoice_id: u64, queue: &soroban_sdk::Vec<LpFundRequest>) {
-    env.storage()
-        .persistent()
-        .set(&StorageKey::FundQueue(invoice_id), queue);
-}
-
-/// Return the resolved (approved) funder for an invoice, if any
-pub fn get_queue_resolution(env: &Env, invoice_id: u64) -> Option<Address> {
-    env.storage()
-        .persistent()
-        .get(&StorageKey::QueueResolution(invoice_id))
-}
-
-/// Store the approved funder chosen by the priority queue
-pub fn save_queue_resolution(env: &Env, invoice_id: u64, approved_lp: &Address) {
-    env.storage()
-        .persistent()
-        .set(&StorageKey::QueueResolution(invoice_id), approved_lp);
-}
-
-/// Record the ledger sequence when the first LP joined the fund queue.
-/// Called once when the queue transitions from empty to non-empty.
-/// Subsequent joins do not overwrite this value.
-pub fn try_set_fund_queue_opened_at(env: &Env, invoice_id: u64) {
-    let key = StorageKey::FundQueueOpenedAt(invoice_id);
-    if !env.storage().persistent().has(&key) {
-        env.storage()
-            .persistent()
-            .set(&key, &env.ledger().sequence());
-    }
-}
-
-/// Return the ledger sequence when the fund queue for `invoice_id` was first
-/// opened (i.e. when the first LP joined), or `None` if the queue is still
-/// empty.
-pub fn get_fund_queue_opened_at(env: &Env, invoice_id: u64) -> Option<u32> {
-    env.storage()
-        .persistent()
-        .get(&StorageKey::FundQueueOpenedAt(invoice_id))
-}
+// Fund-queue helpers live in `storage.rs` only, so the key set cleared by
+// `clear_fund_queue_state` cannot drift from the keys these helpers write
+// (Issue #1440). Re-exported here for existing `invoice::` imports.
+pub use crate::storage::{
+    clear_fund_queue_state, get_fund_queue, get_fund_queue_opened_at, get_queue_resolution,
+    save_fund_queue, save_queue_resolution, try_set_fund_queue_opened_at,
+};
 // Contract stats helpers
 // ----------------------------------------------------------------
 

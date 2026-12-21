@@ -73,6 +73,7 @@ contracts and should be kept current going forward.
 | [InvoiceTokenChanged](#invoicetokenchanged) | `convert_invoice_token` |
 | [FundRequested](#fundrequested) | `join_fund_queue` |
 | [FundQueueResolved](#fundqueueresolved) | `resolve_fund_queue` |
+| [FundQueueRecovered](#fundqueuerecovered) | `cancel_invoice`, `expire_invoice`, `recover_fund_queue` (only when queue keys existed) |
 | [InvoiceFunded](#invoicefunded) | `fund_invoice` |
 | [InvoiceTransferred](#invoicetransferred) | `transfer_invoice` |
 | [LPPositionTransferred](#lppositiontransferred) | `transfer_lp_position` |
@@ -113,11 +114,12 @@ State-changing functions and their event coverage (✅ = emits an event,
 | `submit_invoices_batch` | ✅ `InvoiceSubmitted` per invoice |
 | `join_fund_queue` | ✅ `FundRequested` |
 | `resolve_fund_queue` | ✅ `FundQueueResolved` |
+| `recover_fund_queue` | ✅ `FundQueueRecovered` (when queue keys existed) |
 | `fund_invoice` | ✅ `InvoiceFunded` (+ `InvoiceExpired` if expiry detected, + `InvoiceNftTransferred`) |
 | `transfer_invoice` | ✅ `InvoiceTransferred` |
 | `transfer_lp_position` | ✅ `LPPositionTransferred` |
-| `cancel_invoice` | ✅ `InvoiceCancelled` |
-| `expire_invoice` | ✅ `InvoiceExpired` |
+| `cancel_invoice` | ✅ `InvoiceCancelled` (+ `FundQueueRecovered` if queue keys existed) |
+| `expire_invoice` | ✅ `InvoiceExpired` (+ `FundQueueRecovered` if queue keys existed) |
 | `mark_paid` | ✅ `InvoicePartiallyPaid` or `InvoicePaid` (+ `InvoiceNftBurned` on full payment) |
 | `claim_yield` | 🔍 pure computation over existing invoice state; no storage write |
 | `claim_default` | ✅ `InvoiceDefaulted` |
@@ -276,6 +278,25 @@ Topics: `["fund_queue_resolved", invoice_id, approved_lp]`
 | `invoice_id` | `u64` | Target invoice |
 | `approved_lp` | `Address` | Winning LP |
 | `score` | `u32` | Winning score |
+
+### FundQueueRecovered
+
+Topics: `["fund_queue_recovered", invoice_id]`
+
+Emitted when every fund-queue key for an invoice (`FundQueue`,
+`QueueResolution`, `FundQueueOpenedAt`) is removed because the invoice can no
+longer be funded through the queue. `cancel_invoice` and `expire_invoice`
+clear the queue inline; `recover_fund_queue` (permissionless) reclaims state
+left on invoices that reached a terminal status before inline cleanup existed,
+or that left the queueable states by being fully funded. Not emitted when no
+queue key existed. Indexers should drop the invoice from queue views on this
+event.
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| `invoice_id` | `u64` | Target invoice |
+| `status` | `InvoiceStatus` | Status that made the queue meaningless |
+| `entries_removed` | `u32` | Number of queued LP requests removed |
 
 ### InvoiceFunded
 

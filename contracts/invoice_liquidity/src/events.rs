@@ -449,6 +449,22 @@ pub struct FundQueueResolutionAttempted {
     pub success: bool,
 }
 
+/// Emitted when an invoice's fund-queue state (`FundQueue`,
+/// `QueueResolution`, `FundQueueOpenedAt`) is purged because the invoice can
+/// no longer be funded through the queue (Issue #1440). Emitted inline by
+/// `cancel_invoice` / `expire_invoice` and by `recover_fund_queue` for legacy
+/// invoices, only when at least one queue key existed, so indexers can drop
+/// the invoice from queue views.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundQueueRecovered {
+    pub invoice_id: u64,
+    /// Status that made the queue meaningless.
+    pub status: InvoiceStatus,
+    /// Number of queued LP requests removed.
+    pub entries_removed: u32,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct InvoiceExpired {

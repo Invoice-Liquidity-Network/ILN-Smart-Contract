@@ -60,6 +60,7 @@ Publicly accessible read or state-transition functions that do not require speci
 | `get_referral_stats` | Anyone | Reads referral code usage statistics |
 | `join_fund_queue` | LP | Enqueues intent to fund an invoice |
 | `resolve_fund_queue` | Anyone | Selects the LP with highest reputation from queue |
+| `recover_fund_queue` | Anyone | Purges leftover queue state on an invoice that is no longer `Pending`/`PartiallyFunded` (Issue #1440) |
 | `fund_invoice` | LP | Funds a pending invoice (with oracle verification checks) |
 | `expire_invoice` | Anyone | Marks a pending expired invoice as Expired |
 | `mark_paid` | Payer | Pays off a funded invoice |

@@ -49,7 +49,8 @@ use crate::storage::get_admin;
 use events::{
     AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
     ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
-    DistributionContractUpdated, FundQueueResolutionAttempted, FundQueueResolved, FundRequested,
+    DistributionContractUpdated, FundQueueRecovered, FundQueueResolutionAttempted, FundQueueResolved,
+    FundRequested,
     InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
     InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
     InvoiceTransferred, InvoiceUpdated, LPPositionTransferred, ParameterUpdated,
@@ -57,8 +58,9 @@ use events::{
     SignerRotationScheduled, TokenAdded, TokenRemoved,
 };
 use invoice::{
-    add_invoice_to_lp, add_invoice_to_submitter, add_volume, get_appeal, get_contract_stats,
-    get_dispute, get_fund_queue, get_fund_queue_opened_at, get_invoice_funders, get_lp_invoices,
+    add_invoice_to_lp, add_invoice_to_submitter, add_volume, clear_fund_queue_state, get_appeal,
+    get_contract_stats, get_dispute, get_fund_queue, get_fund_queue_opened_at, get_invoice_funders,
+    get_lp_invoices,
     get_lp_score, get_max_invoice_amount, get_min_payer_reputation, get_payer_score,
     get_pre_default_payer_score, get_queue_resolution, get_reputation, get_submitter_invoices,
     get_token_volume, get_token_volume_cap, increment_invoices_defaulted, increment_invoices_paid,
@@ -1937,6 +1939,28 @@ impl InvoiceLiquidityContract {
         Ok(best_lp)
     }
 
+    /// Purge leftover fund-queue state for an invoice that can no longer be
+    /// funded through the queue (any status other than `Pending` /
+    /// `PartiallyFunded`). `cancel_invoice` and `expire_invoice` already
+    /// clear queue state inline; this entry point reclaims storage for
+    /// invoices that reached a terminal state before that change, or that
+    /// left the queueable states another way (e.g. full funding).
+    ///
+    /// Returns `true` if any queue key was removed. Idempotent: a second call
+    /// returns `false` and emits nothing (Issue #1440).
+    /// Access: Anyone
+    pub fn recover_fund_queue(env: Env, invoice_id: u64) -> Result<bool, ContractError> {
+        let invoice =
+            try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        match invoice.status {
+            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
+                Err(ContractError::FundQueueStillActive)
+            }
+            _ => Ok(purge_fund_queue(&env, invoice_id, &invoice.status)),
+        }
+    }
+
     // ------------------------------------------------------------
     // fund_invoice (USES invoice.token) — now queue-aware
     // ------------------------------------------------------------
@@ -2391,6 +2415,11 @@ impl InvoiceLiquidityContract {
 
         save_invoice(&env, &invoice);
 
+        // Issue #1440: a cancelled invoice can never be funded, so its queue
+        // state is purged as part of the transition rather than left for a
+        // keeper to reclaim via `recover_fund_queue`.
+        purge_fund_queue(&env, invoice_id, &invoice.status);
+
         env.events().publish(
             (Symbol::new(&env, "cancelled"), invoice_id),
             InvoiceCancelled {
@@ -2427,6 +2456,8 @@ impl InvoiceLiquidityContract {
             InvoiceStatus::Pending => {
                 invoice.status = InvoiceStatus::Expired;
                 save_invoice(&env, &invoice);
+                // Issue #1440: expired invoices can never be funded.
+                purge_fund_queue(&env, invoice_id, &invoice.status);
                 env.events().publish(
                     (Symbol::new(&env, "expired"), invoice.id),
                     InvoiceExpired {
@@ -3477,6 +3508,24 @@ impl InvoiceLiquidityContract {
 // TOKEN HELPERS
 // ----------------------------------------------------------------
 
+/// Clear all fund-queue keys for `invoice_id` and, if any existed, emit
+/// `FundQueueRecovered` so indexers drop the invoice from queue views.
+/// Returns whether anything was removed (Issue #1440).
+fn purge_fund_queue(env: &Env, invoice_id: u64, status: &InvoiceStatus) -> bool {
+    let (entries_removed, cleared) = clear_fund_queue_state(env, invoice_id);
+    if cleared {
+        env.events().publish(
+            (Symbol::new(env, "fund_queue_recovered"), invoice_id),
+            FundQueueRecovered {
+                invoice_id,
+                status: status.clone(),
+                entries_removed,
+            },
+        );
+    }
+    cleared
+}
+
 fn token_client<'a>(env: &'a Env, token: &Address) -> TokenClient<'a> {
     TokenClient::new(env, token)
 }
@@ -3729,3 +3778,5 @@ mod tests_reputation_decay_long_idle;
 mod tests_nft_event_emission;
 // Issue #851: NFT transfer reputation and insurance consistency
 mod tests_nft_transfer_consistency;
+// Issue #1440: fund-queue state cleared on cancel / expire
+mod tests_fund_queue_cleanup;
