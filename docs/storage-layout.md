@@ -106,6 +106,7 @@ value — a `u64` invoice id and an `Address` can never serialize identically.
 | `PendingAdmin` | Instance | `Address` | Proposed new admin awaiting timelock (Issue #542) |
 | `CoverageEta` | Instance | `u64` | Ledger timestamp at which pending coverage change becomes executable (Issue #542) |
 | `AdminEta` | Instance | `u64` | Ledger timestamp at which pending admin transfer becomes executable (Issue #542) |
+| `LpReputationSource` | Instance | `Address` | `invoice_liquidity` contract whose `lp_score` drives premium discounts (ADR-015, Issue #1442) |
 
 > **TTL note:** Persistent keys (`Enrolled`, `Premiums`, `Claimed`) use Soroban's default persistent TTL (min 1,000,000 / max 2,000,000 ledgers). Instance keys live for the contract's lifetime and are removed when the contract instance is deleted.
 

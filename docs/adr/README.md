@@ -22,6 +22,7 @@ design choices so that future contributors understand *why* the system is built 
 | [ADR-012](ADR-012-governance-multisig-handoff.md) | Governance-to-Multisig Authority Handoff Plan | Accepted |
 | [ADR-013](ADR-013-capital-backstop.md) | Insurance Pool Capital Backstop | Accepted |
 | [ADR-014](ADR-014-pair-default-tracking.md) | Per-Pair Default Tracking for Collusion Detection | Accepted |
+| [ADR-015](ADR-015-insurance-premium-reputation-source.md) | Authoritative Reputation Input for Insurance Premium Discounts | Proposed |
 
 ## Template
 

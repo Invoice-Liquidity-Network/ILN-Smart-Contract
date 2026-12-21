@@ -40,3 +40,8 @@ path = "../tests/oracle_integration_test.rs"
 [[test]]
 name = "full_protocol_lifecycle_test"
 path = "../tests/full_protocol_lifecycle_test.rs"
+
+# ADR-015 / Issue #1442: insurance premium discount reads the real ILN lp_score.
+[[test]]
+name = "insurance_reputation_integration"
+path = "../tests/insurance_reputation_integration.rs"

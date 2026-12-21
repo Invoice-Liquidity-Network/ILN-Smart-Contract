@@ -22,12 +22,16 @@ extern crate std;
 
 mod insurance_interface;
 mod claim_prioritization;
+pub mod reputation_source;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_reputation;
 
 pub use insurance_interface::{
     InsurancePoolInterface, InsurancePoolInterfaceClient, INSURANCE_INTERFACE_VERSION,
 };
+pub use reputation_source::{LpReputationSource, LpReputationSourceClient};
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
@@ -92,6 +96,14 @@ pub enum InsuranceError {
     /// A backstop top-up was requested for an amount exceeding what the
     /// funding source holds / is invalid (Issue #827).
     InvalidBackstopAmount = 14,
+    /// `set_lp_reputation_source` target did not answer `lp_score(Address)
+    /// -> u32` (ADR-015, Issue #1442).
+    InvalidReputationSource = 15,
+    /// The configured LP reputation source could not be read for this LP;
+    /// no premium discount applies (ADR-015, Issue #1442).
+    ReputationLookupFailed = 16,
+    /// No LP reputation source is configured (ADR-015, Issue #1442).
+    ReputationSourceNotSet = 17,
 }
 
 /// Storage keys for the pool.
@@ -167,6 +179,9 @@ pub enum DataKey {
     /// Default counter for a specific (lp, payer) pair, the raw data
     /// surfaced for the collusion heuristic (Issue #829).
     PairDefaultCount(Address, Address),
+    /// `invoice_liquidity` contract whose `lp_score` is the authoritative
+    /// input for premium discounts (ADR-015, Issue #1442). Unset = no discount.
+    LpReputationSource,
 }
 
 /// Solvency snapshot returned by `get_pool_health`, so LPs can judge
@@ -239,6 +254,16 @@ pub struct PairDefaultRecorded {
     pub payer: Address,
     /// New default count for this specific pair.
     pub pair_count: u32,
+}
+
+/// Payload of the `rep_fail` event (ADR-015, Issue #1442): the configured LP
+/// reputation source could not be read, so the premium was priced with no
+/// reputation discount.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationLookupFailedEvent {
+    pub lp: Address,
+    pub source: Address,
 }
 
 /// Payload of the `backstop_topup` event (Issue #827).
@@ -410,25 +435,41 @@ impl InsurancePool {
     /// Calculate the risk-priced premium for an LP based on their history.
     /// Returns the premium rate in basis points.
     ///
-    /// Formula: base_rate + (default_count * risk_multiplier)
-    /// Example: base=500 (5%), multiplier=100/1 (100x per default)
+    /// Formula: base_rate + (effective_defaults * risk_multiplier), where
+    /// `effective_defaults = default_count * (100 - discount_pct) / 100` and
+    /// `discount_pct` comes from the LP's authoritative `invoice_liquidity`
+    /// reputation (ADR-015; `0` when no source is configured or the lookup
+    /// fails). Since `discount_pct` is clamped to `0..=100`, the rate never
+    /// drops below `base_rate`.
+    /// Example: base=500 (5%), multiplier=100/1 (100x per default), no discount
     ///   - 0 defaults: 500 bps (5%)
     ///   - 1 default: 600 bps (6%)
     ///   - 2 defaults: 700 bps (7%)
     pub fn calculate_premium_rate_bps(env: Env, lp: Address) -> u32 {
         let base_rate = Self::get_base_premium_rate_bps(env.clone());
-        let default_count = Self::get_default_count(env.clone(), lp) as i128;
+        let default_count = Self::get_default_count(env.clone(), lp.clone()) as i128;
         let numerator = Self::get_risk_multiplier_numerator(env.clone());
-        let denominator = Self::get_risk_multiplier_denominator(env);
+        let denominator = Self::get_risk_multiplier_denominator(env.clone());
 
         if denominator == 0 {
             return base_rate;
         }
 
+        // Only an LP with defaults has a loading a discount could reduce, so
+        // the cross-contract lookup is skipped otherwise.
+        let discount_pct = if default_count > 0 {
+            Self::reputation_discount_pct_or_zero(&env, &lp)
+        } else {
+            0
+        };
+        let undiscounted_pct = i128::from(100 - discount_pct);
+
         let risk_adjustment = default_count
-            .checked_mul(numerator)
+            .checked_mul(undiscounted_pct)
+            .and_then(|v| v.checked_mul(numerator))
             .and_then(|v| v.checked_mul(10_000))
             .and_then(|v| v.checked_div(denominator))
+            .map(|v| v / 100)
             .unwrap_or(10_000); // fallback to max bps on overflow
 
         let total_rate = (base_rate as i128).saturating_add(risk_adjustment);
@@ -448,6 +489,48 @@ impl InsurancePool {
         invoice_amount
             .saturating_mul(rate_bps as i128)
             .saturating_div(10_000)
+    }
+
+    // ── ADR-015 / Issue #1442: authoritative LP reputation discount ──────
+
+    /// Configure the `invoice_liquidity` contract whose `lp_score` drives
+    /// premium discounts. Admin-only. The target is probed with
+    /// `try_lp_score` and rejected unless it answers with a `u32`, so a
+    /// contract with a different `lp_score` shape (or none) cannot be wired
+    /// in by mistake.
+    pub fn set_lp_reputation_source(env: Env, source: Address) -> Result<(), InsuranceError> {
+        Self::require_admin(&env);
+        let probe = env.current_contract_address();
+        match LpReputationSourceClient::new(&env, &source).try_lp_score(&probe) {
+            Ok(Ok(_)) => {}
+            _ => return Err(InsuranceError::InvalidReputationSource),
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::LpReputationSource, &source);
+        env.events()
+            .publish((symbol_short!("rep_src"),), source);
+        Ok(())
+    }
+
+    /// The configured LP reputation source, if any.
+    pub fn get_lp_reputation_source(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::LpReputationSource)
+    }
+
+    /// Premium-discount percentage (`0..=100`) `lp` currently earns from the
+    /// authoritative reputation source. Makes lookup failures observable
+    /// off-chain: `ReputationLookupFailed` when the source cannot be read,
+    /// `ReputationSourceNotSet` when none is configured. In both cases
+    /// premiums are priced with no discount.
+    pub fn get_reputation_discount_pct(env: Env, lp: Address) -> Result<u32, InsuranceError> {
+        let source: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::LpReputationSource)
+            .ok_or(InsuranceError::ReputationSourceNotSet)?;
+        Self::lookup_discount_pct(&env, &source, &lp)
+            .ok_or(InsuranceError::ReputationLookupFailed)
     }
 
     /// Get the tiered coverage for an LP based on their total premiums paid.
@@ -1154,6 +1237,35 @@ impl InsurancePool {
             }
             None => panic_with_error!(env, InsuranceError::NotInitialized),
         }
+    }
+
+    fn lookup_discount_pct(env: &Env, source: &Address, lp: &Address) -> Option<u32> {
+        match LpReputationSourceClient::new(env, source).try_lp_score(lp) {
+            Ok(Ok(score)) => Some(reputation_source::discount_pct_for_score(score)),
+            _ => None,
+        }
+    }
+
+    /// Discount for premium pricing. Fails closed: no source or a failed
+    /// lookup means no discount, and a failure emits `rep_fail`.
+    fn reputation_discount_pct_or_zero(env: &Env, lp: &Address) -> u32 {
+        let Some(source) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::LpReputationSource)
+        else {
+            return 0;
+        };
+        Self::lookup_discount_pct(env, &source, lp).unwrap_or_else(|| {
+            env.events().publish(
+                (symbol_short!("rep_fail"), lp.clone()),
+                ReputationLookupFailedEvent {
+                    lp: lp.clone(),
+                    source,
+                },
+            );
+            0
+        })
     }
 
     fn get_token_client(env: &Env) -> Result<token::Client, InsuranceError> {
