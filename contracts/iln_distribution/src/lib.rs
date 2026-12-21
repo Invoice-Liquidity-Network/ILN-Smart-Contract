@@ -1,8 +1,8 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, symbol_short, token::StellarAssetClient,
-    Address, BytesN, ContractExecutable, Env, Symbol,
+    contract, contractevent, contractimpl, contracttype, token::StellarAssetClient, Address,
+    BytesN, ContractExecutable, Env, Symbol,
 };
 
 const HALF_TOKEN: i128 = 5_000_000;
@@ -144,12 +144,30 @@ pub struct ContractInitialized {
     pub gov_token: Address,
 }
 
+/// Issue #1448: on-chain event for [`ContractInitialized`]. Topics `("init")`, data
+/// the `ContractInitialized` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["init"], data_format = "single-value")]
+pub struct ContractInitializedEvent {
+    pub data: ContractInitialized,
+}
+
 /// Emitted when an LP's funded volume accrual increases (Issue #538).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LpVolumeAccrued {
     pub lp: Address,
     pub amount_usdc_equivalent: i128,
+}
+
+/// Issue #1448: on-chain event for [`LpVolumeAccrued`]. Topics `("lp_accr", lp)`, data
+/// the `LpVolumeAccrued` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["lp_accr"], data_format = "single-value")]
+pub struct LpVolumeAccruedEvent {
+    #[topic]
+    pub lp: Address,
+    pub data: LpVolumeAccrued,
 }
 
 /// Emitted when a settlement is recorded for a freelancer/payer (Issue #538).
@@ -161,12 +179,34 @@ pub struct SettlementAccrued {
     pub settled_on_time: bool,
 }
 
+/// Issue #1448: on-chain event for [`SettlementAccrued`]. Topics `("settled", freelancer, payer)`, data
+/// the `SettlementAccrued` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["settled"], data_format = "single-value")]
+pub struct SettlementAccruedEvent {
+    #[topic]
+    pub freelancer: Address,
+    #[topic]
+    pub payer: Address,
+    pub data: SettlementAccrued,
+}
+
 /// Emitted when a participant claims accrued governance tokens (Issue #538).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct TokensClaimed {
     pub claimer: Address,
     pub amount: i128,
+}
+
+/// Issue #1448: on-chain event for [`TokensClaimed`]. Topics `("claimed", claimer)`, data
+/// the `TokensClaimed` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["claimed"], data_format = "single-value")]
+pub struct TokensClaimedEvent {
+    #[topic]
+    pub claimer: Address,
+    pub data: TokensClaimed,
 }
 
 /// Emitted when a reward rate is updated via governance.
@@ -176,6 +216,14 @@ pub struct RewardRateUpdated {
     pub rate_type: Symbol,
     pub old_rate: i128,
     pub new_rate: i128,
+}
+
+/// Issue #1448: on-chain event for [`RewardRateUpdated`]. Topics `("rw_upd")`, data
+/// the `RewardRateUpdated` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["rw_upd"], data_format = "single-value")]
+pub struct RewardRateUpdatedEvent {
+    pub data: RewardRateUpdated,
 }
 
 /// Issue #1444: the contract's WASM was replaced. The new code takes effect
@@ -345,13 +393,14 @@ impl IlnDistribution {
         let units_after = Self::reward_units(&env, RewardRole::Lp, &lp);
         Self::price_units(&env, RewardRole::Lp, &lp, units_before, units_after);
 
-        env.events().publish(
-            (symbol_short!("lp_accr"), lp.clone()),
-            LpVolumeAccrued {
+        LpVolumeAccruedEvent {
+            lp: lp.clone(),
+            data: LpVolumeAccrued {
                 lp,
                 amount_usdc_equivalent,
             },
-        );
+        }
+        .publish(&env);
     }
 
     /// Record a settlement for freelancer and payer reward accrual.
@@ -403,14 +452,16 @@ impl IlnDistribution {
             );
         }
 
-        env.events().publish(
-            (symbol_short!("settled"), freelancer.clone(), payer.clone()),
-            SettlementAccrued {
+        SettlementAccruedEvent {
+            freelancer: freelancer.clone(),
+            payer: payer.clone(),
+            data: SettlementAccrued {
                 freelancer,
                 payer,
                 settled_on_time,
             },
-        );
+        }
+        .publish(&env);
     }
 
     /// Claim accrued governance tokens for the caller.
@@ -444,13 +495,14 @@ impl IlnDistribution {
             &balance.total_claimed.saturating_add(claimable),
         );
 
-        env.events().publish(
-            (symbol_short!("claimed"), claimer.clone()),
-            TokensClaimed {
+        TokensClaimedEvent {
+            claimer: claimer.clone(),
+            data: TokensClaimed {
                 claimer,
                 amount: claimable,
             },
-        );
+        }
+        .publish(&env);
 
         claimable
     }
@@ -745,14 +797,14 @@ impl IlnDistribution {
             .instance()
             .set(&Self::rate_key(role), &new_rate);
         Self::push_checkpoint(env, role, new_rate);
-        env.events().publish(
-            (symbol_short!("rw_upd"),),
-            RewardRateUpdated {
+        RewardRateUpdatedEvent {
+            data: RewardRateUpdated {
                 rate_type: Symbol::new(env, rate_type),
                 old_rate,
                 new_rate,
             },
-        );
+        }
+        .publish(env);
     }
 
     /// Set LP reward rate (requires governance contract authorization).
@@ -839,13 +891,13 @@ impl IlnDistribution {
             Self::ensure_genesis_checkpoint(env, role);
         }
 
-        env.events().publish(
-            (symbol_short!("init"),),
-            ContractInitialized {
+        ContractInitializedEvent {
+            data: ContractInitialized {
                 iln_contract,
                 gov_token,
             },
-        );
+        }
+        .publish(env);
     }
 }
 
@@ -1333,7 +1385,6 @@ mod test {
 
         let iln_id = env.register_contract(None, MockIln);
         let dist_id = Address::generate(&env);
-        let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         env.register_at(
@@ -1360,7 +1411,6 @@ mod test {
 
         let iln_id = env.register_contract(None, MockIln);
         let dist_id = Address::generate(&env);
-        let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         env.register_at(

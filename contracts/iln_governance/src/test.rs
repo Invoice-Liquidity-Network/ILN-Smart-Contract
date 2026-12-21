@@ -2516,7 +2516,6 @@ fn test_set_quadratic_voting_enabled_requires_iln_auth() {
             10_000_i128,
         ),
     );
-    let contract = GovContractClient::new(&env, &contract_id);
 
     // No auths mocked on this second client — require_auth on the ILN
     // contract address must reject an arbitrary caller.

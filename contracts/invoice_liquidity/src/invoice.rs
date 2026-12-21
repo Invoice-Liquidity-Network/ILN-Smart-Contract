@@ -640,12 +640,9 @@ pub fn set_reputation(env: &Env, profile: &ReputationProfile) {
         || old_profile.invoices_paid != profile.invoices_paid
         || old_profile.invoices_defaulted != profile.invoices_defaulted
     {
-        env.events().publish(
-            (
-                Symbol::new(env, "reputation_updated"),
-                profile.address.clone(),
-            ),
-            crate::events::ReputationUpdated {
+        crate::events::ReputationUpdatedEvent {
+            address: profile.address.clone(),
+            data: crate::events::ReputationUpdated {
                 address: profile.address.clone(),
                 old_score,
                 new_score,
@@ -653,7 +650,8 @@ pub fn set_reputation(env: &Env, profile: &ReputationProfile) {
                 invoices_paid: profile.invoices_paid,
                 invoices_defaulted: profile.invoices_defaulted,
             },
-        );
+        }
+        .publish(env);
     }
 }
 

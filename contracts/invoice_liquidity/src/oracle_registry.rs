@@ -25,8 +25,22 @@ use soroban_sdk::{contracttype, vec, Address, Env, IntoVal, Symbol};
 use crate::access::require_admin;
 use crate::errors::ContractError;
 use crate::events::{
-    OracleCircuitReset, OracleCircuitTripped, OracleHealthRecorded, OracleRegistered,
-    OracleUnregistered, PriceOutlierRejected, PriceSourceAdded, PriceSourceRemoved,
+    OracleCircuitReset,
+    OracleCircuitResetEvent,
+    OracleCircuitTripped,
+    OracleCircuitTrippedEvent,
+    OracleHealthRecorded,
+    OracleHealthRecordedEvent,
+    OracleRegistered,
+    OracleRegisteredEvent,
+    OracleUnregistered,
+    OracleUnregisteredEvent,
+    PriceOutlierRejected,
+    PriceOutlierRejectedEvent,
+    PriceSourceAdded,
+    PriceSourceAddedEvent,
+    PriceSourceRemoved,
+    PriceSourceRemovedEvent,
 };
 use crate::oracle_interface::{OracleClient, ORACLE_INTERFACE_VERSION};
 use crate::storage::DataKey;
@@ -93,17 +107,15 @@ pub fn register_oracle(
         .instance()
         .set(&DataKey::OracleRegistry(feed_type), &oracle);
     crate::storage::set_oracle_interface_version(env, feed_type, version);
-    env.events().publish(
-        (
-            soroban_sdk::Symbol::new(env, "oracle_registered"),
-            feed_type,
-        ),
-        OracleRegistered {
+    OracleRegisteredEvent {
+        feed_type: feed_type,
+        data: OracleRegistered {
             feed_type,
             token: None,
             oracle,
         },
-    );
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -116,13 +128,14 @@ pub fn remove_oracle(env: &Env, feed_type: OracleFeedType) -> Result<(), Contrac
     env.storage()
         .instance()
         .remove(&DataKey::OracleRegistry(feed_type));
-    env.events().publish(
-        (soroban_sdk::Symbol::new(env, "oracle_removed"), feed_type),
-        OracleUnregistered {
+    OracleUnregisteredEvent {
+        feed_type: feed_type,
+        data: OracleUnregistered {
             feed_type,
             token: None,
         },
-    );
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -145,17 +158,15 @@ pub fn register_token_oracle(
         .persistent()
         .set(&DataKey::TokenOracle(feed_type, token.clone()), &oracle);
     crate::storage::set_oracle_interface_version(env, feed_type, version);
-    env.events().publish(
-        (
-            soroban_sdk::Symbol::new(env, "oracle_registered"),
-            feed_type,
-        ),
-        OracleRegistered {
+    OracleRegisteredEvent {
+        feed_type: feed_type,
+        data: OracleRegistered {
             feed_type,
             token: Some(token),
             oracle,
         },
-    );
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -172,13 +183,14 @@ pub fn remove_token_oracle(
     env.storage()
         .persistent()
         .remove(&DataKey::TokenOracle(feed_type, token.clone()));
-    env.events().publish(
-        (soroban_sdk::Symbol::new(env, "oracle_removed"), feed_type),
-        OracleUnregistered {
+    OracleUnregisteredEvent {
+        feed_type: feed_type,
+        data: OracleUnregistered {
             feed_type,
             token: Some(token),
         },
-    );
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -264,19 +276,17 @@ pub fn record_oracle_health(
     };
     env.storage().persistent().set(&key, &status);
 
-    env.events().publish(
-        (
-            soroban_sdk::Symbol::new(env, "oracle_health_recorded"),
-            feed_type,
-        ),
-        OracleHealthRecorded {
+    OracleHealthRecordedEvent {
+        feed_type: feed_type,
+        data: OracleHealthRecorded {
             feed_type,
             token: token.clone(),
             is_stale,
             last_data_age_ledgers: age,
             consecutive_stale_count,
         },
-    );
+    }
+    .publish(env);
 
     // Circuit breaker: trip the first time the streak crosses the
     // threshold. Guarded on the *currently persisted* flag (read fresh here,
@@ -292,17 +302,15 @@ pub fn record_oracle_health(
     if is_stale && consecutive_stale_count >= MAX_CONSECUTIVE_STALE_QUERIES && !already_tripped {
         let circuit_key = DataKey::OracleCircuitTripped(feed_type, token.clone());
         env.storage().persistent().set(&circuit_key, &true);
-        env.events().publish(
-            (
-                soroban_sdk::Symbol::new(env, "oracle_circuit_tripped"),
-                feed_type,
-            ),
-            OracleCircuitTripped {
+        OracleCircuitTrippedEvent {
+            feed_type: feed_type,
+            data: OracleCircuitTripped {
                 feed_type,
                 token: token.clone(),
                 consecutive_stale_count,
             },
-        );
+        }
+        .publish(env);
     }
 }
 
@@ -333,13 +341,11 @@ pub fn reset_oracle_circuit(
     env.storage()
         .persistent()
         .remove(&DataKey::OracleCircuitTripped(feed_type, token.clone()));
-    env.events().publish(
-        (
-            soroban_sdk::Symbol::new(env, "oracle_circuit_reset"),
-            feed_type,
-        ),
-        OracleCircuitReset { feed_type, token },
-    );
+    OracleCircuitResetEvent {
+        feed_type: feed_type,
+        data: OracleCircuitReset { feed_type, token },
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -563,13 +569,11 @@ pub fn add_price_source(
         sources.push_back(oracle.clone());
         env.storage().instance().set(&key, &sources);
     }
-    env.events().publish(
-        (
-            soroban_sdk::Symbol::new(env, "price_source_added"),
-            feed_type,
-        ),
-        PriceSourceAdded { feed_type, oracle },
-    );
+    PriceSourceAddedEvent {
+        feed_type: feed_type,
+        data: PriceSourceAdded { feed_type, oracle },
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -596,13 +600,11 @@ pub fn remove_price_source(
         }
     }
     env.storage().instance().set(&key, &remaining);
-    env.events().publish(
-        (
-            soroban_sdk::Symbol::new(env, "price_source_removed"),
-            feed_type,
-        ),
-        PriceSourceRemoved { feed_type, oracle },
-    );
+    PriceSourceRemovedEvent {
+        feed_type: feed_type,
+        data: PriceSourceRemoved { feed_type, oracle },
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -759,12 +761,9 @@ pub fn get_verified_price(
         let oracle = priced_sources.get(i).unwrap();
         let dev = deviation_bps(price, overall_median);
         if dev > max_deviation {
-            env.events().publish(
-                (
-                    soroban_sdk::Symbol::new(&env, "price_outlier_rejected"),
-                    feed_type,
-                ),
-                PriceOutlierRejected {
+            PriceOutlierRejectedEvent {
+                feed_type: feed_type,
+                data: PriceOutlierRejected {
                     feed_type,
                     token: token.clone(),
                     oracle,
@@ -772,7 +771,8 @@ pub fn get_verified_price(
                     median_price: overall_median,
                     deviation_bps: dev,
                 },
-            );
+            }
+            .publish(&env);
         } else {
             survivors.push_back(price);
         }

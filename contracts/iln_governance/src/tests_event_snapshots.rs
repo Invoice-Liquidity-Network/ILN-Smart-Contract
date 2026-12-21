@@ -8,7 +8,7 @@ mod event_snapshot;
 use super::*;
 use crate::test::setup;
 use event_snapshot::EventRecorder;
-use soroban_sdk::testutils::{Address as _, Ledger};
+use soroban_sdk::testutils::Ledger;
 
 fn advance_seq(env: &Env, delta: u32) {
     env.ledger().set_sequence_number(env.ledger().sequence() + delta);

@@ -306,7 +306,6 @@ fn test_set_insurance_pool_accepts_compatible_interface_version() {
             Address::generate(&t.env),
         ),
     );
-    let pool = InsurancePoolClient::new(&t.env, &pool_id);
     advance_past_rate_limit_cooldown(&t.env);
     let result = t.contract.try_set_insurance_pool(&pool_id);
     assert!(result.is_ok());

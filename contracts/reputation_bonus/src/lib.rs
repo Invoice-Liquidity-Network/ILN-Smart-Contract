@@ -7,9 +7,11 @@ pub mod invoice;
 pub mod rate_logic;
 pub mod reputation;
 
+#[cfg(feature = "legacy-init")]
+use crate::config::has_admin;
 use crate::config::{
-    get_admin, get_config, get_storage_version, has_admin, set_admin, set_config,
-    set_storage_version, update_config, Config, CURRENT_STORAGE_VERSION,
+    get_admin, get_config, get_storage_version, set_admin, set_config, set_storage_version,
+    update_config, Config, CURRENT_STORAGE_VERSION,
 };
 use crate::errors::ContractError;
 use crate::events::{emit_config_set, emit_initialized, ContractUpgraded, StorageMigrated};

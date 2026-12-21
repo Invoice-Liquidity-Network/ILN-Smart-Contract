@@ -47,14 +47,72 @@ use soroban_sdk::{
 
 use crate::storage::get_admin;
 use events::{
-    AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
-    ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
-    DistributionContractUpdated, FundQueueResolutionAttempted, FundQueueResolved, FundRequested,
-    InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
-    InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
-    InvoiceTransferred, InvoiceUpdated, LPPositionTransferred, ParameterUpdated,
-    PriceOracleUpdated, SignerRotationCancelled, SignerRotationFinalized,
-    SignerRotationScheduled, TokenAdded, TokenRemoved,
+    AdminChanged,
+    AdminChangedEvent,
+    AppealResolved,
+    AppealResolvedEvent,
+    ContractInitialized,
+    ContractInitializedEvent,
+    ContractPaused,
+    ContractPausedEvent,
+    ContractUnpaused,
+    ContractUnpausedEvent,
+    ContractUpgraded,
+    ContractUpgradedEvent,
+    DefaultAppealed,
+    DefaultAppealedEvent,
+    DisputeResolved,
+    DisputeResolvedEvent,
+    DisputeUpheldPayerRefund,
+    DisputeUpheldPayerRefundEvent,
+    DistributionContractUpdated,
+    DistributionContractUpdatedEvent,
+    FundQueueResolutionAttempted,
+    FundQueueResolved,
+    FundQueueResolvedEvent,
+    FundRequested,
+    FundRequestedEvent,
+    InsuranceClaimAttempted,
+    InsuranceClaimAttemptedEvent,
+    InvoiceCancelled,
+    InvoiceCancelledEvent,
+    InvoiceDefaulted,
+    InvoiceDefaultedEvent,
+    InvoiceDisputed,
+    InvoiceDisputedEvent,
+    InvoiceExpired,
+    InvoiceExpiredEvent,
+    InvoiceFunded,
+    InvoiceFundedEvent,
+    InvoicePaid,
+    InvoicePaidEvent,
+    InvoicePartiallyPaid,
+    InvoicePartiallyPaidEvent,
+    InvoiceSubmitted,
+    InvoiceSubmittedEvent,
+    InvoiceTokenChanged,
+    InvoiceTokenChangedEvent,
+    InvoiceTransferred,
+    InvoiceTransferredEvent,
+    InvoiceUpdated,
+    InvoiceUpdatedEvent,
+    LPPositionTransferred,
+    LPPositionTransferredEvent,
+    ParameterUpdated,
+    ParameterUpdatedEvent,
+    PriceOracleUpdated,
+    PriceOracleUpdatedEvent,
+    QueueResolutionAttemptedEvent,
+    SignerRotationCancelled,
+    SignerRotationCancelledEvent,
+    SignerRotationFinalized,
+    SignerRotationFinalizedEvent,
+    SignerRotationScheduled,
+    SignerRotationScheduledEvent,
+    TokenAdded,
+    TokenAddedEvent,
+    TokenRemoved,
+    TokenRemovedEvent,
 };
 use invoice::{
     add_invoice_to_lp, add_invoice_to_submitter, add_volume, get_appeal, get_contract_stats,
@@ -150,14 +208,14 @@ impl InvoiceLiquidityContract {
         record_admin_action(&env, "set_admin");
         let old_admin: Address = env.storage().instance().get(&StorageKey::Admin).unwrap();
         env.storage().instance().set(&StorageKey::Admin, &new_admin);
-        env.events().publish(
-            (Symbol::new(&env, "admin_changed"),),
-            AdminChanged {
+        AdminChangedEvent {
+            data: AdminChanged {
                 old_admin,
                 new_admin,
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -175,19 +233,17 @@ impl InvoiceLiquidityContract {
         env.storage().instance().set(&StorageKey::FeeRate, &rate);
         let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
         let pn = Symbol::new(&env, "protocol_fee_rate_bps");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn.clone(),
-                updated_by.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: updated_by.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value: old_rate as i128,
                 new_value: rate as i128,
                 updated_by,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -207,19 +263,17 @@ impl InvoiceLiquidityContract {
             .set(&StorageKey::MaxDiscountRate, &rate);
         let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
         let pn = Symbol::new(&env, "max_discount_rate_bps");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn.clone(),
-                updated_by.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: updated_by.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value: old_rate as i128,
                 new_value: rate as i128,
                 updated_by,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -244,34 +298,30 @@ impl InvoiceLiquidityContract {
         crate::storage::set_config(&env, &config);
 
         let pn_rate = Symbol::new(&env, "decay_rate_bps");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn_rate.clone(),
-                admin.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn_rate.clone(),
+            updated_by: admin.clone(),
+            data: ParameterUpdated {
                 param_name: pn_rate,
                 old_value: old_rate as i128,
                 new_value: rate_bps as i128,
                 updated_by: admin.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         let pn_period = Symbol::new(&env, "decay_period_ledgers");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn_period.clone(),
-                admin.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn_period.clone(),
+            updated_by: admin.clone(),
+            data: ParameterUpdated {
                 param_name: pn_period,
                 old_value: old_period as i128,
                 new_value: period_ledgers as i128,
                 updated_by: admin,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -298,17 +348,15 @@ impl InvoiceLiquidityContract {
             .set(&StorageKey::DistributionContract, &distribution_contract);
 
         let updated_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
-        env.events().publish(
-            (
-                Symbol::new(&env, "distribution_contract_updated"),
-                updated_by.clone(),
-            ),
-            DistributionContractUpdated {
+        DistributionContractUpdatedEvent {
+            updated_by: updated_by.clone(),
+            data: DistributionContractUpdated {
                 old_distribution_contract,
                 new_distribution_contract: distribution_contract,
                 updated_by,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -322,14 +370,15 @@ impl InvoiceLiquidityContract {
         crate::config::set_price_oracle(&env, &admin, oracle.clone())
             .map_err(|_| ContractError::Unauthorized)?;
 
-        env.events().publish(
-            (Symbol::new(&env, "price_oracle_updated"), admin.clone()),
-            PriceOracleUpdated {
+        PriceOracleUpdatedEvent {
+            updated_by: admin.clone(),
+            data: PriceOracleUpdated {
                 old_oracle,
                 new_oracle: oracle,
                 updated_by: admin,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -355,19 +404,17 @@ impl InvoiceLiquidityContract {
             .map_err(|_| ContractError::Unauthorized)?;
 
         let pn = Symbol::new(&env, "max_oracle_age_ledgers");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn.clone(),
-                admin.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: admin.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value: old_max_age as i128,
                 new_value: max_age_ledgers as i128,
                 updated_by: admin,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -681,10 +728,11 @@ impl InvoiceLiquidityContract {
                 .set(&crate::storage::DataKey::TokenList, &list);
         }
 
-        env.events().publish(
-            (Symbol::new(&env, "token_added"), token.clone()),
-            TokenAdded { token, decimals },
-        );
+        TokenAddedEvent {
+            token: token.clone(),
+            data: TokenAdded { token, decimals },
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -714,10 +762,11 @@ impl InvoiceLiquidityContract {
             .persistent()
             .set(&crate::storage::DataKey::TokenList, &pruned);
 
-        env.events().publish(
-            (Symbol::new(&env, "token_removed"), token.clone()),
-            TokenRemoved { token },
-        );
+        TokenRemovedEvent {
+            token: token.clone(),
+            data: TokenRemoved { token },
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -744,12 +793,12 @@ impl InvoiceLiquidityContract {
         record_admin_action(&env, "pause");
 
         set_paused(&env, true);
-        env.events().publish(
-            (Symbol::new(&env, "paused"),),
-            ContractPaused {
+        ContractPausedEvent {
+            data: ContractPaused {
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -759,12 +808,12 @@ impl InvoiceLiquidityContract {
         record_admin_action(&env, "unpause");
 
         set_paused(&env, false);
-        env.events().publish(
-            (Symbol::new(&env, "unpaused"),),
-            ContractUnpaused {
+        ContractUnpausedEvent {
+            data: ContractUnpaused {
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -885,13 +934,13 @@ impl InvoiceLiquidityContract {
     /// Access: configured multisig signer only
     pub fn finalize_signer_rotation(env: Env, caller: Address) -> Result<(), ContractError> {
         let rotation = multisig::finalize_rotation(&env, &caller)?;
-        env.events().publish(
-            (Symbol::new(&env, "signer_rotation_finalized"),),
-            SignerRotationFinalized {
+        SignerRotationFinalizedEvent {
+            data: SignerRotationFinalized {
                 old_signer: rotation.old_signer,
                 new_signer: rotation.new_signer,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -901,13 +950,13 @@ impl InvoiceLiquidityContract {
     /// Access: configured multisig signer only
     pub fn cancel_signer_rotation(env: Env, caller: Address) -> Result<(), ContractError> {
         let rotation = multisig::cancel_rotation(&env, &caller)?;
-        env.events().publish(
-            (Symbol::new(&env, "signer_rotation_cancelled"),),
-            SignerRotationCancelled {
+        SignerRotationCancelledEvent {
+            data: SignerRotationCancelled {
                 old_signer: rotation.old_signer,
                 new_signer: rotation.new_signer,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -925,21 +974,21 @@ impl InvoiceLiquidityContract {
         match action {
             multisig::AdminAction::Pause => {
                 set_paused(&env, true);
-                env.events().publish(
-                    (Symbol::new(&env, "paused"),),
-                    ContractPaused {
+                ContractPausedEvent {
+                    data: ContractPaused {
                         timestamp: env.ledger().timestamp(),
                     },
-                );
+                }
+                .publish(&env);
             }
             multisig::AdminAction::Unpause => {
                 set_paused(&env, false);
-                env.events().publish(
-                    (Symbol::new(&env, "unpaused"),),
-                    ContractUnpaused {
+                ContractUnpausedEvent {
+                    data: ContractUnpaused {
                         timestamp: env.ledger().timestamp(),
                     },
-                );
+                }
+                .publish(&env);
             }
             multisig::AdminAction::RemoveToken(token) => {
                 env.storage()
@@ -957,24 +1006,27 @@ impl InvoiceLiquidityContract {
                     }
                 }
                 env.storage().persistent().set(&DataKey::TokenList, &pruned);
-                env.events().publish(
-                    (Symbol::new(&env, "token_removed"), token.clone()),
-                    TokenRemoved { token },
-                );
+                TokenRemovedEvent {
+                    token: token.clone(),
+                    data: TokenRemoved { token },
+                }
+                .publish(&env);
             }
             multisig::AdminAction::SetFeeRate(rate) => {
                 let old_rate: u32 = env.storage().instance().get(&StorageKey::FeeRate).unwrap_or(0);
                 env.storage().instance().set(&StorageKey::FeeRate, &rate);
                 let pn = Symbol::new(&env, "protocol_fee_rate_bps");
-                env.events().publish(
-                    (Symbol::new(&env, "parameter_updated"), pn.clone(), caller.clone()),
-                    ParameterUpdated {
+                ParameterUpdatedEvent {
+                    param_name: pn.clone(),
+                    updated_by: caller.clone(),
+                    data: ParameterUpdated {
                         param_name: pn,
                         old_value: old_rate as i128,
                         new_value: rate as i128,
                         updated_by: caller.clone(),
                     },
-                );
+                }
+                .publish(&env);
             }
             multisig::AdminAction::SetMaxDiscount(rate) => {
                 let old_rate: u32 = env
@@ -984,15 +1036,17 @@ impl InvoiceLiquidityContract {
                     .unwrap_or(0);
                 env.storage().instance().set(&StorageKey::MaxDiscountRate, &rate);
                 let pn = Symbol::new(&env, "max_discount_rate_bps");
-                env.events().publish(
-                    (Symbol::new(&env, "parameter_updated"), pn.clone(), caller.clone()),
-                    ParameterUpdated {
+                ParameterUpdatedEvent {
+                    param_name: pn.clone(),
+                    updated_by: caller.clone(),
+                    data: ParameterUpdated {
                         param_name: pn,
                         old_value: old_rate as i128,
                         new_value: rate as i128,
                         updated_by: caller.clone(),
                     },
-                );
+                }
+                .publish(&env);
             }
             multisig::AdminAction::UpdateMultisig(new_signers, new_threshold) => {
                 if !multisig::is_valid_config(&new_signers, new_threshold) {
@@ -1007,14 +1061,14 @@ impl InvoiceLiquidityContract {
             multisig::AdminAction::RotateSigner(old_signer, new_signer) => {
                 let rotation =
                     multisig::schedule_rotation(&env, old_signer.clone(), new_signer.clone())?;
-                env.events().publish(
-                    (Symbol::new(&env, "signer_rotation_scheduled"),),
-                    SignerRotationScheduled {
+                SignerRotationScheduledEvent {
+                    data: SignerRotationScheduled {
                         old_signer,
                         new_signer,
                         effective_at: rotation.effective_at,
                     },
-                );
+                }
+                .publish(&env);
             }
         }
         Ok(())
@@ -1050,14 +1104,15 @@ impl InvoiceLiquidityContract {
             new_wasm_hash.clone(),
         ));
 
-        env.events().publish(
-            (Symbol::new(&env, "upgraded"), admin.clone()),
-            ContractUpgraded {
+        ContractUpgradedEvent {
+            admin: admin.clone(),
+            data: ContractUpgraded {
                 admin,
                 new_wasm_hash,
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1114,14 +1169,12 @@ impl InvoiceLiquidityContract {
             &crate::constants::CURRENT_STORAGE_VERSION,
         );
 
-        env.events().publish(
-            (Symbol::new(&env, "migrated"),),
-            (
-                current,
-                crate::constants::CURRENT_STORAGE_VERSION,
-                env.ledger().timestamp(),
-            ),
-        );
+        crate::events::StorageMigrated {
+            from_version: current,
+            to_version: crate::constants::CURRENT_STORAGE_VERSION,
+            timestamp: env.ledger().timestamp(),
+        }
+        .publish(&env);
 
         Ok(crate::constants::CURRENT_STORAGE_VERSION)
     }
@@ -1143,10 +1196,11 @@ impl InvoiceLiquidityContract {
 
         env.storage().instance().set(&StorageKey::FeeTiers, &tiers);
 
-        env.events().publish(
-            (Symbol::new(&env, "fee_tiers_updated"), admin.clone()),
-            tiers.len(),
-        );
+        crate::events::FeeTiersUpdated {
+            admin: admin.clone(),
+            tier_count: tiers.len(),
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1385,14 +1439,11 @@ impl InvoiceLiquidityContract {
         // Increment detailed reputation invoices_submitted count
         increment_invoices_submitted(&env, &freelancer);
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "submitted"),
-                invoice.id,
-                invoice.freelancer.clone(),
-                invoice.payer.clone(),
-            ),
-            InvoiceSubmitted {
+        InvoiceSubmittedEvent {
+            invoice_id: invoice.id,
+            freelancer: invoice.freelancer.clone(),
+            payer: invoice.payer.clone(),
+            data: InvoiceSubmitted {
                 invoice_id: invoice.id,
                 freelancer: invoice.freelancer.clone(),
                 payer: invoice.payer.clone(),
@@ -1404,7 +1455,8 @@ impl InvoiceLiquidityContract {
                 status: invoice.status.clone(),
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
 
         // Track referral count if provided
         if let ReferralCode::Present(code) = &referral_code {
@@ -1472,14 +1524,11 @@ impl InvoiceLiquidityContract {
 
         save_invoice(&env, &invoice);
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "updated"),
-                invoice.id,
-                invoice.freelancer.clone(),
-                invoice.payer.clone(),
-            ),
-            InvoiceUpdated {
+        InvoiceUpdatedEvent {
+            invoice_id: invoice.id,
+            freelancer: invoice.freelancer.clone(),
+            payer: invoice.payer.clone(),
+            data: InvoiceUpdated {
                 invoice_id: invoice.id,
                 freelancer: invoice.freelancer.clone(),
                 payer: invoice.payer.clone(),
@@ -1489,7 +1538,8 @@ impl InvoiceLiquidityContract {
                 discount_rate: invoice.discount_rate,
                 status: invoice.status.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1543,14 +1593,15 @@ impl InvoiceLiquidityContract {
 
         save_invoice(&env, &invoice);
 
-        env.events().publish(
-            (Symbol::new(&env, "token_changed"), invoice_id),
-            InvoiceTokenChanged {
+        InvoiceTokenChangedEvent {
+            invoice_id: invoice_id,
+            data: InvoiceTokenChanged {
                 invoice_id,
                 old_token,
                 new_token,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1629,14 +1680,11 @@ impl InvoiceLiquidityContract {
             // does not unfairly penalise high-volume freelancers).
             increment_invoices_submitted(&env, &params.freelancer);
 
-            env.events().publish(
-                (
-                    Symbol::new(&env, "submitted"),
-                    invoice.id,
-                    invoice.freelancer.clone(),
-                    invoice.payer.clone(),
-                ),
-                InvoiceSubmitted {
+            InvoiceSubmittedEvent {
+                invoice_id: invoice.id,
+                freelancer: invoice.freelancer.clone(),
+                payer: invoice.payer.clone(),
+                data: InvoiceSubmitted {
                     invoice_id: invoice.id,
                     freelancer: invoice.freelancer.clone(),
                     payer: invoice.payer.clone(),
@@ -1648,7 +1696,8 @@ impl InvoiceLiquidityContract {
                     status: invoice.status.clone(),
                     timestamp: env.ledger().timestamp(),
                 },
-            );
+            }
+            .publish(&env);
 
             // Track referral count if provided
             if let ReferralCode::Present(code) = &params.referral_code {
@@ -1746,14 +1795,16 @@ impl InvoiceLiquidityContract {
         // delay before locking in the winner.
         try_set_fund_queue_opened_at(&env, invoice_id);
 
-        env.events().publish(
-            (Symbol::new(&env, "fund_requested"), invoice_id, lp.clone()),
-            FundRequested {
+        FundRequestedEvent {
+            invoice_id: invoice_id,
+            lp: lp.clone(),
+            data: FundRequested {
                 invoice_id,
                 lp,
                 score,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1789,15 +1840,16 @@ impl InvoiceLiquidityContract {
             if current < opened_at.saturating_add(QUEUE_DELAY_LEDGERS) {
                 // Emit an attempt event so off-chain monitors can detect MEV
                 // probing even on rejected calls.
-                env.events().publish(
-                    (Symbol::new(&env, "queue_resolve_attempt"), invoice_id),
-                    FundQueueResolutionAttempted {
+                QueueResolutionAttemptedEvent {
+                    invoice_id: invoice_id,
+                    data: FundQueueResolutionAttempted {
                         invoice_id,
                         caller_ledger: opened_at,
                         attempted_at_ledger: current,
                         success: false,
                     },
-                );
+                }
+                .publish(&env);
                 return Err(ContractError::QueueNotMature);
             }
         }
@@ -1836,28 +1888,27 @@ impl InvoiceLiquidityContract {
 
         // Emit resolution attempt event (successful).
         let current_ledger = env.ledger().sequence();
-        env.events().publish(
-            (Symbol::new(&env, "queue_resolve_attempt"), invoice_id),
-            FundQueueResolutionAttempted {
+        QueueResolutionAttemptedEvent {
+            invoice_id: invoice_id,
+            data: FundQueueResolutionAttempted {
                 invoice_id,
                 caller_ledger: get_fund_queue_opened_at(&env, invoice_id).unwrap_or(0),
                 attempted_at_ledger: current_ledger,
                 success: true,
             },
-        );
+        }
+        .publish(&env);
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "fund_queue_resolved"),
-                invoice_id,
-                best_lp.clone(),
-            ),
-            FundQueueResolved {
+        FundQueueResolvedEvent {
+            invoice_id: invoice_id,
+            approved_lp: best_lp.clone(),
+            data: FundQueueResolved {
                 invoice_id,
                 approved_lp: best_lp.clone(),
                 score: best_score,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(best_lp)
     }
@@ -1978,14 +2029,15 @@ impl InvoiceLiquidityContract {
         {
             invoice.status = InvoiceStatus::Expired;
             save_invoice(&env, &invoice);
-            env.events().publish(
-                (Symbol::new(&env, "expired"), invoice.id),
-                InvoiceExpired {
+            InvoiceExpiredEvent {
+                invoice_id: invoice.id,
+                data: InvoiceExpired {
                     invoice_id: invoice.id,
                     freelancer: invoice.freelancer.clone(),
                     status: invoice.status.clone(),
                 },
-            );
+            }
+            .publish(&env);
             return Err(ContractError::InvoiceExpired);
         }
 
@@ -2113,9 +2165,10 @@ impl InvoiceLiquidityContract {
 
         let effective_yield_bps = ((invoice.discount_rate as u64 * days_to_due) / 365) as u32;
 
-        env.events().publish(
-            (Symbol::new(&env, "funded"), invoice.id, funder.clone()),
-            InvoiceFunded {
+        InvoiceFundedEvent {
+            invoice_id: invoice.id,
+            lp: funder.clone(),
+            data: InvoiceFunded {
                 invoice_id: invoice.id,
                 funder: funder.clone(),
                 freelancer: invoice.freelancer.clone(),
@@ -2134,7 +2187,8 @@ impl InvoiceLiquidityContract {
                 effective_yield_bps,
                 timestamp: now,
             },
-        );
+        }
+        .publish(&env);
 
         unlock_reentrancy(&env);
         Ok(())
@@ -2183,15 +2237,16 @@ impl InvoiceLiquidityContract {
         remove_invoice_from_submitter(&env, &old_freelancer, invoice_id);
         add_invoice_to_submitter(&env, &new_freelancer, invoice_id);
 
-        env.events().publish(
-            (Symbol::new(&env, "transferred"), invoice_id),
-            InvoiceTransferred {
+        InvoiceTransferredEvent {
+            invoice_id: invoice_id,
+            data: InvoiceTransferred {
                 invoice_id,
                 old_freelancer,
                 new_freelancer,
                 status: invoice.status.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2250,15 +2305,16 @@ impl InvoiceLiquidityContract {
         remove_invoice_from_lp(&env, &current_lp, invoice_id);
         add_invoice_to_lp(&env, &new_lp, invoice_id);
 
-        env.events().publish(
-            (Symbol::new(&env, "lp_position_transferred"), invoice_id),
-            LPPositionTransferred {
+        LPPositionTransferredEvent {
+            invoice_id: invoice_id,
+            data: LPPositionTransferred {
                 invoice_id,
                 old_lp: current_lp,
                 new_lp,
                 status: invoice.status.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2316,14 +2372,15 @@ impl InvoiceLiquidityContract {
 
         save_invoice(&env, &invoice);
 
-        env.events().publish(
-            (Symbol::new(&env, "cancelled"), invoice_id),
-            InvoiceCancelled {
+        InvoiceCancelledEvent {
+            invoice_id: invoice_id,
+            data: InvoiceCancelled {
                 invoice_id,
                 freelancer: invoice.freelancer.clone(),
                 status: invoice.status.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         unlock_reentrancy(&env);
         Ok(())
@@ -2352,14 +2409,15 @@ impl InvoiceLiquidityContract {
             InvoiceStatus::Pending => {
                 invoice.status = InvoiceStatus::Expired;
                 save_invoice(&env, &invoice);
-                env.events().publish(
-                    (Symbol::new(&env, "expired"), invoice.id),
-                    InvoiceExpired {
+                InvoiceExpiredEvent {
+                    invoice_id: invoice.id,
+                    data: InvoiceExpired {
                         invoice_id: invoice.id,
                         freelancer: invoice.freelancer.clone(),
                         status: invoice.status.clone(),
                     },
-                );
+                }
+                .publish(&env);
                 Ok(())
             }
             InvoiceStatus::PartiallyFunded | InvoiceStatus::Funded => {
@@ -2445,20 +2503,18 @@ impl InvoiceLiquidityContract {
         if invoice.amount_paid < invoice.amount {
             save_invoice(&env, &invoice);
             crate::nft::sync_nft_state(&env, invoice_id)?;
-            env.events().publish(
-                (
-                    Symbol::new(&env, "partially_paid"),
-                    invoice.id,
-                    invoice.payer.clone(),
-                ),
-                InvoicePartiallyPaid {
+            InvoicePartiallyPaidEvent {
+                invoice_id: invoice.id,
+                payer: invoice.payer.clone(),
+                data: InvoicePartiallyPaid {
                     invoice_id: invoice.id,
                     payer: invoice.payer.clone(),
                     amount_paid_now: amount,
                     total_amount_paid: invoice.amount_paid,
                     remaining_amount: invoice.amount.saturating_sub(invoice.amount_paid),
                 },
-            );
+            }
+            .publish(&env);
             unlock_reentrancy(&env);
             return Ok(());
         }
@@ -2535,14 +2591,11 @@ impl InvoiceLiquidityContract {
         increment_invoices_paid(&env, &invoice.payer);
         increment_invoices_paid(&env, &invoice.freelancer);
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "paid"),
-                invoice.id,
-                invoice.payer.clone(),
-                primary_lp.clone(),
-            ),
-            InvoicePaid {
+        InvoicePaidEvent {
+            invoice_id: invoice.id,
+            payer: invoice.payer.clone(),
+            lp: primary_lp.clone(),
+            data: InvoicePaid {
                 invoice_id: invoice.id,
                 payer: invoice.payer.clone(),
                 lp: primary_lp,
@@ -2555,7 +2608,8 @@ impl InvoiceLiquidityContract {
                 paid_on_time,
                 status: invoice.status.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         unlock_reentrancy(&env);
         Ok(())
@@ -2689,19 +2743,17 @@ impl InvoiceLiquidityContract {
                     Ok(Ok(payout)) => (true, payout),
                     _ => (false, 0),
                 };
-                env.events().publish(
-                    (
-                        Symbol::new(&env, "insurance_claim_attempted"),
-                        invoice.id,
-                        funder.clone(),
-                    ),
-                    InsuranceClaimAttempted {
+                InsuranceClaimAttemptedEvent {
+                    invoice_id: invoice.id,
+                    lp: funder.clone(),
+                    data: InsuranceClaimAttempted {
                         invoice_id: invoice.id,
                         lp: funder.clone(),
                         compensated,
                         payout,
                     },
-                );
+                }
+                .publish(&env);
             }
         }
 
@@ -2720,9 +2772,10 @@ impl InvoiceLiquidityContract {
         // Increment detailed reputation invoices_defaulted count for the payer
         increment_invoices_defaulted(&env, &invoice.payer);
 
-        env.events().publish(
-            (Symbol::new(&env, "defaulted"), invoice.id, funder.clone()),
-            InvoiceDefaulted {
+        InvoiceDefaultedEvent {
+            invoice_id: invoice.id,
+            funder: funder.clone(),
+            data: InvoiceDefaulted {
                 invoice_id: invoice.id,
                 funder,
                 freelancer: invoice.freelancer.clone(),
@@ -2734,7 +2787,8 @@ impl InvoiceLiquidityContract {
                 discount_amount: total_refunded,
                 status: invoice.status.clone(),
             },
-        );
+        }
+        .publish(&env);
 
         unlock_reentrancy(&env);
         Ok(())
@@ -2813,19 +2867,17 @@ impl InvoiceLiquidityContract {
         save_invoice(&env, &invoice);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "default_appealed"),
-                invoice_id,
-                invoice.payer.clone(),
-            ),
-            DefaultAppealed {
+        DefaultAppealedEvent {
+            invoice_id: invoice_id,
+            payer: invoice.payer.clone(),
+            data: DefaultAppealed {
                 invoice_id,
                 payer: invoice.payer.clone(),
                 evidence_hash,
                 appealed_at: now,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2875,19 +2927,17 @@ impl InvoiceLiquidityContract {
         save_invoice(&env, &invoice);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "appeal_resolved"),
-                invoice_id,
-                invoice.payer.clone(),
-            ),
-            AppealResolved {
+        AppealResolvedEvent {
+            invoice_id: invoice_id,
+            payer: invoice.payer.clone(),
+            data: AppealResolved {
                 invoice_id,
                 payer: invoice.payer.clone(),
                 upheld,
                 resolved_at: now,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -2951,19 +3001,17 @@ impl InvoiceLiquidityContract {
         save_invoice(&env, &invoice);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "disputed"),
-                invoice_id,
-                invoice.payer.clone(),
-            ),
-            InvoiceDisputed {
+        InvoiceDisputedEvent {
+            invoice_id: invoice_id,
+            payer: invoice.payer.clone(),
+            data: InvoiceDisputed {
                 invoice_id,
                 payer: invoice.payer.clone(),
                 reason_hash,
                 disputed_at: now_ts,
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -3024,18 +3072,16 @@ impl InvoiceLiquidityContract {
                     let refund_amount = invoice.amount_paid;
                     token.transfer(&contract_address, &invoice.payer, &refund_amount);
 
-                    env.events().publish(
-                        (
-                            Symbol::new(&env, "dispute_upheld_payer_refund"),
-                            invoice_id,
-                            invoice.payer.clone(),
-                        ),
-                        DisputeUpheldPayerRefund {
+                    DisputeUpheldPayerRefundEvent {
+                        invoice_id: invoice_id,
+                        payer: invoice.payer.clone(),
+                        data: DisputeUpheldPayerRefund {
                             invoice_id,
                             payer: invoice.payer.clone(),
                             amount: refund_amount,
                         },
-                    );
+                    }
+                    .publish(&env);
                 }
             }
             2 => {
@@ -3055,19 +3101,17 @@ impl InvoiceLiquidityContract {
         save_invoice(&env, &invoice);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "dispute_resolved"),
-                invoice_id,
-                resolution_hash.clone(),
-            ),
-            DisputeResolved {
+        DisputeResolvedEvent {
+            invoice_id: invoice_id,
+            resolution_hash: resolution_hash.clone(),
+            data: DisputeResolved {
                 invoice_id,
                 resolution_hash,
                 resolution,
                 resolved_at: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
 
         unlock_reentrancy(&env);
         Ok(())
@@ -3112,19 +3156,17 @@ impl InvoiceLiquidityContract {
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         let empty_hash = BytesN::from_array(&env, &[0u8; 32]);
-        env.events().publish(
-            (
-                Symbol::new(&env, "dispute_resolved"),
-                invoice_id,
-                empty_hash.clone(),
-            ),
-            DisputeResolved {
+        DisputeResolvedEvent {
+            invoice_id: invoice_id,
+            resolution_hash: empty_hash.clone(),
+            data: DisputeResolved {
                 invoice_id,
                 resolution_hash: empty_hash,
                 resolution: 2, // Rejected
                 resolved_at: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -3224,19 +3266,17 @@ impl InvoiceLiquidityContract {
         let old_value = get_min_payer_reputation(&env);
         set_min_payer_reputation(&env, value);
         let pn = Symbol::new(&env, "min_payer_reputation");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn.clone(),
-                updated_by.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: updated_by.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value: old_value as i128,
                 new_value: value as i128,
                 updated_by,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -3260,19 +3300,17 @@ impl InvoiceLiquidityContract {
         let old_value = get_max_invoice_amount(&env);
         set_max_invoice_amount(&env, value);
         let pn = Symbol::new(&env, "max_invoice_amount");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn.clone(),
-                updated_by.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: updated_by.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value: value,
                 updated_by,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -3304,19 +3342,17 @@ impl InvoiceLiquidityContract {
         // on-chain, and callers needing it per-event should track via
         // `token_volume_cap(token)` reads rather than topic filtering.
         let pn = Symbol::new(&env, "token_volume_cap");
-        env.events().publish(
-            (
-                Symbol::new(&env, "parameter_updated"),
-                pn.clone(),
-                updated_by.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: updated_by.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value: value,
                 updated_by,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -3485,16 +3521,17 @@ impl InvoiceLiquidityContract {
             .persistent()
             .set(&crate::storage::DataKey::TokenList, &list);
 
-        env.events().publish(
-            (Symbol::new(env, "initialized"), admin.clone()),
-            ContractInitialized {
+        ContractInitializedEvent {
+            admin: admin.clone(),
+            data: ContractInitialized {
                 admin,
                 usdc_token: list.get(0).unwrap(),
                 xlm_token: list.get(1).unwrap(),
                 eurc_token: list.get(2).unwrap(),
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(env);
 
         Ok(())
     }

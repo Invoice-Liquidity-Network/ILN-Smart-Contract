@@ -32,8 +32,8 @@ pub use insurance_interface::{
 };
 
 use soroban_sdk::{
-    contract, contractevent, contracterror, contractimpl, contracttype, panic_with_error,
-    symbol_short, token, Address, BytesN, ContractExecutable, Env,
+    contract, contractevent, contracterror, contractimpl, contracttype, panic_with_error, token,
+    Address, BytesN, ContractExecutable, Env,
 };
 
 /// Minimum defaults on a single (lp, payer) pair before the collusion
@@ -218,6 +218,14 @@ pub struct SolvencyCircuitTripped {
     pub reserve: i128,
 }
 
+/// Issue #1448: on-chain event for [`SolvencyCircuitTripped`]. Topics `("solv_trip")`, data
+/// the `SolvencyCircuitTripped` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["solv_trip"], data_format = "single-value")]
+pub struct SolvencyCircuitTrippedEvent {
+    pub data: SolvencyCircuitTripped,
+}
+
 /// Payload of the `solvency_reset` event (Issue #826), emitted when a
 /// governance action resumes claim payouts after a circuit trip.
 #[contracttype]
@@ -227,6 +235,14 @@ pub struct SolvencyCircuitReset {
     pub ratio_bps: u32,
     /// Liquid reserve (pool `Balance`) observed at the reset.
     pub reserve: i128,
+}
+
+/// Issue #1448: on-chain event for [`SolvencyCircuitReset`]. Topics `("solv_rst")`, data
+/// the `SolvencyCircuitReset` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["solv_rst"], data_format = "single-value")]
+pub struct SolvencyCircuitResetEvent {
+    pub data: SolvencyCircuitReset,
 }
 
 /// On-chain evidence attached to a defaulted invoice's claim (Issue #828).
@@ -252,6 +268,18 @@ pub struct PairDefaultRecorded {
     pub pair_count: u32,
 }
 
+/// Issue #1448: on-chain event for [`PairDefaultRecorded`]. Topics `("pair_def", lp, payer)`, data
+/// the `PairDefaultRecorded` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["pair_def"], data_format = "single-value")]
+pub struct PairDefaultRecordedEvent {
+    #[topic]
+    pub lp: Address,
+    #[topic]
+    pub payer: Address,
+    pub data: PairDefaultRecorded,
+}
+
 /// Payload of the `backstop_topup` event (Issue #827).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -260,6 +288,136 @@ pub struct BackstopTopUp {
     pub amount: i128,
     /// New backstop balance after the top-up.
     pub backstop_balance: i128,
+}
+
+/// Issue #1448: on-chain event for [`BackstopTopUp`]. Topics `("back_top", from)`, data
+/// the `BackstopTopUp` value: byte-identical to the pre-`#[contractevent]`
+/// encoding (see `event_snapshots/`).
+#[contractevent(topics = ["back_top"], data_format = "single-value")]
+pub struct BackstopTopUpEvent {
+    #[topic]
+    pub from: Address,
+    pub data: BackstopTopUp,
+}
+
+// ── Issue #1448: scalar-payload events ─────────────────────────────────
+// Each mirrors a pre-#[contractevent] `publish` call byte for byte: the
+// prefix topic is the old symbol, `#[topic]` fields follow in the old
+// order, and the data format reproduces the old data value (a single
+// value, a tuple as `vec`, or `()` as an empty single-value, i.e. Void).
+
+/// Pool created. Topics `("init", admin)`, data `coverage`.
+#[contractevent(topics = ["init"], data_format = "single-value")]
+pub struct PoolInitialized {
+    #[topic]
+    pub admin: Address,
+    pub coverage: i128,
+}
+
+/// Timelocked coverage change proposed. Topics `("cov_prop")`, data
+/// `(new_coverage, eta)`.
+#[contractevent(topics = ["cov_prop"], data_format = "vec")]
+pub struct CoverageChangeProposed {
+    pub new_coverage: i128,
+    pub eta: u64,
+}
+
+/// Coverage change applied. Topics `("cov_exec")`, data `new_coverage`.
+#[contractevent(topics = ["cov_exec"], data_format = "single-value")]
+pub struct CoverageChangeExecuted {
+    pub new_coverage: i128,
+}
+
+/// Pending coverage change cancelled. Topics `("cov_cncl")`, no data.
+#[contractevent(topics = ["cov_cncl"], data_format = "single-value")]
+pub struct CoverageChangeCancelled {}
+
+/// Admin transfer proposed. Topics `("adm_prop", new_admin)`, data `eta`.
+#[contractevent(topics = ["adm_prop"], data_format = "single-value")]
+pub struct AdminTransferProposed {
+    #[topic]
+    pub new_admin: Address,
+    pub eta: u64,
+}
+
+/// Admin transfer applied. Topics `("adm_exec")`, data `new_admin`.
+#[contractevent(topics = ["adm_exec"], data_format = "single-value")]
+pub struct AdminTransferExecuted {
+    pub new_admin: Address,
+}
+
+/// Pending admin transfer cancelled. Topics `("adm_cncl")`, no data.
+#[contractevent(topics = ["adm_cncl"], data_format = "single-value")]
+pub struct AdminTransferCancelled {}
+
+/// Governance set coverage. Topics `("cov_gov")`, data
+/// `(old_coverage, new_coverage)`.
+#[contractevent(topics = ["cov_gov"], data_format = "vec")]
+pub struct CoverageSetByGovernance {
+    pub old_coverage: i128,
+    pub new_coverage: i128,
+}
+
+/// Governance set the premium rate. Topics `("prem_gov")`, data `rate`.
+#[contractevent(topics = ["prem_gov"], data_format = "single-value")]
+pub struct PremiumRateSetByGovernance {
+    pub rate: u32,
+}
+
+/// Balance cap set. Topics `("cap_set")`, data `cap`.
+#[contractevent(topics = ["cap_set"], data_format = "single-value")]
+pub struct BalanceCapSet {
+    pub cap: i128,
+}
+
+/// Minimum reserve ratio set. Topics `("resv_min")`, data `bps`.
+#[contractevent(topics = ["resv_min"], data_format = "single-value")]
+pub struct MinReserveRatioSet {
+    pub bps: u32,
+}
+
+/// Backstop funding share set. Topics `("back_bps")`, data `bps`.
+#[contractevent(topics = ["back_bps"], data_format = "single-value")]
+pub struct BackstopFundingBpsSet {
+    pub bps: u32,
+}
+
+/// Claim evidence recorded. Topics `("evidence", invoice_id)`, data the
+/// `ClaimEvidence` record.
+#[contractevent(topics = ["evidence"], data_format = "single-value")]
+pub struct ClaimEvidenceSubmitted {
+    #[topic]
+    pub invoice_id: u64,
+    pub evidence: ClaimEvidence,
+}
+
+/// Claim review window set. Topics `("rev_wnd")`, data `seconds`.
+#[contractevent(topics = ["rev_wnd"], data_format = "single-value")]
+pub struct ReviewWindowSet {
+    pub seconds: u64,
+}
+
+/// LP enrolled. Topics `("enrolled", lp)`, no data.
+#[contractevent(topics = ["enrolled"], data_format = "single-value")]
+pub struct LpEnrolled {
+    #[topic]
+    pub lp: Address,
+}
+
+/// Premium deposited. Topics `("premium", lp)`, data `amount`.
+#[contractevent(topics = ["premium"], data_format = "single-value")]
+pub struct PremiumDeposited {
+    #[topic]
+    pub lp: Address,
+    pub amount: i128,
+}
+
+/// Claim paid out. Topics `("claimed", invoice_id)`, data `payout`.
+#[contractevent(topics = ["claimed"], data_format = "single-value")]
+pub struct ClaimPaid {
+    #[topic]
+    pub invoice_id: u64,
+    pub payout: i128,
 }
 
 /// Issue #1444: the contract's WASM was replaced. The new code takes effect
@@ -619,8 +777,7 @@ impl InsurancePool {
         storage.set(&DataKey::PendingCoverage, &new_coverage);
         storage.set(&DataKey::CoverageEta, &eta);
 
-        env.events()
-            .publish((symbol_short!("cov_prop"),), (new_coverage, eta));
+        CoverageChangeProposed { new_coverage, eta }.publish(&env);
         Ok(eta)
     }
 
@@ -643,8 +800,7 @@ impl InsurancePool {
         storage.remove(&DataKey::PendingCoverage);
         storage.remove(&DataKey::CoverageEta);
 
-        env.events()
-            .publish((symbol_short!("cov_exec"),), new_coverage);
+        CoverageChangeExecuted { new_coverage }.publish(&env);
         Ok(())
     }
 
@@ -657,7 +813,7 @@ impl InsurancePool {
         }
         storage.remove(&DataKey::PendingCoverage);
         storage.remove(&DataKey::CoverageEta);
-        env.events().publish((symbol_short!("cov_cncl"),), ());
+        CoverageChangeCancelled {}.publish(&env);
         Ok(())
     }
 
@@ -675,8 +831,7 @@ impl InsurancePool {
         storage.set(&DataKey::PendingAdmin, &new_admin);
         storage.set(&DataKey::AdminEta, &eta);
 
-        env.events()
-            .publish((symbol_short!("adm_prop"), new_admin), eta);
+        AdminTransferProposed { new_admin, eta }.publish(&env);
         Ok(eta)
     }
 
@@ -699,8 +854,7 @@ impl InsurancePool {
         storage.remove(&DataKey::PendingAdmin);
         storage.remove(&DataKey::AdminEta);
 
-        env.events()
-            .publish((symbol_short!("adm_exec"),), new_admin);
+        AdminTransferExecuted { new_admin }.publish(&env);
         Ok(())
     }
 
@@ -713,7 +867,7 @@ impl InsurancePool {
         }
         storage.remove(&DataKey::PendingAdmin);
         storage.remove(&DataKey::AdminEta);
-        env.events().publish((symbol_short!("adm_cncl"),), ());
+        AdminTransferCancelled {}.publish(&env);
         Ok(())
     }
 
@@ -755,8 +909,11 @@ impl InsurancePool {
             .instance()
             .set(&DataKey::Coverage, &new_coverage);
 
-        env.events()
-            .publish((symbol_short!("cov_gov"),), (old_coverage, new_coverage));
+        CoverageSetByGovernance {
+            old_coverage,
+            new_coverage,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -770,7 +927,7 @@ impl InsurancePool {
             .ok_or(InsuranceError::NotInitialized)?;
         admin.require_auth();
 
-        env.events().publish((symbol_short!("prem_gov"),), _rate);
+        PremiumRateSetByGovernance { rate: _rate }.publish(&env);
         Ok(())
     }
 
@@ -791,7 +948,7 @@ impl InsurancePool {
         } else {
             env.storage().instance().set(&DataKey::BalanceCap, &cap);
         }
-        env.events().publish((symbol_short!("cap_set"),), cap);
+        BalanceCapSet { cap }.publish(&env);
         Ok(())
     }
 
@@ -871,7 +1028,7 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::MinReserveRatioBps, &bps);
-        env.events().publish((symbol_short!("resv_min"),), bps);
+        MinReserveRatioSet { bps }.publish(&env);
         Ok(())
     }
 
@@ -935,13 +1092,13 @@ impl InsurancePool {
         env.storage()
             .instance()
             .remove(&DataKey::SolvencyCircuitOpenFlag);
-        env.events().publish(
-            (symbol_short!("solv_rst"),),
-            SolvencyCircuitReset {
+        SolvencyCircuitResetEvent {
+            data: SolvencyCircuitReset {
                 ratio_bps,
                 reserve,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -990,13 +1147,13 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::SolvencyCircuitOpenFlag, &true);
-        env.events().publish(
-            (symbol_short!("solv_trip"),),
-            SolvencyCircuitTripped {
+        SolvencyCircuitTrippedEvent {
+            data: SolvencyCircuitTripped {
                 ratio_bps,
                 reserve,
             },
-        );
+        }
+        .publish(env);
     }
 
     // ── Issue #827: protocol capital backstop ────────────────────────────
@@ -1015,7 +1172,7 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::BackstopFundingBps, &bps);
-        env.events().publish((symbol_short!("back_bps"),), bps);
+        BackstopFundingBpsSet { bps }.publish(&env);
         Ok(())
     }
 
@@ -1065,14 +1222,15 @@ impl InsurancePool {
             &amount,
         );
 
-        env.events().publish(
-            (symbol_short!("back_top"), from.clone()),
-            BackstopTopUp {
+        BackstopTopUpEvent {
+            from: from.clone(),
+            data: BackstopTopUp {
                 from,
                 amount,
                 backstop_balance: new_backstop,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1100,8 +1258,11 @@ impl InsurancePool {
         env.storage()
             .persistent()
             .set(&DataKey::ClaimEvidence(invoice_id), &evidence.clone());
-        env.events()
-            .publish((symbol_short!("evidence"), invoice_id), evidence);
+        ClaimEvidenceSubmitted {
+            invoice_id,
+            evidence,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1119,7 +1280,7 @@ impl InsurancePool {
         env.storage()
             .instance()
             .set(&DataKey::ReviewWindowSeconds, &seconds);
-        env.events().publish((symbol_short!("rev_wnd"),), seconds);
+        ReviewWindowSet { seconds }.publish(&env);
         Ok(())
     }
 
@@ -1189,14 +1350,16 @@ impl InsurancePool {
                 &new_pair_count,
             );
 
-        env.events().publish(
-            (symbol_short!("pair_def"), lp.clone(), payer.clone()),
-            PairDefaultRecorded {
+        PairDefaultRecordedEvent {
+            lp: lp.clone(),
+            payer: payer.clone(),
+            data: PairDefaultRecorded {
                 lp,
                 payer,
                 pair_count: new_pair_count,
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -1297,8 +1460,7 @@ impl InsurancePool {
         storage.set(&DataKey::StorageVersion, &CURRENT_STORAGE_VERSION);
         storage.set(&DataKey::UpgradeAuthority, &upgrade_authority);
 
-        env.events()
-            .publish((symbol_short!("init"), admin), coverage);
+        PoolInitialized { admin, coverage }.publish(env);
         Ok(())
     }
 }
@@ -1332,7 +1494,7 @@ impl InsurancePoolInterface for InsurancePool {
     fn enroll(env: Env, lp: Address) {
         lp.require_auth();
         Self::mark_enrolled(&env, &lp);
-        env.events().publish((symbol_short!("enrolled"), lp), ());
+        LpEnrolled { lp }.publish(&env);
     }
 
     fn is_enrolled(env: Env, lp: Address) -> bool {
@@ -1399,14 +1561,15 @@ impl InsurancePoolInterface for InsurancePool {
             env.storage()
                 .instance()
                 .set(&DataKey::BackstopBalance, &new_backstop);
-            env.events().publish(
-                (symbol_short!("back_top"), lp.clone()),
-                BackstopTopUp {
+            BackstopTopUpEvent {
+                from: lp.clone(),
+                data: BackstopTopUp {
                     from: lp.clone(),
                     amount: backstop_share,
                     backstop_balance: new_backstop,
                 },
-            );
+            }
+            .publish(&env);
         }
 
         // Transfer tokens from LP to pool (checks-effects-interactions pattern).
@@ -1419,7 +1582,7 @@ impl InsurancePoolInterface for InsurancePool {
             &amount,
         );
 
-        env.events().publish((symbol_short!("premium"), lp), amount);
+        PremiumDeposited { lp, amount }.publish(&env);
     }
 
     fn claim(env: Env, invoice_id: u64, lp: Address) -> i128 {
@@ -1481,8 +1644,11 @@ impl InsurancePoolInterface for InsurancePool {
                 &payout,
             );
 
-            env.events()
-                .publish((symbol_short!("claimed"), invoice_id), payout);
+            ClaimPaid {
+                invoice_id,
+                payout,
+            }
+            .publish(&env);
 
             // Issue #826: trip the sticky breaker if this payout dropped the
             // reserve ratio to/below the minimum. Must run last, before this
