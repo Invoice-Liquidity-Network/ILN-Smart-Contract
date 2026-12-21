@@ -38,7 +38,7 @@ Source of truth: [`contracts/invoice_liquidity/src/errors.rs`](../contracts/invo
 | 26 | `ContractPaused` | The contract is currently paused. | An admin paused the protocol for maintenance, incident response, or governance action. | Wait until the contract is unpaused, or ask the admin/governance process to resume it. |
 | 27 | `DueDateTooSoon` | The due date is earlier than the minimum allowed horizon. | Invoice due date was set too close to the current ledger time. | Choose a later due date that satisfies the contract's minimum lead time. |
 | 28 | `DueDateTooFar` | The due date is later than the maximum allowed horizon. | Invoice due date was set too far in the future. | Reduce the due date to fall within the contract's configured maximum range. |
-| 29 | `SelfInvoice` | The payer and invoice creator are the same address. | A caller attempted to create an invoice against themselves. | Use distinct payer and submitter addresses, or fix the invoice data before resubmitting. |
+| 29 | `SelfInvoice` | The payer and invoice freelancer are the same address. | A caller attempted to create an invoice against themselves, or `transfer_invoice` targeted the payer (Issue #1437). | Use distinct payer and submitter addresses, or fix the invoice data before resubmitting. |
 | 30 | `OverpaymentRejected` | The payment amount exceeds the remaining amount due. | Payer attempted to pay more than the invoice balance. | Pay exactly the remaining amount or query the outstanding balance first. |
 | 31 | `PayerReputationTooLow` | The payer's reputation is below the configured minimum threshold. | Reputation gate is enabled and the payer score does not meet the contract requirement. | Improve the payer's reputation score, or adjust the minimum threshold through the approved governance/admin path. |
 | 32 | `ArithmeticOverflow` | A checked arithmetic operation overflowed. | Large amounts, counters, or computed values exceeded `u64`/`i128` limits during processing. | Re-check inputs for unreasonable values and investigate the caller data or contract math path. |
@@ -52,6 +52,7 @@ Source of truth: [`contracts/invoice_liquidity/src/errors.rs`](../contracts/invo
 | 47 | `QueueFull` | The invoice's fund queue already holds `MAX_FUND_QUEUE_LEN` (50) LPs. | An additional LP tried to `join_fund_queue`. | Wait for the queue to be resolved/recovered, or fund directly if no resolution exists. |
 | 48 | `QueueNotStalled` | `recover_fund_queue` found nothing to recover. | No queue entries, winner not yet resolved, or the recovery grace period has not elapsed. | Retry after `QUEUE_RESOLUTION_TTL_LEDGERS` (or `QUEUE_DELAY_LEDGERS` when the invoice is within 24h of its due date). |
 | 84 | `InvalidFeeRate` | A protocol fee rate exceeds `MAX_PROTOCOL_FEE_BPS` (10 000 bps). | `update_fee_rate`, `update_fee_tiers`, `propose_set_fee_rate`, or executing a stored multisig `SetFeeRate` proposal with a rate above 100%. | Use a rate between 0 and 10 000 bps. See [custody-and-payout-matrix.md](custody-and-payout-matrix.md) F-01. |
+| 90 | `TransferToCurrentFreelancer` | `transfer_invoice` targeted the invoice's current freelancer. | The submitter called `transfer_invoice` with `new_freelancer` equal to `invoice.freelancer` (a no-op; Issue #1437). | Pass a different address; no event is emitted and the submitter index is unchanged. |
 
 ---
 

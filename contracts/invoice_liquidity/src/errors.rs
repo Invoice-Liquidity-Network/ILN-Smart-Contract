@@ -230,4 +230,7 @@ pub enum ContractError {
     InitializationInconsistent = 88,
     /// Issue #1390: the fee recipient cannot be this contract itself.
     InvalidFeeRecipient = 89,
+    /// Issue #1437: `transfer_invoice` was called with `new_freelancer`
+    /// equal to the invoice's current freelancer (a no-op transfer).
+    TransferToCurrentFreelancer = 90,
 }

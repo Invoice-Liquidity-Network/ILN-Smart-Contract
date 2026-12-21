@@ -2159,9 +2159,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         require_submitter(&env, &freelancer)?;
 
-        if freelancer == payer {
-            return Err(ContractError::SelfInvoice);
-        }
+        validate_parties(&freelancer, &payer)?;
 
         if discount_rate == 0 || discount_rate > crate::constants::MAX_DISCOUNT_RATE {
             return Err(ContractError::InvalidDiscountRate);
@@ -2287,10 +2285,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         token: Address,
         referral_code: ReferralCode,
     ) -> InvoiceSubmissionQuote {
-        let self_invoice_check = if freelancer == payer {
-            CheckOutcome::Failed(ContractError::SelfInvoice as u32)
-        } else {
-            CheckOutcome::Ok
+        let self_invoice_check = match validate_parties(&freelancer, &payer) {
+            Ok(()) => CheckOutcome::Ok,
+            Err(e) => CheckOutcome::Failed(e as u32),
         };
 
         let discount_check = if discount_rate == 0
@@ -2619,9 +2616,7 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
             // Parity with `submit_invoice`: these checks were previously
             // missing from the batch path, letting a batch bypass them.
-            if params.freelancer == params.payer {
-                return Err(ContractError::SelfInvoice);
-            }
+            validate_parties(&params.freelancer, &params.payer)?;
 
             if params.discount_rate == 0 || params.discount_rate > crate::constants::MAX_DISCOUNT_RATE
             {
@@ -3554,6 +3549,15 @@ data: FundQueueRecovered {
             InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
             InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
         }
+
+        // Issue #1437: a transfer must not produce an invoice `submit_invoice`
+        // would have rejected (freelancer == payer), and a transfer to the
+        // current freelancer is a no-op that would still emit
+        // `InvoiceTransferred` and churn the submitter index.
+        if new_freelancer == invoice.freelancer {
+            return Err(ContractError::TransferToCurrentFreelancer);
+        }
+        validate_parties(&new_freelancer, &invoice.payer)?;
 
         let old_freelancer = invoice.freelancer.clone();
         invoice.freelancer = new_freelancer.clone();
@@ -5419,6 +5423,17 @@ fn purge_fund_queue(env: &Env, invoice_id: u64, status: &InvoiceStatus) -> bool 
 
 fn token_client<'a>(env: &'a Env, token: &Address) -> TokenClient<'a> {
     TokenClient::new(env, token)
+}
+
+/// Issue #1437: the invoice party invariant (freelancer ≠ payer), shared by
+/// every path that sets `invoice.freelancer` or `invoice.payer` —
+/// `submit_invoice`, `quote_invoice_submission`, `submit_invoices_batch`
+/// and `transfer_invoice` — so a quote and the contract can never disagree.
+fn validate_parties(freelancer: &Address, payer: &Address) -> Result<(), ContractError> {
+    if freelancer == payer {
+        return Err(ContractError::SelfInvoice);
+    }
+    Ok(())
 }
 
 /// Issue #1160: every fee-setting path (direct admin, governance via
