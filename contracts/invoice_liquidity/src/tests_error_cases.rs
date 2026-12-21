@@ -52,7 +52,7 @@ fn setup_errors() -> ErrorTestEnv {
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
     token_admin.mint(&other, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 100));
 
@@ -61,7 +61,7 @@ fn setup_errors() -> ErrorTestEnv {
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
 
-    contract.initialize(&admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone(),));
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -141,11 +141,11 @@ fn test_err_not_funded() {
 #[test]
 fn test_err_unauthorized() {
     let env_no_mock = Env::default();
-    let contract_id = env_no_mock.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env_no_mock);
     let client = InvoiceLiquidityContractClient::new(&env_no_mock, &contract_id);
     let admin = Address::generate(&env_no_mock);
     let dummy = Address::generate(&env_no_mock);
-    client.initialize(&admin, &dummy, &dummy, &dummy);
+    env_no_mock.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), dummy.clone(), dummy.clone(), dummy.clone(),));
     let res = client.try_update_fee_rate(&100);
     assert!(res.is_err());
 }
@@ -303,10 +303,13 @@ fn test_err_already_initialized() {
             .instance()
             .set(&crate::storage::DataKey::InvoiceCount, &1_u64);
     });
-    let res = t
-        .contract
-        .try_initialize(&t.admin, &t.token.address, &t.other, &t.other);
-    assert_eq!(res, Err(Ok(ContractError::AlreadyInitialized)));
+    // Absent in the default build, `AlreadyInitialized` under `legacy-init`.
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "initialize"),
+        soroban_sdk::vec![&t.env, soroban_sdk::IntoVal::into_val(&t.admin, &t.env), soroban_sdk::IntoVal::into_val(&t.token.address, &t.env), soroban_sdk::IntoVal::into_val(&t.other, &t.env), soroban_sdk::IntoVal::into_val(&t.other, &t.env)],
+    );
+    assert!(res.is_err());
 }
 
 // 17. AlreadyAppealed

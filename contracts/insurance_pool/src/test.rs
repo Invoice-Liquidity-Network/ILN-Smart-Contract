@@ -2,9 +2,9 @@
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env,
+    Address, Env, IntoVal,
 };
 
 struct Setup {
@@ -14,6 +14,7 @@ struct Setup {
     token_admin: StellarAssetClient<'static>,
     admin: Address,
     lp: Address,
+    upgrade_authority: Address,
 }
 
 const COVERAGE: i128 = 1_000_000_000; // flat per-claim cap (100 units @ 1e7)
@@ -22,9 +23,7 @@ fn setup() -> Setup {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register_contract(None, InsurancePool);
-    let client = InsurancePoolClient::new(&env, &contract_id);
-
+    
     let admin = Address::generate(&env);
     let lp = Address::generate(&env);
 
@@ -35,7 +34,17 @@ fn setup() -> Setup {
     let token_client = TokenClient::new(&env, &token_address);
     let token_admin = StellarAssetClient::new(&env, &token_address);
 
-    client.initialize(&admin, &COVERAGE, &token_address);
+    let upgrade_authority = Address::generate(&env);
+    let contract_id = env.register(
+        InsurancePool,
+        (
+            admin.clone(),
+            COVERAGE,
+            token_address.clone(),
+            upgrade_authority.clone(),
+        ),
+    );
+    let client = InsurancePoolClient::new(&env, &contract_id);
 
     Setup {
         env,
@@ -44,6 +53,7 @@ fn setup() -> Setup {
         token_admin,
         admin,
         lp,
+        upgrade_authority,
     }
 }
 
@@ -179,14 +189,41 @@ fn initialize_sets_coverage_and_zero_balance() {
     assert_eq!(s.client.get_token_address(), s.token_client.address.clone());
 }
 
+/// Issue #1447: after constructor deployment the old `initialize` entry
+/// point is absent (default build) or returns `AlreadyInitialized`
+/// (`legacy-init` build); either way a front-runner cannot take admin.
 #[test]
-fn initialize_is_single_shot() {
+fn initialize_cannot_run_after_constructor() {
+    use soroban_sdk::IntoVal;
     let s = setup();
     let other = Address::generate(&s.env);
-    let res = s
-        .client
-        .try_initialize(&other, &COVERAGE, &s.token_client.address);
-    assert_eq!(res, Err(Ok(InsuranceError::AlreadyInitialized)));
+    let res = s.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &s.client.address,
+        &soroban_sdk::Symbol::new(&s.env, "initialize"),
+        soroban_sdk::vec![
+            &s.env,
+            other.into_val(&s.env),
+            (COVERAGE * 2).into_val(&s.env),
+            s.token_client.address.into_val(&s.env),
+        ],
+    );
+    assert!(res.is_err());
+    assert_eq!(s.client.get_coverage(), COVERAGE);
+}
+
+#[test]
+fn constructor_rejects_non_positive_coverage() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(
+            InsurancePool,
+            (admin.clone(), 0_i128, token.clone(), admin.clone()),
+        );
+    }));
+    assert!(res.is_err(), "zero coverage must abort the deployment");
 }
 
 #[test]
@@ -370,6 +407,49 @@ fn admin_transfer_can_be_cancelled() {
 
     let res = s.client.try_execute_admin_transfer();
     assert_eq!(res, Err(Ok(InsuranceError::NoPendingProposal)));
+}
+
+// ── Issue #1265: admin transfer acceptance and initialization ownership ──
+
+#[test]
+fn admin_transfer_execution_requires_pending_admin_auth() {
+    let s = setup();
+    let new_admin = Address::generate(&s.env);
+
+    let eta = s.client.propose_admin_transfer(&new_admin);
+    s.env.ledger().set_timestamp(eta);
+    s.client.execute_admin_transfer();
+
+    // The acceptance was authorized by the pending admin, not by an
+    // arbitrary caller.
+    assert!(s
+        .env
+        .auths()
+        .iter()
+        .any(|(addr, _)| *addr == new_admin));
+}
+
+#[test]
+fn admin_transfer_without_pending_admin_signature_keeps_current_admin() {
+    let s = setup();
+    let unreachable_admin = Address::generate(&s.env);
+
+    let eta = s.client.propose_admin_transfer(&unreachable_admin);
+    s.env.ledger().set_timestamp(eta);
+
+    // Nobody signs: the transfer must not happen.
+    s.env.set_auths(&[]);
+    assert!(s.client.try_execute_admin_transfer().is_err());
+
+    // The proposal is still pending and the current admin can still act
+    // (cancel), so the pool never ends up without an authorized owner.
+    assert_eq!(
+        s.client.get_pending_admin(),
+        Some((unreachable_admin.clone(), eta))
+    );
+    s.env.mock_all_auths();
+    s.client.cancel_admin_transfer();
+    assert_eq!(s.client.get_pending_admin(), None);
 }
 
 // ── Governance-controlled parameter updates ────────────────────────────────
@@ -953,7 +1033,10 @@ fn coverage_change_cancel_resubmit_restarts_timelock() {
     // The new eta MUST be fresh from current time, not influenced by the first
     let current_time = s.env.ledger().timestamp();
     assert_eq!(eta2, current_time + TIMELOCK_DELAY_SECONDS);
-    assert_eq!(eta1, eta2, "timelock restart should produce the same eta when ledger time hasn't advanced");
+    assert_eq!(
+        eta1, eta2,
+        "timelock restart should produce the same eta when ledger time hasn't advanced"
+    );
 }
 
 #[test]
@@ -968,7 +1051,8 @@ fn coverage_change_rapid_cancel_cycles_cannot_bypass_timelock() {
 
         assert_eq!(
             eta, expected_eta,
-            "cycle {} must have fresh timelock delay", cycle
+            "cycle {} must have fresh timelock delay",
+            cycle
         );
 
         // Always cancel before resubmitting
@@ -1017,7 +1101,10 @@ fn admin_transfer_cancel_resubmit_restarts_timelock() {
     // The new eta must be fresh
     let current_time = s.env.ledger().timestamp();
     assert_eq!(eta2, current_time + TIMELOCK_DELAY_SECONDS);
-    assert_eq!(eta1, eta2, "admin transfer timelock restart should produce the same eta");
+    assert_eq!(
+        eta1, eta2,
+        "admin transfer timelock restart should produce the same eta"
+    );
 }
 
 #[test]
@@ -1032,7 +1119,8 @@ fn admin_transfer_rapid_cancel_cycles_cannot_bypass_timelock() {
 
         assert_eq!(
             eta, expected_eta,
-            "admin transfer cycle {} must have fresh timelock delay", cycle
+            "admin transfer cycle {} must have fresh timelock delay",
+            cycle
         );
 
         // Always cancel before proposing the next admin
@@ -1066,11 +1154,17 @@ fn mixed_coverage_and_admin_cancel_cycles_are_independent() {
 
     // Re-propose coverage change — should get a fresh ETA
     let coverage_eta_new = s.client.propose_coverage_change(&new_coverage);
-    assert_eq!(coverage_eta_new, s.env.ledger().timestamp() + TIMELOCK_DELAY_SECONDS);
+    assert_eq!(
+        coverage_eta_new,
+        s.env.ledger().timestamp() + TIMELOCK_DELAY_SECONDS
+    );
 
     // The admin transfer ETA remains unchanged (it wasn't cancelled)
     let (pending_admin, stored_eta) = s.client.get_pending_admin().unwrap();
-    assert_eq!(stored_eta, admin_eta, "uncancelled admin transfer ETA must not change");
+    assert_eq!(
+        stored_eta, admin_eta,
+        "uncancelled admin transfer ETA must not change"
+    );
     assert_eq!(pending_admin, new_admin);
 
     // Advance to just before the original admin transfer ETA and verify
@@ -1150,7 +1244,8 @@ fn stress_test_insurance_pool_adverse_selection_scenario() {
     let balance_after_claims = s.client.get_pool_balance();
     assert!(
         balance_after_claims >= 0,
-        "pool balance must never go negative; got {}", balance_after_claims
+        "pool balance must never go negative; got {}",
+        balance_after_claims
     );
 
     // Verify pool degradation is bounded by the pro-rata capping
@@ -1209,7 +1304,10 @@ fn insurance_pool_handles_sequential_mass_enrollment_and_claims() {
 
     // After all enrollments, verify pool health is still positive
     let health_before_claims = s.client.get_pool_health();
-    assert!(health_before_claims.balance > 0, "pool should be funded after enrollments");
+    assert!(
+        health_before_claims.balance > 0,
+        "pool should be funded after enrollments"
+    );
     assert!(
         health_before_claims.enrolled_lp_count > 0,
         "should have enrolled LPs"
@@ -1271,7 +1369,9 @@ fn solvency_circuit_trips_and_blocks_claim_but_not_premiums() {
     let res2 = s.client.try_claim(&2, &s.lp);
     assert_eq!(
         res2,
-        Err(Ok(soroban_sdk::Error::from(InsuranceError::SolvencyCircuitOpen)))
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
     );
 }
 
@@ -1414,7 +1514,9 @@ fn review_window_requires_evidence_before_payout() {
     let res = s.client.try_claim(&1, &s.lp);
     assert_eq!(
         res,
-        Err(Ok(soroban_sdk::Error::from(InsuranceError::EvidenceRequired)))
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::EvidenceRequired
+        )))
     );
 
     // Submit evidence; window starts ticking from submission.
@@ -1426,7 +1528,9 @@ fn review_window_requires_evidence_before_payout() {
     let res = s.client.try_claim(&1, &s.lp);
     assert_eq!(
         res,
-        Err(Ok(soroban_sdk::Error::from(InsuranceError::ReviewWindowNotElapsed)))
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::ReviewWindowNotElapsed
+        )))
     );
 
     // After the window elapses -> payout proceeds.
@@ -1487,4 +1591,590 @@ fn pair_collusion_heuristic_flags_concentration_then_relaxes() {
     assert_eq!(s.client.get_pair_default_count(&s.lp, &payer_b), 7);
     assert_eq!(s.client.get_default_count(&s.lp), 10);
     assert!(!s.client.get_pair_collusion_flag(&s.lp, &payer_a));
+}
+
+// ── Issue #1444: governed upgrade path ─────────────────────────────────
+
+/// Throwaway WASM (contracts/tests/upgrade_probe) that tests upgrade onto.
+const UPGRADE_PROBE_WASM: &[u8] = include_bytes!("../../tests/fixtures/upgrade_probe.wasm");
+
+/// Authorize exactly one `fn_name(args)` call on the pool by `who`.
+fn auth_only(s: &Setup, who: &Address, fn_name: &str, args: soroban_sdk::Vec<soroban_sdk::Val>) {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    s.env.mock_auths(&[MockAuth {
+        address: who,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name,
+            args,
+            sub_invokes: &[],
+        },
+    }]);
+}
+
+fn probe_call<T: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>(
+    s: &Setup,
+    fn_name: &str,
+    args: soroban_sdk::Vec<soroban_sdk::Val>,
+) -> T {
+    s.env
+        .invoke_contract(&s.client.address, &soroban_sdk::Symbol::new(&s.env, fn_name), args)
+}
+
+#[test]
+fn upgrade_storage_version_and_authority_set_by_constructor() {
+    let s = setup();
+    assert_eq!(s.client.get_storage_version(), CURRENT_STORAGE_VERSION);
+    assert_eq!(s.client.get_upgrade_authority(), s.upgrade_authority);
+    // Nothing to migrate on a fresh instance; idempotent.
+    assert_eq!(s.client.migrate(), CURRENT_STORAGE_VERSION);
+    assert_eq!(s.client.migrate(), CURRENT_STORAGE_VERSION);
+}
+
+#[test]
+fn upgrade_rejects_callers_other_than_upgrade_authority() {
+    use soroban_sdk::IntoVal;
+    let s = setup();
+    let hash = s.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    let args = soroban_sdk::vec![&s.env, hash.into_val(&s.env)];
+
+    let attacker = Address::generate(&s.env);
+    auth_only(&s, &attacker, "upgrade", args.clone());
+    assert!(s.client.try_upgrade(&hash).is_err());
+
+    // The pool admin (the ILN core in production) is not the upgrade
+    // authority either.
+    auth_only(&s, &s.admin, "upgrade", args);
+    assert!(s.client.try_upgrade(&hash).is_err());
+    assert_eq!(s.client.get_coverage(), COVERAGE, "old code still running");
+}
+
+#[test]
+fn upgrade_by_authority_preserves_pool_state() {
+    use soroban_sdk::IntoVal;
+    let s = setup();
+    s.token_admin.mint(&s.lp, &600);
+    s.client.deposit_premium(&s.lp, &600);
+    let balance = s.client.get_pool_balance();
+    assert!(balance > 0);
+
+    let hash = s.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM);
+    auth_only(
+        &s,
+        &s.upgrade_authority,
+        "upgrade",
+        soroban_sdk::vec![&s.env, hash.into_val(&s.env)],
+    );
+    s.client.upgrade(&hash);
+
+    // The probe is now executing, reading the pool's storage unchanged.
+    let version: u32 = probe_call(&s, "probe_version", soroban_sdk::vec![&s.env]);
+    assert_eq!(version, 2);
+    let key = |k: DataKey| soroban_sdk::vec![&s.env, k.into_val(&s.env)];
+    let coverage: Option<i128> = probe_call(&s, "instance_get", key(DataKey::Coverage));
+    assert_eq!(coverage, Some(COVERAGE));
+    let stored_balance: Option<i128> = probe_call(&s, "instance_get", key(DataKey::Balance));
+    assert_eq!(stored_balance, Some(balance));
+    let premiums: Option<i128> =
+        probe_call(&s, "persistent_get", key(DataKey::Premiums(s.lp.clone())));
+    assert_eq!(premiums, Some(600));
+    let authority: Option<Address> =
+        probe_call(&s, "instance_get", key(DataKey::UpgradeAuthority));
+    assert_eq!(authority, Some(s.upgrade_authority.clone()));
+    // LP funds stayed with the contract address across the upgrade.
+    assert_eq!(s.token_client.balance(&s.client.address), 600);
+}
+
+#[test]
+fn upgrade_authority_rotation_requires_current_authority() {
+    use soroban_sdk::IntoVal;
+    let s = setup();
+    let new_authority = Address::generate(&s.env);
+    let args = soroban_sdk::vec![&s.env, new_authority.into_val(&s.env)];
+
+    auth_only(&s, &s.admin, "set_upgrade_authority", args.clone());
+    assert!(s.client.try_set_upgrade_authority(&new_authority).is_err());
+
+    auth_only(&s, &s.upgrade_authority, "set_upgrade_authority", args);
+    s.client.set_upgrade_authority(&new_authority);
+    assert_eq!(s.client.get_upgrade_authority(), new_authority);
+}
+
+// ── Issue #1194: enrollment / premium / claim authorization ───────────
+//
+// Unlike `setup()`, these tests deliberately do NOT call `mock_all_auths()`,
+// so each entrypoint's `require_auth()` is evaluated for real. A test mocks
+// exactly one caller's authorization and asserts that a different caller is
+// rejected (or, for the positive path, that the required signer is accepted).
+
+struct NoMockSetup {
+    env: Env,
+    client: InsurancePoolClient<'static>,
+    admin: Address,
+    lp: Address,
+}
+
+/// Registers and initializes a pool with real auth enforcement. Only the
+/// admin's `initialize` authorization is mocked, so the pool can be brought
+/// up without enabling `mock_all_auths()` for the whole test.
+fn setup_no_mock_auths() -> NoMockSetup {
+    let env = Env::default();
+    let contract_id = Address::generate(&env);
+    let client = InsurancePoolClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let lp = Address::generate(&env);
+
+    let token_admin_addr = Address::generate(&env);
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin_addr)
+        .address();
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "initialize",
+            args: (admin.clone(), COVERAGE, token_address.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    env.register_at(&contract_id, InsurancePool, (admin.clone(), COVERAGE, token_address.clone(), Address::generate(&env),));
+
+    NoMockSetup {
+        env,
+        client,
+        admin,
+        lp,
+    }
+}
+
+#[test]
+fn enroll_requires_lp_authorization() {
+    let s = setup_no_mock_auths();
+    let imposter = Address::generate(&s.env);
+
+    // Only the impostor authorizes the call; the LP's signature is absent.
+    s.env.mock_auths(&[MockAuth {
+        address: &imposter,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name: "enroll",
+            args: (s.lp.clone(),).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(s.client.try_enroll(&s.lp).is_err());
+    // The rejected call left no enrollment state behind.
+    assert!(!s.client.is_enrolled(&s.lp));
+}
+
+#[test]
+fn enroll_succeeds_with_lp_authorization() {
+    let s = setup_no_mock_auths();
+
+    s.env.mock_auths(&[MockAuth {
+        address: &s.lp,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name: "enroll",
+            args: (s.lp.clone(),).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.client.enroll(&s.lp);
+    assert!(s.client.is_enrolled(&s.lp));
+}
+
+#[test]
+fn enroll_is_idempotent_and_does_not_inflate_enrolled_count() {
+    let s = setup();
+
+    assert_eq!(s.client.get_pool_health().enrolled_lp_count, 0);
+    s.client.enroll(&s.lp);
+    s.client.enroll(&s.lp); // repeated enroll is a no-op
+    assert_eq!(s.client.get_pool_health().enrolled_lp_count, 1);
+}
+
+#[test]
+fn deposit_premium_requires_lp_authorization() {
+    let s = setup_no_mock_auths();
+    let imposter = Address::generate(&s.env);
+
+    // `deposit_premium` gates on `lp.require_auth()` before touching any
+    // state or the token, so no funded balance is needed to exercise it.
+    s.env.mock_auths(&[MockAuth {
+        address: &imposter,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name: "deposit_premium",
+            args: (s.lp.clone(), 250i128).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(s.client.try_deposit_premium(&s.lp, &250).is_err());
+    // No accounting movement happened.
+    assert_eq!(s.client.get_pool_balance(), 0);
+    assert_eq!(s.client.get_premiums_paid(&s.lp), 0);
+}
+
+#[test]
+fn claim_requires_admin_authorization() {
+    let s = setup_no_mock_auths();
+    let imposter = Address::generate(&s.env);
+
+    s.env.mock_auths(&[MockAuth {
+        address: &imposter,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name: "claim",
+            args: (1u64, s.lp.clone()).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(s.client.try_claim(&1, &s.lp).is_err());
+    // An unauthorized claim records no payout.
+    assert!(!s.client.is_claimed(&1));
+}
+
+#[test]
+fn enrolled_lp_cannot_claim_for_itself() {
+    let s = setup_no_mock_auths();
+
+    // The LP authorizes the call, but `claim` requires the *admin*'s auth; an
+    // LP's own signature does not satisfy it.
+    s.env.mock_auths(&[MockAuth {
+        address: &s.lp,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name: "claim",
+            args: (5u64, s.lp.clone()).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(s.client.try_claim(&5, &s.lp).is_err());
+    assert!(!s.client.is_claimed(&5));
+}
+
+#[test]
+fn admin_authorized_claim_passes_gate_and_empty_pool_is_rejected() {
+    let s = setup_no_mock_auths();
+
+    s.env.mock_auths(&[MockAuth {
+        address: &s.admin,
+        invoke: &MockAuthInvoke {
+            contract: &s.client.address,
+            fn_name: "claim",
+            args: (2u64, s.lp.clone()).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    // With the admin's authorization present the call clears `require_admin`
+    // and is rejected only because the pool holds no reserve.
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(InsuranceError::PoolEmpty)))
+    );
+}
+
+#[test]
+fn repeated_claim_moves_no_tokens() {
+    let s = setup();
+    s.token_admin.mint(&s.lp, &(COVERAGE * 2));
+    s.client.deposit_premium(&s.lp, &(COVERAGE * 2));
+
+    let first_payout = s.client.claim(&42, &s.lp);
+    assert!(first_payout > 0);
+    let lp_after_first = s.token_client.balance(&s.lp);
+    let pool_after_first = s.client.get_pool_balance();
+
+    // A second claim for the same invoice is rejected by the per-invoice
+    // idempotency key and moves no additional tokens.
+    assert!(s.client.try_claim(&42, &s.lp).is_err());
+    assert_eq!(s.token_client.balance(&s.lp), lp_after_first);
+    assert_eq!(s.client.get_pool_balance(), pool_after_first);
+}
+
+// ── Issue #1195: claim accounting conservation ────────────────────────
+//
+// These tests pin the *conservation* properties of `claim`: a payout can
+// never exceed the LP's allocated (tiered) coverage nor the pool's total
+// reserve (`Balance + BackstopBalance`), and a rejected payout leaves every
+// pool counter untouched. Assumptions, data sources, and the verified /
+// residual split are recorded in docs/insurance-pool-claim-accounting.md.
+
+/// Total reserve available to pay claims: liquid balance plus backstop.
+fn total_reserve(s: &Setup) -> i128 {
+    s.client.get_pool_balance() + s.client.get_backstop_balance()
+}
+
+#[test]
+fn claim_payout_is_capped_by_tiered_coverage_when_pool_is_larger() {
+    let s = setup();
+
+    // 10x the coverage cap funded -> tier-4 coverage = 150% of the cap, far
+    // below the pool reserve.
+    s.token_admin.mint(&s.lp, &(COVERAGE * 10));
+    s.client.deposit_premium(&s.lp, &(COVERAGE * 10));
+
+    let tiered = s.client.get_tiered_coverage(&s.lp);
+    assert_eq!(tiered, (COVERAGE * 150) / 100);
+
+    let reserve_before = total_reserve(&s);
+
+    let payout = s.client.claim(&1, &s.lp);
+
+    // Allocated coverage, not the larger reserve, bounds the payout.
+    assert_eq!(payout, tiered);
+    assert!(payout < reserve_before);
+    // Value conservation: the reserve drops by exactly the payout.
+    assert_eq!(total_reserve(&s), reserve_before - payout);
+    assert!(s.client.is_claimed(&1));
+}
+
+#[test]
+fn claim_payout_is_capped_by_total_reserve_when_coverage_exceeds_it() {
+    let s = setup();
+
+    // Tiny premium -> tier-1 coverage (50% of the cap) dwarfs the reserve.
+    s.token_admin.mint(&s.lp, &1000);
+    s.client.deposit_premium(&s.lp, &1000);
+
+    // Seed the backstop so the total reserve is still far below coverage.
+    let treasury = Address::generate(&s.env);
+    s.token_admin.mint(&treasury, &500);
+    s.client.top_up_backstop(&treasury, &500);
+
+    let reserve_before = total_reserve(&s);
+    let tiered = s.client.get_tiered_coverage(&s.lp);
+    assert!(tiered > reserve_before);
+
+    let payout = s.client.claim(&1, &s.lp);
+
+    // Coverage exceeds the pool -> payout is bounded by the reserve, never
+    // above it, and the pool is drained to zero (no over-draw).
+    assert_eq!(payout, reserve_before);
+    assert!(payout <= tiered);
+    assert_eq!(s.client.get_pool_balance(), 0);
+    assert_eq!(s.client.get_backstop_balance(), 0);
+    assert_eq!(s.token_client.balance(&s.client.address), 0);
+    assert_eq!(s.token_client.balance(&s.lp), reserve_before);
+    assert!(s.client.is_claimed(&1));
+}
+
+#[test]
+fn claim_draws_liquid_first_then_backstop_conserving_counters() {
+    let s = setup();
+
+    s.token_admin.mint(&s.lp, &1000);
+    s.client.deposit_premium(&s.lp, &1000); // liquid = 1000, backstop = 0
+    let treasury = Address::generate(&s.env);
+    s.token_admin.mint(&treasury, &2000);
+    s.client.top_up_backstop(&treasury, &2000); // backstop = 2000
+
+    let balance_before = s.client.get_pool_balance();
+    let backstop_before = s.client.get_backstop_balance();
+    let reserve_before = balance_before + backstop_before;
+
+    // Tier-1 coverage far exceeds the 3,000 reserve -> payout drains it all.
+    let payout = s.client.claim(&1, &s.lp);
+
+    let balance_after = s.client.get_pool_balance();
+    let backstop_after = s.client.get_backstop_balance();
+
+    // Counter conservation: no value is created or destroyed by the payout.
+    assert_eq!(balance_after + backstop_after + payout, reserve_before);
+    // Liquid reserve is drained before the backstop is touched, and the
+    // backstop only absorbs the shortfall.
+    assert_eq!(balance_after, 0);
+    assert_eq!(backstop_after, backstop_before - (payout - balance_before));
+    assert!(payout <= reserve_before);
+}
+
+#[test]
+fn already_claimed_rejection_leaves_counters_unchanged() {
+    let s = setup();
+    s.token_admin.mint(&s.lp, &(COVERAGE * 2));
+    s.client.deposit_premium(&s.lp, &(COVERAGE * 2));
+
+    let first = s.client.claim(&7, &s.lp);
+    assert!(first > 0);
+
+    let balance_after_first = s.client.get_pool_balance();
+    let backstop_after_first = s.client.get_backstop_balance();
+
+    // The rejection happens at the idempotency check, before any counter
+    // write, so nothing moves.
+    assert_eq!(
+        s.client.try_claim(&7, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(InsuranceError::AlreadyClaimed)))
+    );
+    assert_eq!(s.client.get_pool_balance(), balance_after_first);
+    assert_eq!(s.client.get_backstop_balance(), backstop_after_first);
+}
+
+#[test]
+fn pool_empty_claim_rejection_leaves_counters_unchanged() {
+    let s = setup();
+
+    assert_eq!(s.client.get_pool_balance(), 0);
+    assert_eq!(s.client.get_backstop_balance(), 0);
+
+    assert_eq!(
+        s.client.try_claim(&1, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(InsuranceError::PoolEmpty)))
+    );
+
+    // An empty pool rejects before any state write: counters stay at zero and
+    // the invoice is not consumed.
+    assert_eq!(s.client.get_pool_balance(), 0);
+    assert_eq!(s.client.get_backstop_balance(), 0);
+    assert!(!s.client.is_claimed(&1));
+}
+
+#[test]
+fn circuit_gated_claim_rejection_leaves_counters_unchanged() {
+    let s = setup();
+
+    // Trip the breaker with a first payout, then rebuild the reserve so a
+    // second (blocked) claim has something it *could* have paid out.
+    s.token_admin.mint(&s.lp, &100);
+    s.client.deposit_premium(&s.lp, &100);
+    s.client.set_min_reserve_ratio_bps(&5000);
+    let first = s.client.claim(&1, &s.lp);
+    assert!(first > 0);
+    assert!(s.client.is_solvency_circuit_open());
+
+    s.token_admin.mint(&s.lp, &500);
+    s.client.deposit_premium(&s.lp, &500);
+
+    let balance_before = s.client.get_pool_balance();
+    let backstop_before = s.client.get_backstop_balance();
+
+    // Gated by the open circuit: rejected before any payout accounting runs.
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+    assert_eq!(s.client.get_pool_balance(), balance_before);
+    assert_eq!(s.client.get_backstop_balance(), backstop_before);
+    assert!(!s.client.is_claimed(&2));
+}
+
+// ── Issue #1352: claim review gate × solvency circuit cross-gate tests ─
+//
+// `claim()` runs gate_solvency_circuit() before enforce_claim_review_gate()
+// (see docs/insurance-pool-claim-accounting.md step 3 vs step 4). These
+// tests verify that ordering holds even when a claim's review requirements
+// are already fully satisfied: an open circuit must still win, and payout
+// resumes only once the circuit itself is reset, not merely because the
+// review window has elapsed.
+
+#[test]
+fn open_solvency_circuit_blocks_a_claim_whose_review_requirements_are_already_satisfied() {
+    let s = setup();
+
+    // Trip the breaker with a first, tiny-reserve claim.
+    s.token_admin.mint(&s.lp, &100);
+    s.client.deposit_premium(&s.lp, &100);
+    s.client.set_min_reserve_ratio_bps(&5000);
+    let payout1 = s.client.claim(&1, &s.lp);
+    assert!(payout1 > 0);
+    assert!(s.client.is_solvency_circuit_open());
+
+    // A second, independent invoice has its review gate evaluated right at
+    // the circuit transition: one ledger second before the review window
+    // elapses (review alone would already reject here too), and then
+    // exactly at the instant it elapses (review alone would now permit
+    // payout) — the circuit blocks both.
+    s.client.set_review_window_seconds(&100);
+    let hash = soroban_sdk::BytesN::from_array(&s.env, &[0xEEu8; 32]);
+    s.client.submit_claim_evidence(&2, &hash);
+    let submitted_at = s.client.get_claim_evidence(&2).unwrap().submitted_at;
+
+    s.env.ledger().set_timestamp(submitted_at + 99); // one second before elapse
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+
+    let balance_before = s.client.get_pool_balance();
+    let backstop_before = s.client.get_backstop_balance();
+
+    s.env.ledger().set_timestamp(submitted_at + 100); // exactly at elapse
+    // The circuit gate runs first and dominates: rejected as
+    // SolvencyCircuitOpen, not ReviewWindowNotElapsed/EvidenceRequired, even
+    // though review on its own would already permit payout at this point.
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+    assert_eq!(s.client.get_pool_balance(), balance_before);
+    assert_eq!(s.client.get_backstop_balance(), backstop_before);
+    assert!(!s.client.is_claimed(&2));
+}
+
+#[test]
+fn review_satisfied_claim_resumes_only_after_solvency_circuit_is_reset_and_cannot_pay_twice() {
+    let s = setup();
+
+    // Trip the breaker with a first, tiny-reserve claim.
+    s.token_admin.mint(&s.lp, &100);
+    s.client.deposit_premium(&s.lp, &100);
+    s.client.set_min_reserve_ratio_bps(&5000);
+    s.client.claim(&1, &s.lp);
+    assert!(s.client.is_solvency_circuit_open());
+
+    // A second invoice's review gate is fully satisfied while the circuit
+    // is still open.
+    s.client.set_review_window_seconds(&100);
+    let hash = soroban_sdk::BytesN::from_array(&s.env, &[0xFFu8; 32]);
+    s.client.submit_claim_evidence(&2, &hash);
+    let submitted_at = s.client.get_claim_evidence(&2).unwrap().submitted_at;
+    s.env.ledger().set_timestamp(submitted_at + 100);
+
+    // Still blocked — satisfied review does not bypass the circuit.
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+    assert!(!s.client.is_claimed(&2));
+
+    // Rebuild the reserve and let governance reset the breaker — the
+    // configured recovery transition.
+    s.token_admin.mint(&s.lp, &(COVERAGE * 3));
+    s.client.deposit_premium(&s.lp, &(COVERAGE * 3));
+    s.client.reset_solvency_circuit();
+    assert!(!s.client.is_solvency_circuit_open());
+
+    // The already-elapsed review window is not re-checked or reset by the
+    // circuit reset — the previously-satisfied claim now pays immediately.
+    let payout = s.client.claim(&2, &s.lp);
+    assert!(payout > 0);
+    assert!(s.client.is_claimed(&2));
+
+    // A repeated attempt on the same invoice cannot pay a second time,
+    // circuit state notwithstanding.
+    let balance_before = s.client.get_pool_balance();
+    let backstop_before = s.client.get_backstop_balance();
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(InsuranceError::AlreadyClaimed)))
+    );
+    assert_eq!(s.client.get_pool_balance(), balance_before);
+    assert_eq!(s.client.get_backstop_balance(), backstop_before);
 }

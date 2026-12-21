@@ -162,12 +162,16 @@ impl Harness {
         env.mock_all_auths();
         env.cost_estimate().budget().reset_unlimited();
         let iln_id = env.register(MockIln, ());
-        let dist_id = env.register(IlnDistribution, ());
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
         let gov = env.register_stellar_asset_contract_v2(dist_id.clone());
         let token = TokenClient::new(&env, &gov.address());
-        dist.initialize(&iln_id, &gov.address());
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov.address(), Address::generate(&env)),
+        );
         let who = (0..PARTICIPANTS).map(|_| Address::generate(&env)).collect();
         Harness {
             dist,

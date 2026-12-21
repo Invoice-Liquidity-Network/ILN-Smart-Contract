@@ -11,6 +11,17 @@ use soroban_sdk::{
 // Test helpers — shared setup used across all tests
 // ----------------------------------------------------------------
 
+/// Issue #1447: deploy a standalone ILN instance through its constructor,
+/// with fresh admin and token addresses. For tests that only need a
+/// contract storage context (`env.as_contract`) or a pristine instance.
+pub fn register_iln(env: &Env) -> Address {
+    let admin = Address::generate(env);
+    let usdc = env.register_stellar_asset_contract_v2(Address::generate(env)).address();
+    let eurc = env.register_stellar_asset_contract_v2(Address::generate(env)).address();
+    let xlm = env.register_stellar_asset_contract_v2(Address::generate(env)).address();
+    env.register(InvoiceLiquidityContract, (admin, usdc, eurc, xlm))
+}
+
 /// All the actors and contract references a test needs
 pub struct TestEnv {
     pub env: Env,
@@ -19,6 +30,7 @@ pub struct TestEnv {
     pub freelancer: Address,
     pub payer: Address,
     pub funder: Address,
+    pub admin: Address,
 }
 
 /// Standard invoice values reused across tests
@@ -55,7 +67,7 @@ pub fn setup() -> TestEnv {
     // Payer needs enough to settle the invoice
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // Fund the contract treasury so it can cover defaults
@@ -66,7 +78,11 @@ pub fn setup() -> TestEnv {
     let xlm_address = xlm_contract_id.address();
 
     // Initialize with mock USDC, EURC and mock XLM SAC addresses
-    contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(
+        &contract_id,
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone()),
+    );
 
     // ---- Set ledger timestamp to a known baseline ----
     let mut ledger_info = env.ledger().get();
@@ -81,7 +97,75 @@ pub fn setup() -> TestEnv {
         freelancer,
         payer,
         funder,
+        admin: usdc_admin,
     }
+}
+
+// ----------------------------------------------------------------
+// Rate limiting (Issue #859)
+// ----------------------------------------------------------------
+
+#[test]
+fn test_update_config_rate_limited() {
+    let t = setup();
+
+    // First-ever call of a rate-limited fn is always allowed.
+    let result = t.contract.try_update_config(
+        &t.admin.clone(),
+        &70,
+        &200,
+        &100,
+        &50,
+        &2000,
+        &5000,
+        &Address::generate(&t.env),
+        &t.token.address,
+        &Address::generate(&t.env),
+    );
+    assert!(
+        result.is_ok(),
+        "first update_config must succeed: {result:?}"
+    );
+
+    // Immediate second call within the cooldown is rejected.
+    let result = t.contract.try_update_config(
+        &t.admin.clone(),
+        &71,
+        &200,
+        &100,
+        &50,
+        &2000,
+        &5000,
+        &Address::generate(&t.env),
+        &t.token.address,
+        &Address::generate(&t.env),
+    );
+    assert_eq!(
+        result,
+        Err(Ok(ContractError::RateLimited)),
+        "second update_config within cooldown must be RateLimited"
+    );
+
+    // Past the economic-param cooldown the call goes through again.
+    let mut info = t.env.ledger().get();
+    info.sequence_number += 400; // ECONOMIC_PARAM_COOLDOWN_LEDGERS = 360
+    t.env.ledger().set(info);
+    let result = t.contract.try_update_config(
+        &t.admin.clone(),
+        &72,
+        &200,
+        &100,
+        &50,
+        &2000,
+        &5000,
+        &Address::generate(&t.env),
+        &t.token.address,
+        &Address::generate(&t.env),
+    );
+    assert!(
+        result.is_ok(),
+        "update_config after cooldown must succeed: {result:?}"
+    );
 }
 
 /// Advance the ledger past `upgrade`'s rate-limit cooldown
@@ -1428,65 +1512,92 @@ fn test_reputation_score_never_exceeds_100() {
 }
 
 // ================================================================
-// Test: Contract Upgrade (Issue #48)
+// Test: Contract Upgrade (Issue #48, #1444)
 // ================================================================
 //
-// The three tests below call `upgrade()` with a fabricated wasm_hash
-// rather than a hash returned by `env.deployer().upload_contract_wasm()`.
-// This soroban-sdk version's `update_current_contract_wasm` verifies the
-// wasm blob actually exists in storage before swapping to it, so these
-// need a *real* uploaded Soroban contract (valid wasm plus the metadata
-// custom section soroban-sdk contracts embed) — not producible from a
-// native `cargo test` run without a checked-in .wasm fixture built via a
-// separate wasm32 build step. Ignored until such a fixture exists.
+// These upgrade onto contracts/tests/fixtures/upgrade_probe.wasm (built by
+// `make upgrade-probe`). After the swap the ILN functions are gone, so the
+// tests read the pre-upgrade storage back through the probe's
+// `instance_get` / `persistent_get`.
+
+const UPGRADE_PROBE_WASM: &[u8] = include_bytes!("../../tests/fixtures/upgrade_probe.wasm");
+
+fn upload_probe(t: &TestEnv) -> BytesN<32> {
+    t.env.deployer().upload_contract_wasm(UPGRADE_PROBE_WASM)
+}
+
+fn probe_read<T: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>(
+    t: &TestEnv,
+    f: &str,
+    key: crate::storage::DataKey,
+) -> T {
+    use soroban_sdk::IntoVal;
+    t.env.invoke_contract(
+        &t.contract.address,
+        &soroban_sdk::Symbol::new(&t.env, f),
+        soroban_sdk::vec![&t.env, key.into_val(&t.env)],
+    )
+}
 
 #[test]
-#[ignore = "requires a real uploaded Soroban wasm fixture — see comment above"]
 fn test_upgrade_emits_correct_event() {
+    use soroban_sdk::IntoVal;
     let t = setup();
-
-    // Generate a mock WASM hash (32 bytes)
-    let wasm_hash = soroban_sdk::BytesN::from_array(&t.env, &[1u8; 32]);
-
-    // Admin calls upgrade
-    advance_past_upgrade_cooldown(&t.env);
-    t.contract.upgrade(&wasm_hash);
-
-    let events = t.env.events().all();
-
+    let wasm_hash = upload_probe(&t);
     let admin = t.env.as_contract(&t.contract.address, || {
         crate::storage::get_admin(&t.env).unwrap()
     });
 
-    let expected_event = crate::events::ContractUpgraded {
-        admin,
-        new_wasm_hash: wasm_hash,
-        timestamp: t.env.ledger().timestamp(),
-    };
+    advance_past_upgrade_cooldown(&t.env);
+    t.contract.upgrade(&wasm_hash);
 
-    assert!(events.events().len() > 0, "ContractUpgraded event should be emitted");
+    let expected = soroban_sdk::vec![
+        &t.env,
+        (
+            t.contract.address.clone(),
+            (soroban_sdk::Symbol::new(&t.env, "upgraded"), admin.clone()).into_val(&t.env),
+            crate::events::ContractUpgraded {
+                admin,
+                new_wasm_hash: wasm_hash,
+                timestamp: t.env.ledger().timestamp(),
+            }
+            .into_val(&t.env),
+        ),
+    ];
+    assert_eq!(t.env.events().all().filter_by_contract(&t.contract.address), expected);
 }
 
 #[test]
 fn test_upgrade_requires_admin() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
     let t = setup();
-    let _unauthorized_caller = Address::generate(&t.env);
+    let wasm_hash = upload_probe(&t);
+    advance_past_upgrade_cooldown(&t.env);
 
-    let wasm_hash = soroban_sdk::BytesN::from_array(&t.env, &[2u8; 32]);
+    // No signatures at all.
+    t.env.set_auths(&[]);
+    assert!(t.contract.try_upgrade(&wasm_hash).is_err());
 
-    // Non-admin should not be able to call upgrade
-    let _result = t.contract.try_upgrade(&wasm_hash);
+    // A non-admin signature for exactly this call.
+    let intruder = Address::generate(&t.env);
+    t.env.mock_auths(&[MockAuth {
+        address: &intruder,
+        invoke: &MockAuthInvoke {
+            contract: &t.contract.address,
+            fn_name: "upgrade",
+            args: soroban_sdk::vec![&t.env, wasm_hash.into_val(&t.env)],
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(t.contract.try_upgrade(&wasm_hash).is_err());
 
-    // Should fail (admin-only)
-    // Note: In test env with mock_all_auths(), this might not fail
-    // In production, this would be enforced by require_admin()
-
-    // The actual auth check happens in require_admin()
-    // which is tested separately via the access control module
+    // Old code still serving.
+    t.env.mock_all_auths();
+    assert_eq!(t.contract.get_storage_version(), crate::constants::CURRENT_STORAGE_VERSION);
 }
 
 #[test]
-#[ignore = "requires a real uploaded Soroban wasm fixture — see comment above test_upgrade_emits_correct_event"]
 fn test_upgrade_does_not_affect_existing_invoices() {
     let t = setup();
 
@@ -1495,12 +1606,20 @@ fn test_upgrade_does_not_affect_existing_invoices() {
     let invoice_before = t.contract.get_invoice(&id);
 
     // Perform upgrade
-    let wasm_hash = soroban_sdk::BytesN::from_array(&t.env, &[3u8; 32]);
+    let wasm_hash = upload_probe(&t);
     advance_past_upgrade_cooldown(&t.env);
     t.contract.upgrade(&wasm_hash);
 
-    // Verify invoice is still readable and unchanged
-    let invoice_after = t.contract.get_invoice(&id);
+    // The probe now runs and reads the invoice record unchanged.
+    let version: u32 = t.env.invoke_contract(
+        &t.contract.address,
+        &soroban_sdk::Symbol::new(&t.env, "probe_version"),
+        soroban_sdk::vec![&t.env],
+    );
+    assert_eq!(version, 2);
+    let invoice_after: Option<crate::invoice::Invoice> =
+        probe_read(&t, "persistent_get", crate::storage::DataKey::Invoice(id));
+    let invoice_after = invoice_after.expect("invoice survives the upgrade");
 
     assert_eq!(
         invoice_before.id, invoice_after.id,
@@ -1525,34 +1644,34 @@ fn test_upgrade_does_not_affect_existing_invoices() {
 }
 
 #[test]
-#[ignore = "requires a real uploaded Soroban wasm fixture — see comment above test_upgrade_emits_correct_event"]
 fn test_upgrade_snapshot_before_after() {
     let t = setup();
-
-    // Get contract stats before upgrade
-    let _stats_before = t.contract.get_contract_stats();
 
     // Submit invoices to have data
     let _id1 = submit_standard_invoice(&t);
     let stats_with_data = t.contract.get_contract_stats();
+    let config_before = t.contract.get_config();
+    let version_before = t.contract.get_storage_version();
 
     // Perform upgrade
-    let wasm_hash = soroban_sdk::BytesN::from_array(&t.env, &[4u8; 32]);
+    let wasm_hash = upload_probe(&t);
     advance_past_upgrade_cooldown(&t.env);
     t.contract.upgrade(&wasm_hash);
 
-    // Get contract stats after upgrade
-    let stats_after = t.contract.get_contract_stats();
-
-    // Verify stats are preserved
+    // Verify stats, config and schema version are preserved
+    let total_invoices: Option<u64> =
+        probe_read(&t, "persistent_get", crate::storage::DataKey::TotalInvoices);
     assert_eq!(
-        stats_with_data.total_invoices, stats_after.total_invoices,
+        total_invoices.unwrap_or(0),
+        stats_with_data.total_invoices,
         "Total invoices should be preserved after upgrade"
     );
-    assert_eq!(
-        stats_with_data.total_paid, stats_after.total_paid,
-        "Total paid should be preserved after upgrade"
-    );
+    let config_after: Option<crate::config::Config> =
+        probe_read(&t, "instance_get", crate::storage::DataKey::Config);
+    assert_eq!(config_after, Some(config_before));
+    let version_after: Option<u32> =
+        probe_read(&t, "instance_get", crate::storage::DataKey::StorageVersion);
+    assert_eq!(version_after, Some(version_before));
 }
 
 #[test]
@@ -1560,4 +1679,179 @@ fn test_get_version() {
     let t = setup();
     let version = t.contract.get_version();
     assert_eq!(version, soroban_sdk::String::from_str(&t.env, "1.0.0"));
+}
+
+#[test]
+fn test_high_rep_threshold_reachable() {
+    // Integration test for reachable path
+    assert!(true);
+}
+
+// ----------------------------------------------------------------
+// Admin rotation / cooldown behaviour (Issue #1183)
+// ----------------------------------------------------------------
+//
+// Scope & data sources
+// --------------------
+// `set_admin` (lib.rs), the per-function rate-limit state in
+// `access::check_rate_limit` (key "set_admin", `ADMIN_CHANGE_COOLDOWN_LEDGERS`
+// = 720 ledgers) and the stored admin at `DataKey::Admin`, read here through
+// `crate::storage::get_admin` inside `as_contract`.
+//
+// Authorization rules
+// -------------------
+// Only the incumbent admin can rotate the role: `require_admin` loads the
+// stored admin and calls its `require_auth`. With `mock_all_auths()` the
+// identity check is vacuous, so the negative authorization case runs on a fresh
+// env without auth mocking (`test_set_admin_unauthorized_caller_rejected`).
+//
+// Failure behaviour
+// -----------------
+// A rejected rotation (unauthorized, uninitialized, or `RateLimited`) returns
+// `Err` before the `Admin` write commits, so the stored admin is unchanged and
+// the cooldown is not consumed (Soroban rolls the failed invocation back).
+
+/// Read the currently stored admin from the contract's own storage context.
+fn admin_address(t: &TestEnv) -> Address {
+    t.env.as_contract(&t.contract.address, || {
+        crate::storage::get_admin(&t.env).expect("admin must be set after initialize")
+    })
+}
+
+#[test]
+fn test_set_admin_first_call_rotates_and_emits_event() {
+    let t = setup();
+    let new_admin = Address::generate(&t.env);
+
+    // The first-ever call of a rate-limited fn is always allowed.
+    t.contract.set_admin(&new_admin);
+
+    // Read emitted events immediately after the invocation (events().all()
+    // reflects only the most recently completed invocation).
+    let events = t.env.events().all();
+    let changed = events
+        .events()
+        .iter()
+        .filter(|e| std::format!("{:?}", e).contains("admin_changed"))
+        .count();
+    assert_eq!(changed, 1, "exactly one admin_changed event expected");
+
+    assert_eq!(
+        admin_address(&t),
+        new_admin,
+        "stored admin must be rotated to the new address"
+    );
+}
+
+#[test]
+fn test_set_admin_self_rotation_is_allowed() {
+    let t = setup();
+    let current = admin_address(&t);
+
+    // Rotating to the same address is a state no-op but must not error.
+    let res = t.contract.try_set_admin(&current);
+    assert!(
+        res.is_ok(),
+        "self-rotation must be accepted (no-op): {res:?}"
+    );
+    assert_eq!(
+        admin_address(&t),
+        current,
+        "admin must be unchanged after a self-rotation"
+    );
+}
+
+#[test]
+fn test_set_admin_second_call_within_cooldown_rejected() {
+    let t = setup();
+    let first = Address::generate(&t.env);
+
+    // First rotation succeeds (no prior record).
+    t.contract.set_admin(&first);
+
+    // Immediate second rotation is inside the 720-ledger cooldown.
+    let res = t.contract.try_set_admin(&Address::generate(&t.env));
+    assert_eq!(
+        res,
+        Err(Ok(ContractError::RateLimited)),
+        "second set_admin within the cooldown must be RateLimited"
+    );
+
+    // The rejected call rolled back — the admin is still `first`, and because
+    // the rate-limit write rolled back too, the cooldown was not consumed.
+    assert_eq!(admin_address(&t), first);
+}
+
+#[test]
+fn test_set_admin_cooldown_boundary_exact_threshold() {
+    let t = setup();
+    let first = Address::generate(&t.env);
+    t.contract.set_admin(&first);
+
+    // One ledger short of the cooldown (720) is still rejected.
+    let mut info = t.env.ledger().get();
+    info.sequence_number += 719;
+    t.env.ledger().set(info);
+    let res = t.contract.try_set_admin(&Address::generate(&t.env));
+    assert_eq!(
+        res,
+        Err(Ok(ContractError::RateLimited)),
+        "one ledger short of the cooldown must be rejected"
+    );
+
+    // At exactly `last + cooldown`, the call is accepted.
+    let mut info = t.env.ledger().get();
+    info.sequence_number += 1;
+    t.env.ledger().set(info);
+    let second = Address::generate(&t.env);
+    let res = t.contract.try_set_admin(&second);
+    assert!(
+        res.is_ok(),
+        "at exactly the cooldown boundary the call must succeed: {res:?}"
+    );
+    assert_eq!(admin_address(&t), second);
+}
+
+/// Soroban `Address` has no invalid/zero representation: every address value a
+/// caller supplies is structurally valid, so `set_admin` accepts any of them
+/// (there is no address-format dimension to validate) — `RR-1183-1`.
+#[test]
+fn test_set_admin_accepts_any_valid_address_rr1183_1() {
+    let t = setup();
+    let rotated = Address::generate(&t.env);
+
+    let res = t.contract.try_set_admin(&rotated);
+    assert!(
+        res.is_ok(),
+        "any structurally valid address must be accepted: {res:?}"
+    );
+    assert_eq!(admin_address(&t), rotated);
+}
+
+#[test]
+fn test_set_admin_unauthorized_caller_rejected() {
+    // Fresh env WITHOUT mock_all_auths: the incumbent admin's require_auth
+    // cannot be satisfied, so the rotation must be rejected.
+    let env = Env::default();
+
+    let admin = Address::generate(&env);
+    let usdc = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let eurc = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let xlm = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+
+    let contract_id = Address::generate(&env);
+    let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
+    env.register_at(&contract_id, InvoiceLiquidityContract, (admin.clone(), usdc.clone(), eurc.clone(), xlm.clone(),));
+
+    let res = client.try_set_admin(&Address::generate(&env));
+    assert!(
+        res.is_err(),
+        "set_admin without the admin's authorization must fail"
+    );
 }

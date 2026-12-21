@@ -42,12 +42,16 @@ impl T {
         let env = Env::default();
         env.mock_all_auths();
         let iln_id = env.register(MockIln, ());
-        let dist_id = env.register(IlnDistribution, ());
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
         let gov = env.register_stellar_asset_contract_v2(dist_id.clone());
         let token = TokenClient::new(&env, &gov.address());
-        dist.initialize(&iln_id, &gov.address());
+        env.register_at(
+            &dist_id,
+            IlnDistribution,
+            (iln_id.clone(), gov.address(), Address::generate(&env)),
+        );
         T {
             env,
             dist,
@@ -246,10 +250,14 @@ fn legacy_deployment_explicit_init_rate_checkpoints() {
 fn init_rate_checkpoints_requires_iln_auth() {
     let env = Env::default();
     let iln_id = env.register(MockIln, ());
-    let dist_id = env.register(IlnDistribution, ());
+    let dist_id = Address::generate(&env);
     let dist = IlnDistributionClient::new(&env, &dist_id);
     let gov = env.register_stellar_asset_contract_v2(dist_id.clone());
-    dist.initialize(&iln_id, &gov.address());
+    env.register_at(
+        &dist_id,
+        IlnDistribution,
+        (iln_id.clone(), gov.address(), Address::generate(&env)),
+    );
     dist.init_rate_checkpoints();
 }
 
