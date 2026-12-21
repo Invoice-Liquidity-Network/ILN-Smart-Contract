@@ -385,7 +385,7 @@ fn test_veto_proposal_prevents_execution() {
 
     // Admin vetoes the proposal.
     t.governance
-        .veto_proposal(&proposal_id, &dummy_hash(&t.env));
+        .veto_proposal(&t.admin, &proposal_id, &dummy_hash(&t.env));
 
     let p = t.governance.get_proposal(&proposal_id);
     assert_eq!(p.status, ProposalStatus::Vetoed);

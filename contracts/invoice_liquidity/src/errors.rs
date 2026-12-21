@@ -88,4 +88,34 @@ pub enum ContractError {
     /// Issue #817: requested TWAP window is outside the governance-bounded
     /// `[MIN_TWAP_WINDOW_LEDGERS, MAX_TWAP_WINDOW_LEDGERS]` range.
     InvalidTwapWindow = 46,
+    // ── Issue #124 / #641 / #640: multisig admin ────────────────────
+    // Originally added as 44–56 in 3f9d68c; those codes were later reused
+    // by #655/#817, so the multisig variants are restored after them.
+    /// Signer list/threshold combination is invalid (empty signer set,
+    /// duplicate signer, or threshold outside `1..=signers.len()`).
+    InvalidMultisigConfig = 47,
+    /// Caller is not a configured multisig signer.
+    NotAuthorizedSigner = 48,
+    /// This signer has already approved the given proposal.
+    AlreadySigned = 49,
+    /// No multisig proposal exists with the given id.
+    ProposalNotFound = 50,
+    /// The proposal has already been executed and cannot be executed again.
+    ProposalAlreadyExecuted = 51,
+    /// The proposal's approval window (`MULTISIG_WINDOW_LEDGERS`) has elapsed.
+    ProposalExpired = 52,
+    /// The proposal has not yet collected enough signer approvals.
+    ThresholdNotReached = 53,
+    /// No multisig admin scheme has been bootstrapped yet.
+    MultisigNotConfigured = 54,
+    /// The multisig admin scheme was already bootstrapped.
+    MultisigAlreadyConfigured = 55,
+    /// A Pending, non-expired proposal already exists for this exact action.
+    DuplicateProposal = 56,
+    /// No pending signer rotation exists to finalize or cancel.
+    RotationNotFound = 57,
+    /// The rotation's timelock has not yet elapsed.
+    RotationTimelockNotExpired = 58,
+    /// A signer rotation is already pending.
+    RotationAlreadyPending = 59,
 }

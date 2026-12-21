@@ -49,6 +49,8 @@ pub enum DataKey {
     /// Issue #645: ring-buffer slot for the admin action audit log, indexed
     /// by `seq % ADMIN_ACTION_LOG_CAPACITY`.
     AdminActionLog(u32),
+    /// Issue #645: total admin actions ever recorded (next audit-log seq).
+    AdminActionCount,
 
     // Stats (Persistent)
     TotalInvoices,

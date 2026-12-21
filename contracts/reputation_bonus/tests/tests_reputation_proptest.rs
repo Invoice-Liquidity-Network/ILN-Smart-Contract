@@ -65,9 +65,7 @@ proptest! {
                         &1800000000,
                         &500,
                     );
-                    if let Ok(invoice) = inv {
-                        pending_invoices.push(invoice.id);
-                    }
+                    pending_invoices.push(inv.id);
                 }
                 RepBonusEvent::Pay => {
                     let id = if let Some(invoice_id) = pending_invoices.pop() {
@@ -79,7 +77,7 @@ proptest! {
                             &1000,
                             &1800000000,
                             &500,
-                        ).unwrap();
+                        );
                         inv.id
                     };
                     let _ = client.mark_paid(&id);
@@ -94,7 +92,7 @@ proptest! {
                             &1000,
                             &1800000000,
                             &500,
-                        ).unwrap();
+                        );
                         inv.id
                     };
                     let _ = client.handle_default(&id);

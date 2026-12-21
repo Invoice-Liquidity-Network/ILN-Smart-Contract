@@ -128,7 +128,7 @@ fn test_hundred_year_idle_floor() {
     establish_reputation(&t, &payer);
 
     // Advance 100 years: ~2,443,200 ledgers — way beyond MAX_REPUTATION_DECAY_PERIODS
-    let hundred_year_ledgers = (100 * 365 * 24 * 60 * 60 / 5) as u32;
+    let hundred_year_ledgers = (100u64 * 365 * 24 * 60 * 60 / 5) as u32;
     advance_ledgers(&t, hundred_year_ledgers);
 
     let score_after = t.contract.payer_score(&payer);

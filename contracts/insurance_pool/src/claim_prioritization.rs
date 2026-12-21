@@ -22,7 +22,9 @@
 //! **Invariant P3: Deterministic Order**
 //! Given a fixed set of claims and a prioritization strategy, payout order is deterministic.
 
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address};
+#[cfg(test)]
+use std::{vec, vec::Vec};
 
 /// Payout prioritization strategy for claims exceeding pool balance.
 #[contracttype]
@@ -127,6 +129,10 @@ fn calculate_risk_weighted(
 ///
 /// ## Invariant P2 Enforcement
 /// Total allocated across all claims never exceeds pool_balance.
+///
+/// Host-side only (uses `std::vec::Vec`); the contract itself pays claims one
+/// at a time through `calculate_payout`.
+#[cfg(test)]
 pub fn allocate_payouts(
     claims: &[PendingClaim],
     strategy: PayoutStrategy,
@@ -189,6 +195,7 @@ pub enum ClaimPrioritizationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::Env;
     use soroban_sdk::testutils::Address as _;
 
     fn make_claim(premiums: i128, default_count: i32) -> PendingClaim {
@@ -326,7 +333,7 @@ mod tests {
         let lp2 = Address::generate(&env);
 
         let claim1 = PendingClaim {
-            lp: lp1,
+            lp: lp1.clone(),
             invoice_id: 1,
             claim_timestamp: 1000,
             lp_total_premiums: 500,
