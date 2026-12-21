@@ -61,6 +61,15 @@ protocol on Stellar. Key highlights for users and integrators:
 
 ### Features
 
+- Differentiate late settlement in payer reputation (#1445): on time +1, late
+  within a governance-set grace period +0, later −penalty (floored at 0).
+  Adds the `invoices_paid_late` counter, the `PayerSettlementScored` event,
+  bounded `set_late_settlement_params`, and the governance action
+  `UpdateLateSettlementParams`
+- Clear fund-queue state inline on `cancel_invoice` / `expire_invoice`, and add
+  permissionless `recover_fund_queue` for legacy invoices (#1440)
+- Insurance premium discount from authoritative ILN LP reputation (ADR-015, #1442)
+
 - Wire full EURC token support into fund and pay instructions
 - Implement multi-token support with token management functions and associated events
 - Add paginated `list_proposals` governance view
