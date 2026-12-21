@@ -41,15 +41,17 @@ fn setup() -> TestEnv {
     token_admin.mint(&funder, &1_000_000_000_000);
     token_admin.mint(&payer, &1_000_000_000_000);
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     let xlm_admin = Address::generate(&env);
     let xlm_address = env.register_stellar_asset_contract_v2(xlm_admin).address();
 
     let eurc_address = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     TestEnv {
         env,

@@ -256,35 +256,25 @@ pub struct InsurancePool;
 
 #[contractimpl]
 impl InsurancePool {
-    /// Initialise the pool.
+    /// Issue #1447: one-time initialization, run atomically with deployment.
     ///
     /// * `admin` — authorised to file claims (in production, the liquidity
     ///   contract address acting on a confirmed default).
     /// * `coverage` — flat per-claim compensation cap (in token stroops).
     /// * `token` — address of the token contract for real transfers (Issue #527).
-    pub fn initialize(
+    ///
+    /// Unlike the old `initialize`, this does not call `admin.require_auth()`:
+    /// that only proved the named admin consented, it never stopped a
+    /// front-runner from initializing with their own admin. Running inside
+    /// the deployment closes that window, and it lets a contract (the ILN
+    /// core) be named as admin, which cannot co-sign a deploy transaction.
+    pub fn __constructor(
         env: Env,
         admin: Address,
         coverage: i128,
         token: Address,
     ) -> Result<(), InsuranceError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(InsuranceError::AlreadyInitialized);
-        }
-        if coverage <= 0 {
-            return Err(InsuranceError::InvalidAmount);
-        }
-        admin.require_auth();
-        let storage = env.storage().instance();
-        storage.set(&DataKey::Admin, &admin);
-        storage.set(&DataKey::Balance, &0i128);
-        storage.set(&DataKey::Coverage, &coverage);
-        storage.set(&DataKey::TokenAddress, &token);
-        storage.set(&DataKey::InitializedAt, &env.ledger().timestamp());
-
-        env.events()
-            .publish((symbol_short!("init"), admin), coverage);
-        Ok(())
+        Self::init_state(&env, admin, coverage, token)
     }
 
     /// Total premium an LP has contributed over the pool's lifetime.
@@ -1162,6 +1152,50 @@ impl InsurancePool {
             .get(&DataKey::TokenAddress)
             .ok_or(InsuranceError::NotInitialized)?;
         Ok(token::Client::new(env, &token_addr))
+    }
+}
+
+impl InsurancePool {
+    fn init_state(
+        env: &Env,
+        admin: Address,
+        coverage: i128,
+        token: Address,
+    ) -> Result<(), InsuranceError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(InsuranceError::AlreadyInitialized);
+        }
+        if coverage <= 0 {
+            return Err(InsuranceError::InvalidAmount);
+        }
+        let storage = env.storage().instance();
+        storage.set(&DataKey::Admin, &admin);
+        storage.set(&DataKey::Balance, &0i128);
+        storage.set(&DataKey::Coverage, &coverage);
+        storage.set(&DataKey::TokenAddress, &token);
+        storage.set(&DataKey::InitializedAt, &env.ledger().timestamp());
+
+        env.events()
+            .publish((symbol_short!("init"), admin), coverage);
+        Ok(())
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `initialize` entry point,
+/// kept so instances deployed before constructors existed can still be
+/// brought up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Returns `AlreadyInitialized` once the constructor has run.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl InsurancePool {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        coverage: i128,
+        token: Address,
+    ) -> Result<(), InsuranceError> {
+        admin.require_auth();
+        Self::init_state(&env, admin, coverage, token)
     }
 }
 

@@ -53,13 +53,15 @@ fn setup() -> LifecycleTestEnv {
     token.admin_client.mint(&payer, &(INVOICE_AMOUNT * 10));
     token.admin_client.mint(&lp, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-    let eurc_address = Address::generate(&env);
+        let eurc_address = Address::generate(&env);
     let xlm_admin = Address::generate(&env);
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_address = xlm_id.address();
-    contract.initialize(&admin, &token.address, &eurc_address, &xlm_address);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (admin.clone(), token.address.clone(), eurc_address.clone(), xlm_address.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // Fund the contract treasury so it can cover LP refunds on upheld
     // disputes: the LP's original contribution (invoice amount minus the

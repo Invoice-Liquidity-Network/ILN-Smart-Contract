@@ -86,9 +86,11 @@ fn test_full_protocol_lifecycle_across_all_five_contracts() {
     let xlm_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
-    let iln_id = env.register_contract(None, InvoiceLiquidityContract);
+        let iln_id = env.register(
+            InvoiceLiquidityContract,
+            (admin.clone(), payment_token_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+        );
     let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
-    iln.initialize(&admin, &payment_token_addr, &eurc_addr, &xlm_addr);
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = LEDGER_TIMESTAMP;
@@ -101,33 +103,37 @@ fn test_full_protocol_lifecycle_across_all_five_contracts() {
     let gov_token_admin = StellarAssetClient::new(&env, &gov_token_addr);
     gov_token_admin.mint(&voter, &3_000); // exceeds 10% quorum on GOV_TOTAL_SUPPLY
 
-    let dist_id = env.register_contract(None, iln_distribution::IlnDistribution);
+        let dist_id = env.register(
+            iln_distribution::IlnDistribution,
+            (iln_id.clone(), gov_token_addr.clone()),
+        );
     let dist = iln_distribution::IlnDistributionClient::new(&env, &dist_id);
-    dist.initialize(&iln_id, &gov_token_addr);
 
     advance_ledger(&env, 200, 1_000); // clear ILN's admin-action rate limits
     iln.set_distribution_contract(&dist_id);
 
     // ── 4. reputation_bonus — standalone contract, governed contract #4 ──
-    let rep_id = env.register_contract(None, ReputationBonusContract);
+    let rep_id = Address::generate(&env);
     let rep = ReputationBonusContractClient::new(&env, &rep_id);
 
     // ── 2. iln_governance — its own contract, and the coordinator that
     //    ties reputation_bonus into the rest of the protocol (Issue #704) ─
-    let governance_id = env.register_contract(None, GovContract);
+        let governance_id = env.register(
+            GovContract,
+            (
+                iln_id.clone(),
+                dist_id.clone(),
+                rep_id.clone(),
+                gov_token_addr.clone(),
+                admin.clone(),
+                GOV_TOTAL_SUPPLY,
+            ),
+        );
     let governance = GovContractClient::new(&env, &governance_id);
-    governance.initialize(
-        &iln_id,
-        &dist_id,
-        &rep_id,
-        &gov_token_addr,
-        &admin,
-        &GOV_TOTAL_SUPPLY,
-    );
 
     // reputation_bonus's admin is governance's own address, matching the
     // authorization pattern execute_proposal relies on (Issue #704).
-    rep.init(&governance_id);
+    env.register_at(&rep_id, ReputationBonusContract, (governance_id.clone(),));
     rep.set_config(&RepBonusConfig {
         high_rep_threshold: 700,
         bonus_bps: 100,
@@ -135,9 +141,11 @@ fn test_full_protocol_lifecycle_across_all_five_contracts() {
     });
 
     // ── 5. insurance_pool — LP enrolls, pool stays wired throughout ─────
-    let pool_id = env.register_contract(None, InsurancePool);
+        let pool_id = env.register(
+            InsurancePool,
+            (iln_id.clone(), COVERAGE_CAP, payment_token_addr.clone()),
+        );
     let pool = InsurancePoolClient::new(&env, &pool_id);
-    pool.initialize(&iln_id, &COVERAGE_CAP, &payment_token_addr);
     advance_ledger(&env, 200, 1_000); // clear ILN's set_insurance_pool rate limit
     iln.set_insurance_pool(&pool_id);
 

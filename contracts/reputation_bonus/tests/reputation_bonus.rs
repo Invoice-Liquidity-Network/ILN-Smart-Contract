@@ -101,10 +101,9 @@ fn test_governance_setters_and_access_control() {
     let admin = Address::generate(&env);
     let non_admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, ReputationBonusContract);
+    
+    let contract_id = env.register(ReputationBonusContract, (admin.clone(),));
     let client = ReputationBonusContractClient::new(&env, &contract_id);
-
-    client.init(&admin);
 
     let initial_config = Config {
         high_rep_threshold: 80,
@@ -170,10 +169,9 @@ fn test_submit_invoice_flow() {
 
     let admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, ReputationBonusContract);
+    
+    let contract_id = env.register(ReputationBonusContract, (admin.clone(),));
     let client = ReputationBonusContractClient::new(&env, &contract_id);
-
-    client.init(&admin);
 
     let config = Config {
         high_rep_threshold: 80,

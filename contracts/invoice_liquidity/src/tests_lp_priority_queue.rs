@@ -57,7 +57,7 @@ fn setup_queue() -> QueueTestEnv {
     }
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 100));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
     token_admin.mint(&contract.address, &(INVOICE_AMOUNT * 1000));
 
@@ -66,7 +66,11 @@ fn setup_queue() -> QueueTestEnv {
     let xlm_addr = xlm_id.address();
 
     let eurc_addr = Address::generate(&env);
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    env.register_at(
+        &contract_id,
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+    );
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

@@ -175,53 +175,17 @@ pub struct IlnDistribution;
 
 #[contractimpl]
 impl IlnDistribution {
-    /// Initialize the distribution contract with the ILN core contract and governance token.
+    /// Issue #1447: one-time initialization, run atomically with deployment.
     ///
     /// # Arguments
-    /// * `env` - The Soroban environment.
     /// * `iln_contract` - Address of the ILN core contract (sole authorized caller for accruals).
     /// * `gov_token` - Address of the governance token to mint rewards in.
     ///
-    /// # Access
-    /// * Callable once during deployment.
-    ///
-    /// # Panics
-    /// * Panics with `"already initialized"` if called more than once.
-    pub fn initialize(env: Env, iln_contract: Address, gov_token: Address) {
-        if env.storage().instance().has(&StorageKey::Initialized) {
-            panic!("already initialized");
-        }
-
-        env.storage()
-            .instance()
-            .set(&StorageKey::Initialized, &true);
-        env.storage()
-            .instance()
-            .set(&StorageKey::IlnContract, &iln_contract);
-        env.storage()
-            .instance()
-            .set(&StorageKey::GovToken, &gov_token);
-        env.storage()
-            .instance()
-            .set(&StorageKey::LpRewardRate, &DEFAULT_LP_REWARD_RATE);
-        env.storage().instance().set(
-            &StorageKey::FreelancerRewardRate,
-            &DEFAULT_FREELANCER_REWARD_RATE,
-        );
-        env.storage()
-            .instance()
-            .set(&StorageKey::PayerRewardRate, &DEFAULT_PAYER_REWARD_RATE);
-        for role in ALL_ROLES {
-            Self::ensure_genesis_checkpoint(&env, role);
-        }
-
-        env.events().publish(
-            (symbol_short!("init"),),
-            ContractInitialized {
-                iln_contract,
-                gov_token,
-            },
-        );
+    /// The constructor runs inside the same operation that creates the
+    /// instance, so no front-runner can choose which contract may accrue
+    /// rewards or which token is minted.
+    pub fn __constructor(env: Env, iln_contract: Address, gov_token: Address) {
+        Self::init_state(&env, iln_contract, gov_token);
     }
 
     /// Record LP-funded volume for reward accrual.
@@ -726,6 +690,56 @@ impl IlnDistribution {
     }
 }
 
+impl IlnDistribution {
+    fn init_state(env: &Env, iln_contract: Address, gov_token: Address) {
+        env.storage()
+            .instance()
+            .set(&StorageKey::Initialized, &true);
+        env.storage()
+            .instance()
+            .set(&StorageKey::IlnContract, &iln_contract);
+        env.storage()
+            .instance()
+            .set(&StorageKey::GovToken, &gov_token);
+        env.storage()
+            .instance()
+            .set(&StorageKey::LpRewardRate, &DEFAULT_LP_REWARD_RATE);
+        env.storage().instance().set(
+            &StorageKey::FreelancerRewardRate,
+            &DEFAULT_FREELANCER_REWARD_RATE,
+        );
+        env.storage()
+            .instance()
+            .set(&StorageKey::PayerRewardRate, &DEFAULT_PAYER_REWARD_RATE);
+        for role in ALL_ROLES {
+            Self::ensure_genesis_checkpoint(env, role);
+        }
+
+        env.events().publish(
+            (symbol_short!("init"),),
+            ContractInitialized {
+                iln_contract,
+                gov_token,
+            },
+        );
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `initialize` entry point,
+/// kept so instances deployed before constructors existed can still be
+/// brought up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Rejected once the constructor (or an earlier call) has run.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl IlnDistribution {
+    pub fn initialize(env: Env, iln_contract: Address, gov_token: Address) {
+        if env.storage().instance().has(&StorageKey::Initialized) {
+            panic!("already initialized");
+        }
+        Self::init_state(&env, iln_contract, gov_token);
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -764,7 +778,7 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
 
@@ -772,7 +786,7 @@ mod test {
         let gov_token = gov_token_id.address();
         let token_client = TokenClient::new(&env, &gov_token);
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         let lp = Address::generate(&env);
         iln.accrue_lp(&dist_id, &lp, &HUNDRED_USDC_STROOPS);
@@ -792,7 +806,7 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
 
@@ -800,7 +814,7 @@ mod test {
         let gov_token = gov_token_id.address();
         let token_client = TokenClient::new(&env, &gov_token);
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         let freelancer = Address::generate(&env);
         let payer = Address::generate(&env);
@@ -819,14 +833,14 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         let freelancer = Address::generate(&env);
         let payer = Address::generate(&env);
@@ -843,13 +857,13 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         // Check default rate
         assert_eq!(dist.get_lp_reward_rate(), DEFAULT_LP_REWARD_RATE);
@@ -865,13 +879,13 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         // Check default rate
         assert_eq!(
@@ -890,13 +904,13 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
         let gov_token = gov_token_id.address();
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         // Check default rate
         assert_eq!(dist.get_payer_reward_rate(), DEFAULT_PAYER_REWARD_RATE);
@@ -912,7 +926,7 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
 
@@ -920,7 +934,7 @@ mod test {
         let gov_token = gov_token_id.address();
         let token_client = TokenClient::new(&env, &gov_token);
 
-        dist.initialize(&iln_id, &gov_token);
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
 
         let lp = Address::generate(&env);
 
@@ -942,12 +956,12 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        dist.initialize(&iln_id, &gov_token_id.address());
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
 
         let lp = Address::generate(&env);
         iln.accrue_lp(&dist_id, &lp, &0);
@@ -964,12 +978,12 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
         let iln = MockIlnClient::new(&env, &iln_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        dist.initialize(&iln_id, &gov_token_id.address());
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
 
         let lp = Address::generate(&env);
         // Just over the ceiling and i128::MAX must not inflate accrual.
@@ -986,22 +1000,37 @@ mod test {
         );
     }
 
-    /// #838 — Verify double-initialize panics (most critical error path).
+    /// #838 / #1447 — once the constructor has run, the old `initialize`
+    /// entry point is either absent (default build) or rejected
+    /// (`legacy-init` build), so nobody can re-point accruals or the token.
     #[test]
-    #[should_panic(expected = "already initialized")]
-    fn initialize_rejects_double_init() {
+    fn initialize_cannot_run_after_constructor() {
         let env = Env::default();
         env.mock_all_auths();
 
-        let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let iln_id = env.register(MockIln, ());
+        let iln = MockIlnClient::new(&env, &iln_id);
+        let dist_id = Address::generate(&env);
+        let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
+        let gov_token = gov_token_id.address();
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token.clone()));
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
-        let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        dist.initialize(&iln_id, &gov_token_id.address());
+        use soroban_sdk::IntoVal;
+        let attacker_iln = Address::generate(&env);
+        let attacker_token = Address::generate(&env);
+        let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+            &dist_id,
+            &Symbol::new(&env, "initialize"),
+            soroban_sdk::vec![&env, attacker_iln.into_val(&env), attacker_token.into_val(&env)],
+        );
+        assert!(res.is_err(), "initialize must not run after __constructor");
 
-        // Second init must panic
-        dist.initialize(&iln_id, &gov_token_id.address());
+        // The constructor-chosen ILN contract and token are still in force.
+        let lp = Address::generate(&env);
+        iln.accrue_lp(&dist_id, &lp, &HUNDRED_USDC_STROOPS);
+        assert_eq!(dist.claim_tokens(&lp), 10_000_000);
+        assert_eq!(TokenClient::new(&env, &gov_token).balance(&lp), 10_000_000);
     }
 
     /// #839 — Regression: accrue_lp rejects non-ILN caller.
@@ -1012,11 +1041,11 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        dist.initialize(&iln_id, &gov_token_id.address());
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
 
         let lp = Address::generate(&env);
         let random_caller = Address::generate(&env);
@@ -1035,11 +1064,11 @@ mod test {
         env.mock_all_auths();
 
         let iln_id = env.register_contract(None, MockIln);
-        let dist_id = env.register_contract(None, IlnDistribution);
+        let dist_id = Address::generate(&env);
         let dist = IlnDistributionClient::new(&env, &dist_id);
 
         let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
-        dist.initialize(&iln_id, &gov_token_id.address());
+        env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
 
         let freelancer = Address::generate(&env);
         let payer = Address::generate(&env);
@@ -1098,14 +1127,14 @@ mod test {
             env.mock_all_auths();
 
             let iln_id = env.register_contract(None, MockIln);
-            let dist_id = env.register_contract(None, IlnDistribution);
+            let dist_id = Address::generate(&env);
             let dist = IlnDistributionClient::new(&env, &dist_id);
             let iln = MockIlnClient::new(&env, &iln_id);
 
             let gov_token_id = env.register_stellar_asset_contract_v2(dist_id.clone());
             let token = TokenClient::new(&env, &gov_token_id.address());
 
-            dist.initialize(&iln_id, &gov_token_id.address());
+            env.register_at(&dist_id, IlnDistribution, (iln_id.clone(), gov_token_id.address()));
 
             let participant = Address::generate(&env);
 

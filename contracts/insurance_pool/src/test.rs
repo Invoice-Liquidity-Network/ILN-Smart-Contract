@@ -22,9 +22,7 @@ fn setup() -> Setup {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register_contract(None, InsurancePool);
-    let client = InsurancePoolClient::new(&env, &contract_id);
-
+    
     let admin = Address::generate(&env);
     let lp = Address::generate(&env);
 
@@ -35,7 +33,8 @@ fn setup() -> Setup {
     let token_client = TokenClient::new(&env, &token_address);
     let token_admin = StellarAssetClient::new(&env, &token_address);
 
-    client.initialize(&admin, &COVERAGE, &token_address);
+    let contract_id = env.register(InsurancePool, (admin.clone(), COVERAGE, token_address.clone()));
+    let client = InsurancePoolClient::new(&env, &contract_id);
 
     Setup {
         env,
@@ -179,14 +178,38 @@ fn initialize_sets_coverage_and_zero_balance() {
     assert_eq!(s.client.get_token_address(), s.token_client.address.clone());
 }
 
+/// Issue #1447: after constructor deployment the old `initialize` entry
+/// point is absent (default build) or returns `AlreadyInitialized`
+/// (`legacy-init` build); either way a front-runner cannot take admin.
 #[test]
-fn initialize_is_single_shot() {
+fn initialize_cannot_run_after_constructor() {
+    use soroban_sdk::IntoVal;
     let s = setup();
     let other = Address::generate(&s.env);
-    let res = s
-        .client
-        .try_initialize(&other, &COVERAGE, &s.token_client.address);
-    assert_eq!(res, Err(Ok(InsuranceError::AlreadyInitialized)));
+    let res = s.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &s.client.address,
+        &soroban_sdk::Symbol::new(&s.env, "initialize"),
+        soroban_sdk::vec![
+            &s.env,
+            other.into_val(&s.env),
+            (COVERAGE * 2).into_val(&s.env),
+            s.token_client.address.into_val(&s.env),
+        ],
+    );
+    assert!(res.is_err());
+    assert_eq!(s.client.get_coverage(), COVERAGE);
+}
+
+#[test]
+fn constructor_rejects_non_positive_coverage() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(InsurancePool, (admin.clone(), 0_i128, token.clone()));
+    }));
+    assert!(res.is_err(), "zero coverage must abort the deployment");
 }
 
 #[test]

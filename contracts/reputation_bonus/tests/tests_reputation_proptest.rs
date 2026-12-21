@@ -26,9 +26,8 @@ fn rep_bonus_event_strategy() -> impl Strategy<Value = RepBonusEvent> {
 fn setup_reputation_bonus_env(env: &Env) -> (ReputationBonusContractClient<'static>, Address, Address) {
     env.mock_all_auths();
     let admin = Address::generate(env);
-    let contract_id = env.register_contract(None, ReputationBonusContract);
+    let contract_id = env.register(ReputationBonusContract, (admin.clone(),));
     let client = ReputationBonusContractClient::new(env, &contract_id);
-    client.init(&admin);
 
     let config = Config {
         high_rep_threshold: 80,

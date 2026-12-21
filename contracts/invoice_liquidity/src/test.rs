@@ -11,6 +11,17 @@ use soroban_sdk::{
 // Test helpers — shared setup used across all tests
 // ----------------------------------------------------------------
 
+/// Issue #1447: deploy a standalone ILN instance through its constructor,
+/// with fresh admin and token addresses. For tests that only need a
+/// contract storage context (`env.as_contract`) or a pristine instance.
+pub fn register_iln(env: &Env) -> Address {
+    let admin = Address::generate(env);
+    let usdc = env.register_stellar_asset_contract_v2(Address::generate(env)).address();
+    let eurc = env.register_stellar_asset_contract_v2(Address::generate(env)).address();
+    let xlm = env.register_stellar_asset_contract_v2(Address::generate(env)).address();
+    env.register(InvoiceLiquidityContract, (admin, usdc, eurc, xlm))
+}
+
 /// All the actors and contract references a test needs
 pub struct TestEnv {
     pub env: Env,
@@ -55,7 +66,7 @@ pub fn setup() -> TestEnv {
     // Payer needs enough to settle the invoice
     token_admin.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = Address::generate(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // Fund the contract treasury so it can cover defaults
@@ -66,7 +77,11 @@ pub fn setup() -> TestEnv {
     let xlm_address = xlm_contract_id.address();
 
     // Initialize with mock USDC, EURC and mock XLM SAC addresses
-    contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+    env.register_at(
+        &contract_id,
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone()),
+    );
 
     // ---- Set ledger timestamp to a known baseline ----
     let mut ledger_info = env.ledger().get();

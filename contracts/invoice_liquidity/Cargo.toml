@@ -8,6 +8,11 @@ publish = false
 [lib]
 crate-type = ["lib", "cdylib"]
 
+[features]
+# Issue #1447: re-enables the pre-constructor `initialize` entry point for
+# instances deployed before __constructor existed. Testnet only.
+legacy-init = []
+
 [dependencies]
 insurance_pool = { path = "../insurance_pool", version = "0.1.0" }
 soroban-sdk = { workspace = true }

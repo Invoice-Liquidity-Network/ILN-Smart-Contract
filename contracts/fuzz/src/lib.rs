@@ -30,17 +30,18 @@ mod tests {
         let usdc_contract_id = env.register_stellar_asset_contract_v2(usdc_admin.clone());
         let usdc_address = usdc_contract_id.address();
 
-        // Deploy and initialise the ILN contract
-        let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-        let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
         let xlm_admin = Address::generate(&env);
         let xlm_contract_id = env.register_stellar_asset_contract_v2(xlm_admin);
         let xlm_address = xlm_contract_id.address();
 
         let eurc_address = Address::generate(&env);
 
-        contract.initialize(&usdc_admin, &usdc_address, &eurc_address, &xlm_address);
+        // Deploy the ILN contract; __constructor initializes it (Issue #1447)
+        let contract_id = env.register(
+            InvoiceLiquidityContract,
+            (usdc_admin.clone(), usdc_address.clone(), eurc_address, xlm_address),
+        );
+        let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
         // Fix ledger timestamp to a known baseline
         let mut ledger_info = env.ledger().get();
@@ -143,15 +144,17 @@ mod tests {
         ) {
             let env = Env::default();
             env.mock_all_auths();
-            let contract_id = env.register_contract(None, GovContract);
-            let gov = GovContractClient::new(&env, &contract_id);
-
-            // Initialize gov contract
+            // Deploy gov contract; __constructor initializes it (Issue #1447)
             let iln_contract = Address::generate(&env);
             let dist_contract = Address::generate(&env);
+            let rep_contract = Address::generate(&env);
             let admin = Address::generate(&env);
             let token = Address::generate(&env);
-            let _ = gov.try_initialize(&iln_contract, &dist_contract, &token, &admin, &10_000);
+            let contract_id = env.register(
+                GovContract,
+                (iln_contract, dist_contract, rep_contract, token, admin, 10_000_i128),
+            );
+            let gov = GovContractClient::new(&env, &contract_id);
 
             let voter_payload = if voter_is_contract {
                 AddressPayload::ContractIdHash(BytesN::from_array(&env, &voter_bytes))
@@ -170,15 +173,17 @@ mod tests {
         ) {
             let env = Env::default();
             env.mock_all_auths();
-            let contract_id = env.register_contract(None, GovContract);
-            let gov = GovContractClient::new(&env, &contract_id);
-
-            // Initialize gov contract
+            // Deploy gov contract; __constructor initializes it (Issue #1447)
             let iln_contract = Address::generate(&env);
             let dist_contract = Address::generate(&env);
+            let rep_contract = Address::generate(&env);
             let admin = Address::generate(&env);
             let token = Address::generate(&env);
-            let _ = gov.try_initialize(&iln_contract, &dist_contract, &token, &admin, &10_000);
+            let contract_id = env.register(
+                GovContract,
+                (iln_contract, dist_contract, rep_contract, token, admin, 10_000_i128),
+            );
+            let gov = GovContractClient::new(&env, &contract_id);
 
             let delegator = AddressPayload::AccountIdPublicKeyEd25519(BytesN::from_array(&env, &delegator_bytes)).to_address(&env);
             let delegate = AddressPayload::AccountIdPublicKeyEd25519(BytesN::from_array(&env, &delegate_bytes)).to_address(&env);
@@ -277,7 +282,7 @@ mod tests {
 
             let mut ledger_info = env.ledger().get();
             ledger_info.timestamp = timestamp;
-            ledger_info.sequence_number = ledger_sequence as u64;
+            ledger_info.sequence_number = ledger_sequence;
             env.ledger().set(ledger_info);
 
             // Should never panic, even with arbitrary prices/timestamps/sequences
@@ -295,7 +300,7 @@ mod tests {
 
             let mut ledger_info = env.ledger().get();
             ledger_info.timestamp = timestamp;
-            ledger_info.sequence_number = ledger_sequence as u64;
+            ledger_info.sequence_number = ledger_sequence;
             env.ledger().set(ledger_info);
 
             // Negative prices must be rejected
@@ -315,7 +320,7 @@ mod tests {
             let mut ledger_info = env.ledger().get();
             ledger_info.timestamp = timestamp1;
             ledger_info.sequence_number = 100;
-            env.ledger().set(ledger_info);
+            env.ledger().set(ledger_info.clone());
 
             let _ = record_observation(&env, &token, price1, timestamp1, 100);
 
@@ -342,8 +347,8 @@ mod tests {
 
             for (idx, &price) in prices.iter().enumerate() {
                 ledger_info.timestamp = current_timestamp;
-                ledger_info.sequence_number = current_ledger as u64;
-                env.ledger().set(ledger_info);
+                ledger_info.sequence_number = current_ledger;
+                env.ledger().set(ledger_info.clone());
 
                 let result = record_observation(&env, &token, price, current_timestamp, current_ledger);
 
@@ -392,7 +397,7 @@ mod tests {
             for env in [&env1, &env2] {
                 let mut ledger_info = env.ledger().get();
                 ledger_info.timestamp = timestamp;
-                ledger_info.sequence_number = ledger_sequence as u64;
+                ledger_info.sequence_number = ledger_sequence;
                 env.ledger().set(ledger_info);
             }
 
@@ -415,7 +420,7 @@ mod tests {
             let mut ledger_info = env.ledger().get();
             ledger_info.timestamp = 1000;
             ledger_info.sequence_number = 100;
-            env.ledger().set(ledger_info);
+            env.ledger().set(ledger_info.clone());
 
             let _ = record_observation(&env, &token, price, 1000, 100);
 

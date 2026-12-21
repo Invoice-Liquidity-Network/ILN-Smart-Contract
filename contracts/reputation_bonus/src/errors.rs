@@ -12,4 +12,7 @@ pub enum ContractError {
     ConfigErrorInvalidMinDiscountRate = 6,
     RateErrorArithmeticUnderflow = 7,
     RateErrorArithmeticOverflow = 8,
+    /// Issue #1447: the legacy `init` entry point was called on an
+    /// instance that already has an admin (e.g. set by `__constructor`).
+    AlreadyInitialized = 9,
 }

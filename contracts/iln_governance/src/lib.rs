@@ -484,7 +484,10 @@ impl GovContract {
 
     // ── Initialise ────────────────────────────────────────────────
 
-    pub fn initialize(
+    /// Issue #1447: one-time initialization, run atomically with deployment,
+    /// so no front-runner can pick the ILN/distribution/reputation addresses,
+    /// the governance token or the admin before the deployer does.
+    pub fn __constructor(
         env: Env,
         iln_contract: Address,
         distribution_contract: Address,
@@ -493,59 +496,15 @@ impl GovContract {
         admin: Address,
         gov_token_total_supply: i128,
     ) -> Result<(), GovernanceError> {
-        if env.storage().instance().has(&StorageKey::IlnContract) {
-            return Err(GovernanceError::AlreadyInitialized);
-        }
-        env.storage()
-            .instance()
-            .set(&StorageKey::IlnContract, &iln_contract);
-        env.storage()
-            .instance()
-            .set(&StorageKey::DistributionContract, &distribution_contract);
-        env.storage().instance().set(
-            &StorageKey::ReputationBonusContract,
-            &reputation_bonus_contract,
-        );
-        env.storage()
-            .instance()
-            .set(&StorageKey::GovToken, &gov_token);
-        env.storage().instance().set(&StorageKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&StorageKey::VetoPowerEnabled, &true);
-        env.storage()
-            .instance()
-            .set(&StorageKey::MinQuorumBps, &DEFAULT_MIN_QUORUM_BPS);
-        env.storage().instance().set(
-            &StorageKey::MaxDelegationDepth,
-            &DEFAULT_MAX_DELEGATION_DEPTH,
-        );
-        env.storage()
-            .instance()
-            .set(&StorageKey::ProposalCount, &0_u64);
-        // Issue #622: total_supply used to be a caller-supplied argument to
-        // execute_proposal, letting any caller inflate or deflate it to
-        // manipulate quorum. soroban-sdk 21.x's token::Client has no
-        // total_supply() query (SEP-41's TokenInterface/StellarAssetInterface
-        // don't expose one), so a live on-chain read isn't available here —
-        // instead this value is seeded at initialize time and can only be
-        // updated afterwards via set_gov_token_total_supply, which requires
-        // the same iln_contract authorization as set_min_quorum_bps /
-        // set_min_proposal_balance. It is no longer settable by whoever
-        // happens to call execute_proposal.
-        env.storage()
-            .instance()
-            .set(&StorageKey::GovTokenTotalSupply, &gov_token_total_supply);
-
-        env.events().publish(
-            (Symbol::new(&env, "initialized"), admin.clone()),
-            GovernanceInitialized {
-                iln_contract,
-                gov_token,
-                admin,
-            },
-        );
-        Ok(())
+        Self::init_state(
+            &env,
+            iln_contract,
+            distribution_contract,
+            reputation_bonus_contract,
+            gov_token,
+            admin,
+            gov_token_total_supply,
+        )
     }
 
     /// Returns the configured minimum quorum in bps (e.g. 1000 = 10%).
@@ -2026,6 +1985,101 @@ impl GovContract {
         } else {
             env.storage().persistent().set(&key, &updated);
         }
+    }
+}
+
+
+impl GovContract {
+    fn init_state(
+        env: &Env,
+        iln_contract: Address,
+        distribution_contract: Address,
+        reputation_bonus_contract: Address,
+        gov_token: Address,
+        admin: Address,
+        gov_token_total_supply: i128,
+    ) -> Result<(), GovernanceError> {
+        if env.storage().instance().has(&StorageKey::IlnContract) {
+            return Err(GovernanceError::AlreadyInitialized);
+        }
+        env.storage()
+            .instance()
+            .set(&StorageKey::IlnContract, &iln_contract);
+        env.storage()
+            .instance()
+            .set(&StorageKey::DistributionContract, &distribution_contract);
+        env.storage().instance().set(
+            &StorageKey::ReputationBonusContract,
+            &reputation_bonus_contract,
+        );
+        env.storage()
+            .instance()
+            .set(&StorageKey::GovToken, &gov_token);
+        env.storage().instance().set(&StorageKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&StorageKey::VetoPowerEnabled, &true);
+        env.storage()
+            .instance()
+            .set(&StorageKey::MinQuorumBps, &DEFAULT_MIN_QUORUM_BPS);
+        env.storage().instance().set(
+            &StorageKey::MaxDelegationDepth,
+            &DEFAULT_MAX_DELEGATION_DEPTH,
+        );
+        env.storage()
+            .instance()
+            .set(&StorageKey::ProposalCount, &0_u64);
+        // Issue #622: total_supply used to be a caller-supplied argument to
+        // execute_proposal, letting any caller inflate or deflate it to
+        // manipulate quorum. soroban-sdk 21.x's token::Client has no
+        // total_supply() query (SEP-41's TokenInterface/StellarAssetInterface
+        // don't expose one), so a live on-chain read isn't available here —
+        // instead this value is seeded at initialize time and can only be
+        // updated afterwards via set_gov_token_total_supply, which requires
+        // the same iln_contract authorization as set_min_quorum_bps /
+        // set_min_proposal_balance. It is no longer settable by whoever
+        // happens to call execute_proposal.
+        env.storage()
+            .instance()
+            .set(&StorageKey::GovTokenTotalSupply, &gov_token_total_supply);
+
+        env.events().publish(
+            (Symbol::new(env, "initialized"), admin.clone()),
+            GovernanceInitialized {
+                iln_contract,
+                gov_token,
+                admin,
+            },
+        );
+        Ok(())
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `initialize` entry point,
+/// kept so instances deployed before constructors existed can still be
+/// brought up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Returns `AlreadyInitialized` once the constructor has run.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl GovContract {
+    pub fn initialize(
+        env: Env,
+        iln_contract: Address,
+        distribution_contract: Address,
+        reputation_bonus_contract: Address,
+        gov_token: Address,
+        admin: Address,
+        gov_token_total_supply: i128,
+    ) -> Result<(), GovernanceError> {
+        Self::init_state(
+            &env,
+            iln_contract,
+            distribution_contract,
+            reputation_bonus_contract,
+            gov_token,
+            admin,
+            gov_token_total_supply,
+        )
     }
 }
 

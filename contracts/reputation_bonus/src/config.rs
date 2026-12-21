@@ -34,6 +34,10 @@ pub fn get_admin(env: &Env) -> Result<Address, ConfigError> {
         .ok_or(ConfigError::Unauthorized)
 }
 
+pub fn has_admin(env: &Env) -> bool {
+    env.storage().instance().has(&ConfigKey::Admin)
+}
+
 pub fn set_admin(env: &Env, admin: &Address) {
     env.storage().instance().set(&ConfigKey::Admin, admin);
 }

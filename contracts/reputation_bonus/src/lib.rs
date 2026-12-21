@@ -7,7 +7,7 @@ pub mod invoice;
 pub mod rate_logic;
 pub mod reputation;
 
-use crate::config::{get_config, set_admin, set_config, update_config, Config};
+use crate::config::{get_config, has_admin, set_admin, set_config, update_config, Config};
 use crate::errors::ContractError;
 use crate::events::{emit_config_set, emit_initialized};
 use crate::invoice::{handle_default, mark_paid, submit_invoice, Invoice};
@@ -19,9 +19,13 @@ pub struct ReputationBonusContract;
 
 #[contractimpl]
 impl ReputationBonusContract {
-    pub fn init(env: Env, admin: Address) {
-        set_admin(&env, &admin);
-        emit_initialized(&env, &admin);
+    /// Issue #1447: one-time initialization, run atomically with deployment.
+    ///
+    /// Because the constructor executes inside the same host operation that
+    /// creates the contract instance, no other transaction can observe the
+    /// contract un-initialized and claim the admin slot first.
+    pub fn __constructor(env: Env, admin: Address) {
+        Self::init_state(&env, &admin);
     }
 
     pub fn set_config(env: Env, config: Config) -> Result<(), ContractError> {
@@ -84,5 +88,28 @@ impl ReputationBonusContract {
 
     pub fn handle_default(env: Env, invoice_id: u64) -> Result<(), ContractError> {
         handle_default(&env, invoice_id)
+    }
+}
+
+impl ReputationBonusContract {
+    fn init_state(env: &Env, admin: &Address) {
+        set_admin(env, admin);
+        emit_initialized(env, admin);
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `init` entry point, kept
+/// so instances deployed before constructors existed can still be brought
+/// up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Rejected once an admin is set, including by `__constructor`.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl ReputationBonusContract {
+    pub fn init(env: Env, admin: Address) -> Result<(), ContractError> {
+        if has_admin(&env) {
+            return Err(ContractError::AlreadyInitialized);
+        }
+        Self::init_state(&env, &admin);
+        Ok(())
     }
 }

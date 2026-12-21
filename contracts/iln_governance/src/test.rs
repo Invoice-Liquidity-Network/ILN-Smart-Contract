@@ -111,7 +111,7 @@ fn setup() -> GovTestEnv {
     let iln_contract = env.register_contract(None, MockIln);
     let dist_contract = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
+    let contract_id = Address::generate(&env);
     let contract = GovContractClient::new(&env, &contract_id);
 
     // Issue #704: register the real reputation_bonus contract (not a mock)
@@ -121,22 +121,25 @@ fn setup() -> GovTestEnv {
     // update_config with itself (env.current_contract_address()) as the
     // caller — contracts authorize as themselves automatically for
     // cross-contract calls they make, with no separate signature needed.
-    let rep_contract_id = env.register_contract(None, ReputationBonusContract);
+    let rep_contract_id = env.register(ReputationBonusContract, (contract_id.clone(),));
     let rep_contract = ReputationBonusContractClient::new(&env, &rep_contract_id);
-    rep_contract.init(&contract_id);
     rep_contract.set_config(&RepBonusConfig {
         high_rep_threshold: 700,
         bonus_bps: 100,
         min_discount_rate_bps: 50,
     });
 
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract_id,
-        &token_addr,
-        &admin,
-        &10_000,
+    env.register_at(
+        &contract_id,
+        GovContract,
+        (
+            iln_contract.clone(),
+            dist_contract.clone(),
+            rep_contract_id.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
     );
 
     let mut ledger = env.ledger().get();
@@ -259,17 +262,29 @@ fn test_proposal_action_remove_token_stored_correctly() {
     assert_eq!(p.action_type, ProposalAction::RemoveToken(token_addr));
 }
 
+/// Issue #1447: after constructor deployment the old `initialize` entry
+/// point is absent (default build) or returns `AlreadyInitialized`
+/// (`legacy-init` build).
 #[test]
-#[should_panic]
-fn test_double_initialize_rejected() {
+fn test_initialize_cannot_run_after_constructor() {
     let t = setup();
-    let iln = Address::generate(&t.env);
-    let dist = Address::generate(&t.env);
-    let rep = Address::generate(&t.env);
-    let token = Address::generate(&t.env);
-    let admin = Address::generate(&t.env);
-    t.contract
-        .initialize(&iln, &dist, &rep, &token, &admin, &10_000);
+    let supply_before = t.contract.get_gov_token_total_supply();
+    let attacker = Address::generate(&t.env);
+    let res = t.env.try_invoke_contract::<(), soroban_sdk::Error>(
+        &t.contract.address,
+        &Symbol::new(&t.env, "initialize"),
+        vec![
+            &t.env,
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            attacker.into_val(&t.env),
+            10_000_i128.into_val(&t.env),
+        ],
+    );
+    assert!(res.is_err());
+    assert_eq!(t.contract.get_gov_token_total_supply(), supply_before);
 }
 
 #[test]
@@ -1237,12 +1252,21 @@ fn test_non_admin_veto_fails() {
     let admin = Address::generate(&env);
     let non_admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-
+    
     // Initialize using mock_all_auths scoped to setup only.
     env.mock_all_auths();
-    contract.initialize(&iln_id, &dist_id, &rep_id, &token_addr, &admin, &10_000);
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_id.clone(),
+            dist_id.clone(),
+            rep_id.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
+    );
+    let contract = GovContractClient::new(&env, &contract_id);
 
     let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
     gov_token_admin.mint(&non_admin, &1_000);
@@ -2309,11 +2333,20 @@ fn test_set_quadratic_voting_enabled_requires_iln_auth() {
     let rep_id = env.register_contract(None, MockIln);
     let admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-
+    
     env.mock_all_auths();
-    contract.initialize(&iln_id, &dist_id, &rep_id, &token_addr, &admin, &10_000);
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_id.clone(),
+            dist_id.clone(),
+            rep_id.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
+    );
+    let contract = GovContractClient::new(&env, &contract_id);
 
     // No auths mocked on this second client — require_auth on the ILN
     // contract address must reject an arbitrary caller.
@@ -2352,16 +2385,18 @@ fn setup_with_failing_iln() -> FailingGovTestEnv {
     let dist_contract = env.register_contract(None, MockIln);
     let rep_contract = env.register_contract(None, MockIln);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract,
-        &token_addr,
-        &admin,
-        &11_000,
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_contract.clone(),
+            dist_contract.clone(),
+            rep_contract.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            11_000_i128,
+        ),
     );
+    let contract = GovContractClient::new(&env, &contract_id);
 
     FailingGovTestEnv {
         env,
@@ -2709,33 +2744,17 @@ fn test_set_min_proposal_deposit_rejects_negative() {
     assert_eq!(res, Err(Ok(GovernanceError::InvalidProposalDeposit)));
 }
 
-// ── #844: pre-init call tests ─────────────────────────────────────
+// ── #844 / #1447: no pre-init window ──────────────────────────────
 
+/// With `__constructor`, a governance instance can no longer exist in an
+/// un-initialized state: a deployment without constructor args is
+/// rejected. The `NotInitialized` paths remain only for legacy testnet
+/// instances (see docs/initialization-hardening.md).
 #[test]
-fn test_pre_init_calls_return_not_initialized() {
+fn test_deploy_without_constructor_args_is_rejected() {
     let env = Env::default();
-    let contract_addr = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_addr);
-
-    // All admin-gated functions must return NotInitialized before initialize().
-    assert_eq!(
-        contract.try_set_min_quorum_bps(&100),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_set_min_proposal_balance(&100),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_set_gov_token_total_supply(&1000),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_set_quadratic_voting_enabled(&true),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
-    assert_eq!(
-        contract.try_disable_veto_power(),
-        Err(Ok(GovernanceError::NotInitialized))
-    );
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.register(GovContract, ());
+    }));
+    assert!(res.is_err());
 }

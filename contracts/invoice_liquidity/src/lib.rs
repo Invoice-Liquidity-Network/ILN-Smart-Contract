@@ -118,103 +118,20 @@ pub struct InvoiceLiquidityContract;
 #[contractimpl]
 impl InvoiceLiquidityContract {
     // ------------------------------------------------------------
-    // initialize (multi-token aware)
+    // __constructor (multi-token aware) — Issue #1447
     // ------------------------------------------------------------
-    /// Access: Anyone
-    pub fn initialize(
+    /// One-time initialization, run atomically with deployment so no
+    /// front-runner can choose the admin or the token set.
+    ///
+    /// Access: the deployer (runs once, inside the deploy operation)
+    pub fn __constructor(
         env: Env,
         admin: Address,
         usdc_token: Address,
         eurc_token: Address,
         xlm_token: Address,
     ) -> Result<(), ContractError> {
-        if env
-            .storage()
-            .instance()
-            .has(&crate::storage::DataKey::InvoiceCount)
-        {
-            return Err(ContractError::AlreadyInitialized);
-        }
-
-        env.storage()
-            .instance()
-            .set(&crate::storage::DataKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&crate::storage::DataKey::FeeRate, &0_u32);
-        env.storage()
-            .instance()
-            .set(&crate::storage::DataKey::MaxDiscountRate, &5000_u32);
-
-        if !env.storage().instance().has(&StorageKey::NextInvoiceId) {
-            env.storage()
-                .instance()
-                .set(&StorageKey::NextInvoiceId, &1_u64);
-        }
-
-        // Initialize config with token addresses
-        let initial_config = crate::config::Config {
-            high_rep_threshold: 70,
-            bonus_bps: 100,
-            min_discount_rate_bps: 100,
-            decay_rate_bps: 50,
-            decay_period_ledgers: 10000,
-            dispute_timeout_ledgers: 10000,
-            xlm_sac_address: xlm_token.clone(),
-            usdc_sac_address: usdc_token.clone(),
-            eurc_sac_address: eurc_token.clone(),
-            price_oracle: None,
-            max_oracle_age_ledgers: DEFAULT_MAX_ORACLE_AGE_LEDGERS,
-        };
-        crate::storage::set_config(&env, &initial_config);
-
-        // approve first token (USDC: 6 decimals)
-        // approve initial tokens
-        env.storage().persistent().set(
-            &crate::storage::DataKey::ApprovedToken(usdc_token.clone()),
-            &true,
-        );
-
-        env.storage().persistent().set(
-            &crate::storage::DataKey::ApprovedToken(eurc_token.clone()),
-            &true,
-        );
-        env.storage().persistent().set(
-            &crate::storage::DataKey::TokenDecimals(usdc_token.clone()),
-            &6_u32,
-        );
-
-        // approve native XLM SAC (7 decimals)
-        env.storage().persistent().set(
-            &crate::storage::DataKey::ApprovedToken(xlm_token.clone()),
-            &true,
-        );
-        env.storage().persistent().set(
-            &crate::storage::DataKey::TokenDecimals(xlm_token.clone()),
-            &7_u32,
-        );
-
-        let mut list: Vec<Address> = Vec::new(&env);
-        list.push_back(usdc_token);
-        list.push_back(xlm_token);
-        list.push_back(eurc_token);
-
-        env.storage()
-            .persistent()
-            .set(&crate::storage::DataKey::TokenList, &list);
-
-        env.events().publish(
-            (Symbol::new(&env, "initialized"), admin.clone()),
-            ContractInitialized {
-                admin,
-                usdc_token: list.get(0).unwrap(),
-                xlm_token: list.get(1).unwrap(),
-                eurc_token: list.get(2).unwrap(),
-                timestamp: env.ledger().timestamp(),
-            },
-        );
-
-        Ok(())
+        Self::init_state(&env, admin, usdc_token, eurc_token, xlm_token)
     }
 
     // ------------------------------------------------------------
@@ -3473,6 +3390,121 @@ impl InvoiceLiquidityContract {
     }
 }
 
+impl InvoiceLiquidityContract {
+    fn init_state(
+        env: &Env,
+        admin: Address,
+        usdc_token: Address,
+        eurc_token: Address,
+        xlm_token: Address,
+    ) -> Result<(), ContractError> {
+        // The pre-#1447 guard checked `InvoiceCount`, which nothing ever
+        // writes, so `initialize` could be called again to replace the
+        // admin. `Admin` is always set below, so key the guard on it.
+        if env.storage().instance().has(&crate::storage::DataKey::Admin) {
+            return Err(ContractError::AlreadyInitialized);
+        }
+
+        env.storage()
+            .instance()
+            .set(&crate::storage::DataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&crate::storage::DataKey::FeeRate, &0_u32);
+        env.storage()
+            .instance()
+            .set(&crate::storage::DataKey::MaxDiscountRate, &5000_u32);
+
+        if !env.storage().instance().has(&StorageKey::NextInvoiceId) {
+            env.storage()
+                .instance()
+                .set(&StorageKey::NextInvoiceId, &1_u64);
+        }
+
+        // Initialize config with token addresses
+        let initial_config = crate::config::Config {
+            high_rep_threshold: 70,
+            bonus_bps: 100,
+            min_discount_rate_bps: 100,
+            decay_rate_bps: 50,
+            decay_period_ledgers: 10000,
+            dispute_timeout_ledgers: 10000,
+            xlm_sac_address: xlm_token.clone(),
+            usdc_sac_address: usdc_token.clone(),
+            eurc_sac_address: eurc_token.clone(),
+            price_oracle: None,
+            max_oracle_age_ledgers: DEFAULT_MAX_ORACLE_AGE_LEDGERS,
+        };
+        crate::storage::set_config(env, &initial_config);
+
+        // approve first token (USDC: 6 decimals)
+        // approve initial tokens
+        env.storage().persistent().set(
+            &crate::storage::DataKey::ApprovedToken(usdc_token.clone()),
+            &true,
+        );
+
+        env.storage().persistent().set(
+            &crate::storage::DataKey::ApprovedToken(eurc_token.clone()),
+            &true,
+        );
+        env.storage().persistent().set(
+            &crate::storage::DataKey::TokenDecimals(usdc_token.clone()),
+            &6_u32,
+        );
+
+        // approve native XLM SAC (7 decimals)
+        env.storage().persistent().set(
+            &crate::storage::DataKey::ApprovedToken(xlm_token.clone()),
+            &true,
+        );
+        env.storage().persistent().set(
+            &crate::storage::DataKey::TokenDecimals(xlm_token.clone()),
+            &7_u32,
+        );
+
+        let mut list: Vec<Address> = Vec::new(env);
+        list.push_back(usdc_token);
+        list.push_back(xlm_token);
+        list.push_back(eurc_token);
+
+        env.storage()
+            .persistent()
+            .set(&crate::storage::DataKey::TokenList, &list);
+
+        env.events().publish(
+            (Symbol::new(env, "initialized"), admin.clone()),
+            ContractInitialized {
+                admin,
+                usdc_token: list.get(0).unwrap(),
+                xlm_token: list.get(1).unwrap(),
+                eurc_token: list.get(2).unwrap(),
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+}
+
+/// Testnet-only (Issue #1447): the pre-constructor `initialize` entry point,
+/// kept so instances deployed before constructors existed can still be
+/// brought up. Compiled only with `--features legacy-init`; never ship it to
+/// mainnet. Returns `AlreadyInitialized` once the constructor has run.
+#[cfg(feature = "legacy-init")]
+#[contractimpl]
+impl InvoiceLiquidityContract {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        usdc_token: Address,
+        eurc_token: Address,
+        xlm_token: Address,
+    ) -> Result<(), ContractError> {
+        Self::init_state(&env, admin, usdc_token, eurc_token, xlm_token)
+    }
+}
+
 // ----------------------------------------------------------------
 // TOKEN HELPERS
 // ----------------------------------------------------------------
@@ -3711,6 +3743,8 @@ mod tests_storage_layout;
 mod tests_mev_mitigation;
 // Issue #invoice-count: get_invoice_count underflow safety
 mod tests_invoice_count;
+// Issue #1447: initialization via __constructor
+mod tests_constructor;
 // Issue #batch-reputation: batch_submit increments invoices_submitted
 mod tests_batch_submit_reputation;
 // Issue #pause-checks: expire_invoice and appeal_default pause guards

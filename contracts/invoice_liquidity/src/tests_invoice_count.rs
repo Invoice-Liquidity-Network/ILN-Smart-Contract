@@ -42,15 +42,17 @@ fn setup_count() -> CountTestEnv {
 
     token_admin_client.mint(&payer, &(INVOICE_AMOUNT * 10));
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     let xlm_admin = Address::generate(&env);
     let xlm_id = env.register_stellar_asset_contract_v2(xlm_admin);
     let xlm_addr = xlm_id.address();
     let eurc_addr = Address::generate(&env);
 
-    contract.initialize(&usdc_admin, &usdc_addr, &eurc_addr, &xlm_addr);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (usdc_admin.clone(), usdc_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+    );
+    let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;
@@ -82,18 +84,17 @@ fn submit_one(t: &CountTestEnv) -> u64 {
 // ── Pre-initialization safety ────────────────────────────────────────────────
 
 #[test]
-fn test_get_invoice_count_on_uninitialized_contract_returns_zero() {
-    // Register a *new* contract but do NOT call initialize — simulates a
-    // freshly deployed contract before any setup transaction.
+fn test_get_invoice_count_on_fresh_deployment_returns_zero() {
+    // A freshly deployed contract (constructor run, no invoices yet).
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+    let contract_id = crate::test::register_iln(&env);
     let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     // Must not panic (no underflow on u64) and must return 0.
     let count = contract.get_invoice_count();
-    assert_eq!(count, 0, "Uninitialized contract should report 0 invoices");
+    assert_eq!(count, 0, "Fresh deployment should report 0 invoices");
 }
 
 // ── Post-initialization, zero invoices ───────────────────────────────────────

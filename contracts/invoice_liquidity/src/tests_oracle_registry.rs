@@ -93,11 +93,13 @@ fn setup_env_no_mock_auths() -> (
     let xlm_contract = env.register_stellar_asset_contract_v2(xlm_admin.clone());
     let xlm_address = xlm_contract.address();
 
-    let contract_id = env.register_contract(None, InvoiceLiquidityContract);
-    let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
-
+    
     env.mock_all_auths();
-    client.initialize(&admin, &token_address, &token_address, &xlm_address);
+    let contract_id = env.register(
+        InvoiceLiquidityContract,
+        (admin.clone(), token_address.clone(), token_address.clone(), xlm_address.clone()),
+    );
+    let client = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
     let mut ledger = env.ledger().get();
     ledger.timestamp = 1_700_000_000;

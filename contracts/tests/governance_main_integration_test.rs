@@ -139,10 +139,12 @@ fn setup() -> GovIntegrationEnv {
     let xlm_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let xlm_addr = xlm_id.address();
 
-    let iln_id = env.register_contract(None, InvoiceLiquidityContract);
-    let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
-    let eurc_addr = Address::generate(&env);
-    iln.initialize(&admin, &payment_token_addr, &eurc_addr, &xlm_addr);
+        let eurc_addr = Address::generate(&env);
+        let iln_id = env.register(
+            InvoiceLiquidityContract,
+            (admin.clone(), payment_token_addr.clone(), eurc_addr.clone(), xlm_addr.clone()),
+        );
+        let iln = InvoiceLiquidityContractClient::new(&env, &iln_id);
 
     // ── Governance contract ───────────────────────────────────────────────
     // Distribution and reputation_bonus contracts aren't exercised by these
@@ -150,16 +152,18 @@ fn setup() -> GovIntegrationEnv {
     // generated placeholder addresses are sufficient.
     let dist_addr = Address::generate(&env);
     let rep_bonus_addr = Address::generate(&env);
-    let governance_id = env.register_contract(None, GovContract);
-    let governance = GovContractClient::new(&env, &governance_id);
-    governance.initialize(
-        &iln_id,
-        &dist_addr,
-        &rep_bonus_addr,
-        &gov_token_addr,
-        &admin,
-        &GOV_TOTAL_SUPPLY,
+    let governance_id = env.register(
+        GovContract,
+        (
+            iln_id.clone(),
+            dist_addr.clone(),
+            rep_bonus_addr.clone(),
+            gov_token_addr.clone(),
+            admin.clone(),
+            GOV_TOTAL_SUPPLY,
+        ),
     );
+    let governance = GovContractClient::new(&env, &governance_id);
 
     // Fix ledger timestamp.
     let mut ledger = env.ledger().get();

@@ -54,16 +54,18 @@ fn setup_benchmark_env() -> BaseBenchEnv {
     let rep_contract = env.register_contract(None, MockIlnBench);
     let admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract,
-        &token_addr,
-        &admin,
-        &10_000,
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_contract.clone(),
+            dist_contract.clone(),
+            rep_contract.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
     );
+    let contract = GovContractClient::new(&env, &contract_id);
 
     BaseBenchEnv {
         env,

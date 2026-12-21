@@ -56,11 +56,20 @@ mod tests {
         let xlm_token_addr = xlm_token.address();
 
         // Deploy the main contract
-        let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+        let contract_id = Address::generate(&env);
         let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
         // Initialize the contract
-        contract.initialize(&admin1, &usdc_token_addr, &eurc_token_addr, &xlm_token_addr);
+        env.register_at(
+            &contract_id,
+            InvoiceLiquidityContract,
+            (
+                admin1.clone(),
+                usdc_token_addr.clone(),
+                eurc_token_addr.clone(),
+                xlm_token_addr.clone(),
+            ),
+        );
 
         TestEnv {
             env,
