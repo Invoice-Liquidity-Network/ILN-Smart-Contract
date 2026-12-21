@@ -3758,6 +3758,8 @@ mod tests_mev_mitigation;
 mod tests_invoice_count;
 // Issue #1447: initialization via __constructor
 mod tests_constructor;
+// Issue #1448: raw-XDR event snapshots (byte compatibility of events)
+mod tests_event_snapshots;
 // Issue #batch-reputation: batch_submit increments invoices_submitted
 mod tests_batch_submit_reputation;
 // Issue #pause-checks: expire_invoice and appeal_default pause guards

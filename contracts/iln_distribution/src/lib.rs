@@ -1553,3 +1553,5 @@ mod tests_distribution_proptest;
 mod tests_emission_budget;
 #[cfg(test)]
 mod tests_reward_accounting;
+#[cfg(test)]
+mod tests_event_snapshots;

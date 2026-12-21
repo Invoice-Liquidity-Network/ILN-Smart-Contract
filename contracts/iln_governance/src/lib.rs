@@ -2226,4 +2226,6 @@ impl GovContract {
 #[cfg(test)]
 mod test;
 #[cfg(test)]
+mod tests_event_snapshots;
+#[cfg(test)]
 mod tests_benchmarks;

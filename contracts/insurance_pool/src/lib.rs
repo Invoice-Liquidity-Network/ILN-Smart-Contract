@@ -24,6 +24,8 @@ mod insurance_interface;
 mod claim_prioritization;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod tests_event_snapshots;
 
 pub use insurance_interface::{
     InsurancePoolInterface, InsurancePoolInterfaceClient, INSURANCE_INTERFACE_VERSION,

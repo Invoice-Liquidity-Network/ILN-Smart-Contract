@@ -74,21 +74,21 @@ use mock_iln_failing::MockIlnFailing;
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
-struct GovTestEnv {
-    env: Env,
-    contract: GovContractClient<'static>,
-    gov_token: TokenClient<'static>,
-    gov_token_admin: StellarAssetClient<'static>,
+pub(crate) struct GovTestEnv {
+    pub(crate) env: Env,
+    pub(crate) contract: GovContractClient<'static>,
+    pub(crate) gov_token: TokenClient<'static>,
+    pub(crate) gov_token_admin: StellarAssetClient<'static>,
     #[allow(dead_code)]
-    iln_contract: Address,
-    rep_contract: ReputationBonusContractClient<'static>,
-    voter_a: Address,
-    voter_b: Address,
-    proposer: Address,
-    admin: Address,
+    pub(crate) iln_contract: Address,
+    pub(crate) rep_contract: ReputationBonusContractClient<'static>,
+    pub(crate) voter_a: Address,
+    pub(crate) voter_b: Address,
+    pub(crate) proposer: Address,
+    pub(crate) admin: Address,
 }
 
-fn setup() -> GovTestEnv {
+pub(crate) fn setup() -> GovTestEnv {
     let env = Env::default();
     env.mock_all_auths();
 
