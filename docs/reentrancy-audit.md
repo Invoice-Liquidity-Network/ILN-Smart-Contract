@@ -17,12 +17,36 @@ a vulnerability: no exploitable reentrancy was found.
 | # | Layer | Where | Reachable through a hostile callee? |
 |---|-------|-------|-------------------------------------|
 | 1 | Soroban host refuses to invoke a contract that is already on the call stack (default reentry mode). Applies to reads as well as writes. | Host | **Yes** — fires first |
-| 2 | `ReentrancyLock` instance-storage flag; `lock_reentrancy` returns `ContractError::Reentrancy` (37) if held. | [`access.rs`](../contracts/invoice_liquidity/src/access.rs) | No, while layer 1 holds. Tested by forcing the lock. |
+| 2 | `ReentrancyLock` instance-storage flag, taken and released only through `with_reentrancy_lock`; returns `ContractError::Reentrancy` (37) if held. | [`access.rs`](../contracts/invoice_liquidity/src/access.rs) | No, while layer 1 holds. Tested by forcing the lock. |
 | 3 | Checks-effects-interactions: invoice status / `amount_funded` are saved before most outgoing transfers. | [`lib.rs`](../contracts/invoice_liquidity/src/lib.rs) | n/a |
 
 Layer 2 is defense-in-depth. Because layer 1 rejects a hostile re-entry before
 ILN code runs, hostile-callee tests assert the *outcome* and intentionally do
 not assert that error code 37 was produced.
+
+### The `with_reentrancy_lock` wrapper (Issue #1438)
+
+Every locked entry point runs its body as
+`with_reentrancy_lock(&env, || { ... })`. The wrapper takes the lock (failing
+with `Reentrancy` before any other check, exactly as before), runs the body,
+and clears the lock on **every** return — `Ok` and `Err`, including the
+early `return Ok(())` of a partial `mark_paid`. No entry point calls
+`unlock_reentrancy` directly, so a success path can no longer forget it and
+leave the lock set (which would freeze all six entry points until an
+upgrade). Clearing on `Err` is redundant with the host rollback but keeps the
+invariant independent of it.
+
+The flag stays in instance storage rather than temporary storage: the
+instance entry is already in every invocation's footprint, and moving the key
+would change the storage layout with no behavioural gain, since the wrapper
+guarantees the flag never outlives the invocation that set it.
+
+Tests: `tests_reentrancy_guard.rs` asserts the lock is clear after a successful
+call of each locked entry point (`fund_invoice` partial and full,
+`cancel_invoice`, `mark_paid` partial and full, `claim_default`,
+`resolve_dispute`, `claim_pending_payout`), that each one returns
+`Reentrancy` while the lock is held (even when paused), and that a nested
+`with_reentrancy_lock` returns `Reentrancy`.
 
 ## 2. External call sites
 
@@ -49,7 +73,7 @@ never be the reason a re-entry fails).
 | Interrupted: pool re-enters then aborts | `aborting_insurance_pool_does_not_block_or_double_apply_default` | Default still completes once (pool call is `try_*`); lock released |
 | Unauthorized: non-funder with hostile pool wired | `non_funder_cannot_claim_default_even_with_hostile_pool_wired` | `Unauthorized`; pool never reached; no state change |
 | Lock held (layer 2) | `locked_guard_rejects_every_guarded_entry_point_without_side_effects` | All six guarded entry points return `Reentrancy`; no state change; lock stays held; releasing it restores normal operation |
-| Stale / failed calls | `failed_calls_never_leave_the_lock_held` | Early error returns that skip `unlock_reentrancy` still leave the lock free, because Soroban reverts the whole invocation including the lock write |
+| Stale / failed calls | `failed_calls_never_leave_the_lock_held` | Error returns leave the lock free: `with_reentrancy_lock` clears it, and Soroban also reverts the whole invocation including the lock write |
 
 ## 4. Failure behaviour
 

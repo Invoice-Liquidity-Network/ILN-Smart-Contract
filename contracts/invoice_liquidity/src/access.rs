@@ -111,10 +111,50 @@ pub fn lock_reentrancy(env: &Env) -> Result<(), ContractError> {
 }
 
 /// Deactivate the reentrancy lock.
+///
+/// Entry points must not call this directly — use [`with_reentrancy_lock`],
+/// which pairs it with the lock on every exit path (Issue #1438).
 pub fn unlock_reentrancy(env: &Env) {
     env.storage()
         .instance()
         .set(&StorageKey::ReentrancyLock, &false);
+}
+
+/// Whether the reentrancy lock is currently held.
+pub fn is_reentrancy_locked(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&StorageKey::ReentrancyLock)
+        .unwrap_or(false)
+}
+
+/// Issue #1438: run `body` while holding the reentrancy lock, and always
+/// clear the lock before returning — on `Ok` *and* on `Err`.
+///
+/// This replaces hand-paired `lock_reentrancy` / `unlock_reentrancy` calls,
+/// where a single success path that forgot to unlock would leave the lock
+/// set and freeze every locked entry point (fund, settle, cancel, default,
+/// dispute resolution, pending-payout claims) until an upgrade. On `Err` the
+/// host rolls back the lock write anyway; clearing it here as well keeps the
+/// invariant independent of that rollback (e.g. for nested `try_` callers).
+///
+/// Error precedence is unchanged: taking the lock is still the first check
+/// (a nested call still fails with `Reentrancy` before anything else), and
+/// `body` keeps its own check order.
+///
+/// The lock stays in instance storage rather than temporary storage: the
+/// instance entry is already in every invocation's footprint, so this adds
+/// no ledger entry, and moving the key would change the storage layout for
+/// no behavioural gain — the wrapper guarantees the flag never outlives the
+/// invocation that set it.
+pub fn with_reentrancy_lock<T>(
+    env: &Env,
+    body: impl FnOnce() -> Result<T, ContractError>,
+) -> Result<T, ContractError> {
+    lock_reentrancy(env)?;
+    let result = body();
+    unlock_reentrancy(env);
+    result
 }
 
 // ----------------------------------------------------------------
