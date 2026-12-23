@@ -72,6 +72,7 @@ The [SCF technical narrative](scf-technical-narrative.md) points here instead of
 | Document | Description |
 |----------|-------------|
 | [SDK Integration Guide](sdk-integration.md) | TypeScript examples for contract interactions. |
+| [Invoice Error Decision Table](invoice-error-decision-table.md) | Per-code wallet mapping: originating operation, user meaning, retryability class, and the read view or party that resolves it. |
 | [SDK README](../sdk/README.md) | Package usage for `@iln/sdk`. |
 | [Oracle Design](oracle-design.md) | Optional payer-verification oracle model. |
 | [Oracle Integration](oracle-integration.md) | Deploying and registering compatible oracles. |
