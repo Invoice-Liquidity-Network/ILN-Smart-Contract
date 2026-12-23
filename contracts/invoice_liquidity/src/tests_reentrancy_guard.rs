@@ -127,20 +127,25 @@ fn locked_entry_points_reject_while_lock_is_held() {
         lock_reentrancy(&t.env).unwrap();
     });
 
-    let r = Err(Ok(ContractError::Reentrancy));
-    assert_eq!(t.contract.try_fund_invoice(&t.funder, &id, &AMOUNT, &false), r);
-    assert_eq!(t.contract.try_cancel_invoice(&id), r);
-    assert_eq!(t.contract.try_mark_paid(&id, &AMOUNT), r);
-    assert_eq!(t.contract.try_claim_default(&t.funder, &id), r);
-    assert_eq!(
+    // The `try_*` wrappers do not agree on their `Ok` payload —
+    // `fund_invoice` and the cancel/mark/claim entry points return `()`,
+    // `claim_pending_payout` returns `i128` — so the expected error is
+    // spelled out per call instead of bound once to a shared `r`.
+    macro_rules! rejected {
+        ($call:expr) => {
+            assert_eq!($call, Err(Ok(ContractError::Reentrancy)));
+        };
+    }
+
+    rejected!(t.contract.try_fund_invoice(&t.funder, &id, &AMOUNT, &false));
+    rejected!(t.contract.try_cancel_invoice(&id));
+    rejected!(t.contract.try_mark_paid(&id, &AMOUNT));
+    rejected!(t.contract.try_claim_default(&t.funder, &id));
+    rejected!(
         t.contract
-            .try_resolve_dispute(&id, &BytesN::from_array(&t.env, &[2u8; 32]), &2),
-        r
+            .try_resolve_dispute(&id, &BytesN::from_array(&t.env, &[2u8; 32]), &2)
     );
-    assert_eq!(
-        t.contract.try_claim_pending_payout(&t.funder, &t.token.address),
-        r
-    );
+    rejected!(t.contract.try_claim_pending_payout(&t.funder, &t.token.address));
 
     t.env.as_contract(&t.contract.address, || {
         unlock_reentrancy(&t.env);

@@ -5,7 +5,7 @@ use soroban_sdk::{contracttype, Address, BytesN, Env, Symbol};
 /// In Soroban SDK 21.x, `Option<BytesN<32>>` doesn't implement the required
 /// ScVal conversion traits, so we use this wrapper enum instead.
 #[contracttype]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReferralCode {
     None,
     Present(BytesN<32>),
@@ -1550,8 +1550,9 @@ pub fn set_lp_score(env: &Env, lp: &Address, score: u32) {
 // `clear_fund_queue_state` cannot drift from the keys these helpers write
 // (Issue #1440). Re-exported here for existing `invoice::` imports.
 pub use crate::storage::{
-    clear_fund_queue_state, get_fund_queue, get_fund_queue_opened_at, get_queue_resolution,
-    save_fund_queue, save_queue_resolution, try_set_fund_queue_opened_at,
+    clear_fund_queue_state, get_fund_queue, get_fund_queue_opened_at, get_fund_queue_ttl_margins,
+    get_queue_resolution, get_queue_resolved_at, reopen_fund_queue, save_fund_queue,
+    save_queue_resolution, try_set_fund_queue_opened_at, FundQueueTtlMargins,
 };
 // Contract stats helpers
 // ----------------------------------------------------------------
