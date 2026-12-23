@@ -163,7 +163,7 @@ pub struct Invoice {
 }
 
 #[contracttype]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvoiceParams {
     pub freelancer: Address,
     pub payer: Address,
