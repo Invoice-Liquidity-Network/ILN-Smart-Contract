@@ -4,6 +4,11 @@
 
 This document maps every path through which ILN contracts receive, hold, transfer or withdraw tokens, the authorization each path requires, the storage that tracks the obligation, and the test or invariant that protects it. It improves repository assurance. **It does not replace an independent professional audit.** See [§5](#5-reserved-for-professional-audit).
 
+> **Evidence status (Issue #1429).** Test names cited here were checked by
+> `scripts/verify-closed-issues.sh`; see
+> [verification-matrix.md § Test evidence cited in audit documents](verification-matrix.md#test-evidence-cited-in-audit-documents).
+> `test_err_overfunding_rejected` is in a module that is not compiled; every other cited test ran and passed on the matrix commit. Only citations marked *Passes* there count as executed evidence.
+
 ## 1. How custody works
 
 - **One pooled balance per token.** `invoice_liquidity` holds every invoice's funds in a single token balance per asset. There are no per-invoice sub-accounts. Per-invoice obligations live only in storage (`Invoice.amount_funded`, `Invoice.amount_paid`, `InvoiceFunders`). A payout that is not backed by its own invoice's deposits is therefore paid from other users' funds, and no token-level check would notice.

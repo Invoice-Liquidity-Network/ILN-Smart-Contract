@@ -125,7 +125,8 @@ check fails if a row exists in one place but not the other.
 | [InvoiceTransferred](#invoicetransferred) | `transfer_invoice` |
 | [LPPositionTransferred](#lppositiontransferred) | `transfer_lp_position` |
 | [InvoiceCancelled](#invoicecancelled) | `cancel_invoice` |
-| [InvoiceExpired](#invoiceexpired) | `expire_invoice`, expiry detected inline in `fund_invoice`/`mark_paid` |
+| [InvoiceExpired](#invoiceexpired) | `expire_invoice` only (Issue #1430: a failed call cannot emit it) |
+| [PartialFundingExpired](#partialfundingexpired) | `expire_invoice` on a past-due `PartiallyFunded` invoice (Issue #1431) |
 | [InvoicePartiallyPaid](#invoicepartiallypaid) | `mark_paid` (partial) |
 | [InvoicePaid](#invoicepaid) | `mark_paid` (full) |
 | [InvoiceDefaulted](#invoicedefaulted) | `claim_default` |
@@ -165,11 +166,11 @@ State-changing functions and their event coverage (✅ = emits an event,
 | `join_fund_queue` | ✅ `FundRequested` |
 | `resolve_fund_queue` | ✅ `FundQueueResolved` |
 | `recover_fund_queue` | ✅ `FundQueueRecovered` |
-| `fund_invoice` | ✅ `InvoiceFunded` (+ `InvoiceExpired` if expiry detected, + `InvoiceNftTransferred`) |
+| `fund_invoice` | ✅ `InvoiceFunded` (+ `InvoiceNftTransferred`); a past-due invoice is rejected with `InvoiceExpired` and emits nothing |
 | `transfer_invoice` | ✅ `InvoiceTransferred` |
 | `transfer_lp_position` | ✅ `LPPositionTransferred` |
 | `cancel_invoice` | ✅ `InvoiceCancelled` (+ `FundQueueRecovered` if queue keys existed) |
-| `expire_invoice` | ✅ `InvoiceExpired` (+ `FundQueueRecovered` if queue keys existed) |
+| `expire_invoice` | ✅ `InvoiceExpired`; for a `PartiallyFunded` invoice first `PartialFundingExpired` (+ `FundQueueRecovered` if queue keys existed, + `InvoiceNftBurned`, + `PayoutEscrowed` per frozen funder) |
 | `mark_paid` | ✅ `InvoicePartiallyPaid` or `InvoicePaid` (+ `PayerSettlementScored` and `InvoiceNftBurned` on full payment) |
 | `set_late_settlement_params` | ✅ `ParameterUpdated` (`late_grace_period_secs`, `late_penalty_points`) |
 | `claim_yield` | 🔍 pure computation over existing invoice state; no storage write |
@@ -424,6 +425,27 @@ Example: a 300 bps discount with 30 days to due gives `3762` (≈37.6% APR).
 | `invoice_id` | `u64` | Invoice identifier |
 | `freelancer` | `Address` | Freelancer |
 | `status` | `InvoiceStatus` | `Expired` |
+
+Emitted only by `expire_invoice`. `update_invoice`, `convert_invoice_token`
+and `fund_invoice` reject a past-due invoice with `InvoiceExpired` but, as
+failed invocations, commit no state and no events (Issue #1430).
+
+### PartialFundingExpired
+
+Topics `("partial_expired", invoice_id)`. Emitted by `expire_invoice` when a
+`PartiallyFunded` invoice is expired after its due date (Issue #1431), before
+the `InvoiceExpired` event for the same invoice. Each funder was refunded
+exactly what it transferred in (`fund_amount - floor(fund_amount * rate /
+10_000)`), paid directly or escrowed via `PayoutEscrowed`.
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| `invoice_id` | `u64` | Invoice identifier |
+| `freelancer` | `Address` | Freelancer |
+| `token` | `Address` | Invoice token |
+| `amount_funded` | `i128` | Face value of the partial tranches at expiry |
+| `refunded_total` | `i128` | Sum paid or escrowed back to the funders |
+| `funder_count` | `u32` | Number of funders refunded |
 
 ### InvoicePartiallyPaid
 

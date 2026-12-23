@@ -124,14 +124,18 @@ if amount > remaining {
 ### Invariant B3: Total LP Payout == Amount Paid - Protocol Fee
 **Property:** When an invoice is fully paid, the sum of all LP payouts equals `invoice.amount - protocol_fee`.
 
-**Enforcement:** Proportional distribution at `src/lib.rs:1607-1614`:
+**Enforcement:** Proportional distribution in `compute_settlement` (`src/lib.rs`),
+computed before any state write in `mark_paid`:
 ```rust
 for i in 0..funders.len() {
-    let (funder_addr, fund_amt) = funders.get(i).unwrap();
-    let funder_share = distribute_amount.checked_mul(fund_amt).unwrap_or(0) / invoice.amount;
+    let (funder_addr, fund_amt) = funders.get(i).ok_or(ContractError::FunderIndexOutOfBounds)?;
+    // floor(distribute * fund_amt / amount); overflow is ArithmeticOverflow, not 0 (Issue #1432)
+    let share = mul_div(distribute_amount, fund_amt, invoice.amount)?;
     // ...
 }
 ```
+Truncation means the sum of shares can fall short of `amount - protocol_fee` by
+under one base unit per funder (INV-FEE8); it never exceeds it.
 
 ### Invariant B4: No Double-Claim on Default
 **Property:** An invoice can only transition to `Defaulted` once. Subsequent `claim_default` calls fail.

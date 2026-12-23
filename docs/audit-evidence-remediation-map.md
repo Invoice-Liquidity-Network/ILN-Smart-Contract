@@ -11,6 +11,11 @@ Baseline evidence:
 Regression harness: `contracts/tests/audit_regression_test.rs`
 (`cargo test -p invoice_liquidity --test audit_regression_test`).
 
+> **Evidence status (Issue #1429).** Test names cited here were checked by
+> `scripts/verify-closed-issues.sh`; see
+> [verification-matrix.md § Test evidence cited in audit documents](verification-matrix.md#test-evidence-cited-in-audit-documents).
+> `tests_oracle_freshness.rs` (the `test_1046_*`, `test_1052_*`, `test_1053_*` cases and `prop_1052_*`/`prop_1053_*`) is not compiled, so those rows have no executed evidence; `test_1049_*` and `test_1050_*` match no test at all. Only citations marked *Passes* there count as executed evidence.
+
 ## 1. Control map
 
 | ID | Audit evidence | Gap found at baseline | Control (code) | Fail-closed behaviour | Test(s) |
@@ -186,7 +191,7 @@ recorded health state agreed with the (wrong) funding decision.
 | Future region bounded | no — up to `u32::MAX` read as age 0 | yes — the bound now holds across the full `u32` ledger range |
 | `max_oracle_age_ledgers == 0` escape hatch | disables the check | unchanged — still disables the check (short-circuit before the future-region test) |
 | Gate ⇄ health-snapshot agreement | same formula, so consistently wrong on future data | both call the shared rule, so the funding decision and the recorded health snapshot cannot disagree |
-| Boundary coverage | interior scenarios only | `tests_oracle_freshness.rs` Tests 13–21: last-fresh / first-stale / one-past, one-ledger walk across the boundary, `u32` range ends, escape hatch applied to futures, future-dated data end-to-end (funded-path → `OracleDataStale`; `verify=false` path → funds), health snapshot at the future boundary, plus two proptests (reference-formula equivalence; monotonicity as the ledger advances) |
+| Boundary coverage | interior scenarios only | `tests_oracle_freshness.rs` **(#1429: not compiled, never ran)** Tests 13–21: last-fresh / first-stale / one-past, one-ledger walk across the boundary, `u32` range ends, escape hatch applied to futures, future-dated data end-to-end (funded-path → `OracleDataStale`; `verify=false` path → funds), health snapshot at the future boundary, plus two proptests (reference-formula equivalence; monotonicity as the ledger advances) |
 
 **Behaviour.** The freshness predicate is extracted to
 `oracle_registry::is_oracle_data_stale`, which returns `false` immediately when
@@ -261,7 +266,7 @@ reliable monotonic progress indicator.
 | First read (no snapshot) | accepted | accepted — monotonicity is defined relative to a recorded baseline |
 | Oracle swap / failover | n/a | not compared: the predicate only fires for the **same** oracle address, so a failover oracle starting on an older timeline is not a false positive |
 | Interaction with #1050 | future-dated data already stale | unchanged — the regression gate runs first, then the shared freshness predicate |
-| Regression coverage | — | `tests_oracle_freshness.rs` `test_1052_*` (first read, equal re-read, regression rejected, gate-requires-verification, ledger lower-bound `0`, different-oracle non-regression) plus `prop_1052_regression_iff_strictly_older_for_same_oracle` |
+| Regression coverage | — | `tests_oracle_freshness.rs` **(#1429: not compiled, never ran)** `test_1052_*` (first read, equal re-read, regression rejected, gate-requires-verification, ledger lower-bound `0`, different-oracle non-regression) plus `prop_1052_regression_iff_strictly_older_for_same_oracle` |
 
 **Behaviour.** A new shared predicate,
 `oracle_registry::is_oracle_data_timestamp_regression(env, feed_type, token,
@@ -306,7 +311,7 @@ for live verification — indefinitely, at no cost, just by not advancing.
 | Interaction with #1050 | a re-served value eventually ages out of the window | unchanged — the freshness rule still applies; the duplicate bound additionally rejects a value that stays frozen *while still fresh* |
 | Writes back | n/a | a rejected `fund_invoice` rolls its health write back, so a rejected duplicate never advances the streak — the gate stays shut until the oracle actually advances (no "reset by retrying") |
 | Monitoring | — | `check_oracle_health` (never errors) records every duplicate as-is, so keepers can watch the streak build before funding starts failing |
-| Coverage | — | `tests_oracle_freshness.rs` `test_1053_*` (up-to-bound accepted, over-bound rejected, boundary at `cap - 1` / `cap`, advance resets, gate-requires-verification, different-oracle non-duplicate) plus `prop_1053_duplicate_predicate_matches_streak_bound` |
+| Coverage | — | `tests_oracle_freshness.rs` **(#1429: not compiled, never ran)** `test_1053_*` (up-to-bound accepted, over-bound rejected, boundary at `cap - 1` / `cap`, advance resets, gate-requires-verification, different-oracle non-duplicate) plus `prop_1053_duplicate_predicate_matches_streak_bound` |
 
 **Behaviour.** A new shared predicate,
 `oracle_registry::is_oracle_data_duplicate_update(env, feed_type, token, oracle,
@@ -354,7 +359,7 @@ point, and an unrestricted entry point reduces it to fail-open.
 | Feeder configurability / rotation | n/a — no feeder concept | persisted feeder address; re-pointing it immediately revokes the previous feeder |
 | Funding impact (`require_oracle_verification = true`) | anyone could open the funding gate for any payer | only the configured feeder can |
 | Interface contract | trait docs described the requirement loosely | trait docs state the MUST contract (set feeder → `require_auth()` → reject-if-unset); enforced by the reference implementation |
-| Regression coverage | none | `oracle_integration_test.rs`: success, unconfigured, unauthorized-signer under **real auth** (`setup_real_auth`, no `mock_all_auths`), feeder rotation; `tests_oracle_freshness.rs` `test_1046_*`: feeder-authorized update opens the gate, gate only applies when oracle required, freshness ageing + boundary walk of feeder data, feeder revocation |
+| Regression coverage | none | `oracle_integration_test.rs`: success, unconfigured, unauthorized-signer under **real auth** (`setup_real_auth`, no `mock_all_auths`), feeder rotation; `tests_oracle_freshness.rs` **(#1429: not compiled, never ran)** `test_1046_*`: feeder-authorized update opens the gate, gate only applies when oracle required, freshness ageing + boundary walk of feeder data, feeder revocation |
 | Cost measured | unmeasured | `tests_benchmarks.rs` `benchmark_oracle_feeder_update_authorization` — unrestricted vs feeder-authorized write table, both budget-checked |
 
 **Behaviour.** The ILN contract is **unchanged**: it never calls
@@ -688,7 +693,7 @@ is implied by the citation, only the corrected reference.
 | Error precedence | documented per issue | documented as the fixed order `CircuitOpen → TimestampRegression → DuplicateUpdate → Stale → Unverified`, reached by the shared helper and therefore identical for the gate and the diagnostic |
 | Rejection atomicity | implied by Soroban rollback semantics | tested: a rejected `fund_invoice` leaves the invoice `Pending` **and** rolls back the health snapshot it wrote (the reason the #1049 diagnostic must be the never-erroring path) |
 | Authorization interaction | not stated together | tested: oracle verification is a *precondition*, never a substitute for the funder's `require_auth` — with authorizations stripped, `fund_invoice` still fails |
-| Regression coverage | per-issue suites only (`test_1049_*`, `test_1050_*`, `test_1052_*`, `test_1053_*`, `test_1054_*`, `test_1055_*`) | `tests_oracle_registry.rs` `test_1056_*` (9 cases) covering success, the fail-open exception, unverified, quorum disagreement, the exact staleness ledger boundary, frozen/duplicate, rejection atomicity, gate/diagnostic agreement, and the authorization interaction |
+| Regression coverage | per-issue suites only (`test_1049_*`, `test_1050_*` (#1429: no such tests exist), `test_1052_*`, `test_1053_*`, `test_1054_*`, `test_1055_*`) | `tests_oracle_registry.rs` `test_1056_*` (9 cases) covering success, the fail-open exception, unverified, quorum disagreement, the exact staleness ledger boundary, frozen/duplicate, rejection atomicity, gate/diagnostic agreement, and the authorization interaction |
 | Cost measured | unchanged code path | no new branch — the gate and its per-branch cost are already measured by `benchmark_compromised_feeder_rejection_paths` (#1054) and `benchmark_oracle_verification_diagnostic_events` (#1049); see §17/§16 and [`benchmarks.md`](benchmarks.md) |
 
 **Behaviour.** This issue adds **no new contract behaviour** — it documents and

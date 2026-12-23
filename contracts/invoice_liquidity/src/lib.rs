@@ -2486,11 +2486,11 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
         require_submitter_by_id(&env, &freelancer, invoice_id)?;
 
+        // Issue #1430: refuse only. Writing `Expired` here would be rolled back
+        // with the Err anyway; `expire_invoice` is the path to `Expired`.
         if invoice.status == InvoiceStatus::Pending
             && env.ledger().timestamp() >= u64::from(invoice.due_date)
         {
-            invoice.status = InvoiceStatus::Expired;
-            save_invoice(&env, &invoice);
             return Err(ContractError::InvoiceExpired);
         }
 
@@ -2573,10 +2573,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
             }
         }
 
-        // Check if invoice is expired (mirroring update_invoice logic)
+        // Check if invoice is expired (mirroring update_invoice logic).
+        // Issue #1430: refuse only; `expire_invoice` is the path to `Expired`.
         if env.ledger().timestamp() >= u64::from(invoice.due_date) {
-            invoice.status = InvoiceStatus::Expired;
-            save_invoice(&env, &invoice);
             return Err(ContractError::InvoiceExpired);
         }
 
@@ -2615,9 +2614,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     /// `Pending` invoice that is already past its due date) are surfaced as
     /// the exact same typed `Err` the real call would return, since those
     /// make the invoice itself unpreviewable, independent of which token is
-    /// proposed. `convert_invoice_token` mutates a stale `Pending` invoice
-    /// to `Expired` as a side effect of that same check; this preview only
-    /// reports the outcome and never writes it.
+    /// proposed. Neither this preview nor `convert_invoice_token` writes
+    /// `Expired` (Issue #1430); `expire_invoice` does.
     ///
     /// Token-level outcomes (the proposed token missing from the governance
     /// allowlist, or missing registered decimals) do not error — they are
@@ -3368,20 +3366,16 @@ data: FundQueueRecovered {
                 }
             }
 
-            if invoice.status == InvoiceStatus::Pending
-                && env.ledger().timestamp() > u64::from(invoice.due_date)
+            // Issues #1430 / #1431: the due date is the funding cutoff for both
+            // Pending and PartiallyFunded invoices. Nothing is written here: an
+            // Err rolls back every storage write and event, so a past-due
+            // invoice only reaches `Expired` through `expire_invoice` (which
+            // also refunds any partial funders).
+            if matches!(
+                invoice.status,
+                InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded
+            ) && env.ledger().timestamp() > u64::from(invoice.due_date)
             {
-                invoice.status = InvoiceStatus::Expired;
-                save_invoice(&env, &invoice);
-                InvoiceExpiredEvent {
-                    invoice_id: invoice.id,
-                    data: InvoiceExpired {
-                        invoice_id: invoice.id,
-                        freelancer: invoice.freelancer.clone(),
-                        status: invoice.status.clone(),
-                    },
-                }
-                .publish(&env);
                 return Err(ContractError::InvoiceExpired);
             }
 
@@ -3426,11 +3420,17 @@ data: FundQueueRecovered {
 
             // Issue #1443: amounts are in the token's native precision; the
             // transfer and the accounting below both use `fund_amount`.
-            let fund_discount = fund_amount
-                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                .unwrap_or(0)
-                / 10_000;
-            let cost = fund_amount.saturating_sub(fund_discount);
+            // Issue #1432: both amounts this call can move are computed (and
+            // overflow-checked) before any transfer or state write.
+            let cost = tranche_cost(fund_amount, invoice.discount_rate)?;
+            let freelancer_payout = if prospective_funded == invoice.amount {
+                invoice
+                    .amount
+                    .checked_sub(bps_of(invoice.amount, invoice.discount_rate)?)
+                    .ok_or(ContractError::ArithmeticOverflow)?
+            } else {
+                0
+            };
 
             // Issue #1072: a frozen funder gets a typed error rather than an
             // opaque transfer trap. If this funding completes the invoice, the
@@ -3469,14 +3469,7 @@ data: FundQueueRecovered {
             invoice::adjust_outstanding_principal(&env, &invoice.token, fund_amount)?;
 
             if invoice.amount_funded == invoice.amount {
-                // Fully funded — pay out to freelancer
-                let discount_amount = invoice
-                    .amount
-                    .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                    .unwrap_or(0)
-                    / 10_000;
-                let freelancer_payout = invoice.amount.saturating_sub(discount_amount);
-
+                // Fully funded — pay out to freelancer (amount computed above).
                 token_safety::transfer_out_strict(
                     &env,
                     &invoice.token,
@@ -3772,33 +3765,8 @@ data: FundQueueRecovered {
             match invoice.status {
                 InvoiceStatus::Pending => {}
                 InvoiceStatus::PartiallyFunded => {
-                    let funders = get_invoice_funders(&env, invoice_id);
-                    // CEI: update state before external token transfers
-                    invoice.status = InvoiceStatus::Cancelled;
-                    save_invoice(&env, &invoice);
-                    // Issue #1363: the funded tranche is being refunded in full,
-                    // so it stops being outstanding exposure for this token.
-                    invoice::adjust_outstanding_principal(
-                        &env,
-                        &invoice.token,
-                        -invoice.amount_funded,
-                    )?;
-                    for i in 0..funders.len() {
-                        let (funder_addr, fund_amt) = funders.get(i).unwrap();
-                        let fund_discount = fund_amt
-                            .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                            .unwrap_or(0)
-                            / 10_000;
-                        let refund = fund_amt.saturating_sub(fund_discount);
-                        token_safety::pay_or_escrow(
-                            &env,
-                            &invoice.token,
-                            &funder_addr,
-                            refund,
-                            invoice_id,
-                            token_safety::PayoutReason::CancellationRefund,
-                        )?;
-                    }
+                    // Issue #1431: same refund path as a past-due expiry.
+                    close_partially_funded(&env, &mut invoice, InvoiceStatus::Cancelled)?;
                 }
                 InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
                 InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
@@ -3833,48 +3801,88 @@ data: FundQueueRecovered {
     /// Access: Anyone
     ///
     /// Lifecycle invariants (docs/invoice-lifecycle-invariants.md):
-    /// `Pending -> Expired` (terminal) once `now > due_date`; permissionless
-    /// but state-gated, and never applies to a funded invoice [ST-4].
+    /// `Pending|PartiallyFunded -> Expired` (terminal) once `now > due_date`;
+    /// permissionless but state-gated, and never applies to a fully funded
+    /// invoice [ST-4]. This is the only way to reach `Expired` (Issue #1430).
+    ///
+    /// Issue #1431: a past-due `PartiallyFunded` invoice can no longer be
+    /// funded, so expiring it refunds every partial funder exactly what it
+    /// paid (the same path as `cancel_invoice`), releases the outstanding
+    /// principal, burns the position NFT, clears the fund queue and emits
+    /// `PartialFundingExpired` before the usual `InvoiceExpired`.
     pub fn expire_invoice(env: Env, invoice_id: u64) -> Result<(), ContractError> {
-        if is_paused(&env) {
-            return Err(ContractError::ContractPaused);
-        }
+        with_reentrancy_lock(&env, || {
+            if is_paused(&env) {
+                return Err(ContractError::ContractPaused);
+            }
 
-        if !invoice_exists(&env, invoice_id) {
-            return Err(ContractError::InvoiceNotFound);
-        }
+            let mut invoice =
+                try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
 
-        let mut invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+            // Status before time, so an invoice that can never expire reports
+            // why (e.g. `AlreadyPaid`) rather than `NotYetDefaulted`.
+            match invoice.status {
+                InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {}
+                InvoiceStatus::Funded => return Err(ContractError::AlreadyFunded),
+                InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+                InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+                InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+                InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+                InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+                InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+            }
 
-        if env.ledger().timestamp() <= u64::from(invoice.due_date) {
-            return Err(ContractError::NotYetDefaulted);
-        }
+            if env.ledger().timestamp() <= u64::from(invoice.due_date) {
+                return Err(ContractError::NotYetDefaulted);
+            }
 
-        match invoice.status {
-            InvoiceStatus::Pending => {
-                invoice.status = InvoiceStatus::Expired;
-                save_invoice(&env, &invoice);
-                InvoiceExpiredEvent {
+            if invoice.status == InvoiceStatus::PartiallyFunded {
+                let (refunded_total, funder_count) =
+                    close_partially_funded(&env, &mut invoice, InvoiceStatus::Expired)?;
+                crate::nft::sync_nft_state(&env, invoice_id)?;
+                // Same purge (and event) `recover_fund_queue` performs for a
+                // terminal invoice, done inline so no queue state lingers.
+                let resolution = get_queue_resolution(&env, invoice_id);
+                if clear_fund_queue_state(&env, invoice_id).1 {
+                    crate::events::FundQueueRecoveredEvent {
+                        invoice_id,
+                        data: FundQueueRecovered {
+                            invoice_id,
+                            evicted_lp: resolution,
+                            remaining_lps: 0,
+                            purged: true,
+                        },
+                    }
+                    .publish(&env);
+                }
+                PartialFundingExpiredEvent {
                     invoice_id: invoice.id,
-                    data: InvoiceExpired {
+                    data: PartialFundingExpired {
                         invoice_id: invoice.id,
                         freelancer: invoice.freelancer.clone(),
-                        status: invoice.status.clone(),
+                        token: invoice.token.clone(),
+                        amount_funded: invoice.amount_funded,
+                        refunded_total,
+                        funder_count,
                     },
                 }
                 .publish(&env);
-                Ok(())
+            } else {
+                invoice.status = InvoiceStatus::Expired;
+                save_invoice(&env, &invoice);
             }
-            InvoiceStatus::PartiallyFunded | InvoiceStatus::Funded => {
-                Err(ContractError::AlreadyFunded)
+
+            InvoiceExpiredEvent {
+                invoice_id: invoice.id,
+                data: InvoiceExpired {
+                    invoice_id: invoice.id,
+                    freelancer: invoice.freelancer.clone(),
+                    status: invoice.status.clone(),
+                },
             }
-            InvoiceStatus::Paid => Err(ContractError::AlreadyPaid),
-            InvoiceStatus::Defaulted => Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Appealed => Err(ContractError::InvoiceAppealed),
-            InvoiceStatus::Disputed => Err(ContractError::InvoiceDisputed),
-            InvoiceStatus::Expired => Err(ContractError::InvoiceExpired),
-            InvoiceStatus::Cancelled => Err(ContractError::AlreadyCancelled),
-        }
+            .publish(&env);
+            Ok(())
+        })
     }
 
     // ------------------------------------------------------------
@@ -3934,6 +3942,16 @@ data: FundQueueRecovered {
                 .get(0)
                 .ok_or(ContractError::FunderIndexOutOfBounds)?;
 
+            // Issue #1432: on full settlement every fee and payout is computed
+            // here, before the first state write or transfer, so an overflow
+            // is `ArithmeticOverflow` with no side effect rather than a silent
+            // zero fee / zero funder share.
+            let settlement = if amount == remaining {
+                Some(compute_settlement(&env, &invoice, &funders)?)
+            } else {
+                None
+            };
+
             let token = token_client(&env, &invoice.token);
             let contract_address = env.current_contract_address();
 
@@ -3956,7 +3974,7 @@ data: FundQueueRecovered {
             token.transfer(&invoice.payer, &contract_address, &amount);
 
             // If not fully paid, save and emit partial event
-            if invoice.amount_paid < invoice.amount {
+            let Some(settlement) = settlement else {
                 save_invoice(&env, &invoice);
                 crate::nft::sync_nft_state(&env, invoice_id)?;
                 InvoicePartiallyPaidEvent {
@@ -3972,12 +3990,12 @@ data: FundQueueRecovered {
                 }
                 .publish(&env);
                 return Ok(());
-            }
+            };
 
             // --- FULL PAYMENT LOGIC ---
-            // Calculate protocol fee using tiered fee rate if configured
-            let fee_rate = Self::effective_fee_rate(&env, invoice.amount);
-            let protocol_fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
+            // Protocol fee (tiered fee rate if configured) and every funder's
+            // share were computed by `compute_settlement` above.
+            let protocol_fee = settlement.protocol_fee;
 
             if protocol_fee > 0 {
                 // Issue #1390: the dedicated FeeRecipient if one is configured,
@@ -3999,20 +4017,15 @@ data: FundQueueRecovered {
                 )?;
             }
 
-            let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
-
             // primary_lp / primary_lp_funded were hoisted above the state
             // writes at the top of this function (Issue #841). The clone here
             // preserves the previous ownership shape.
             let primary_lp = primary_lp.clone();
 
             // LP payout after settlement distribution. A genuine multiplication
-            // overflow here must surface as an error, not silently collapse to a
-            // corrupting zero payout (Issue #619).
-            let primary_lp_payout = distribute_amount
-                .checked_mul(primary_lp_funded)
-                .ok_or(ContractError::ArithmeticOverflow)?
-                / invoice.amount;
+            // overflow surfaces as an error from `compute_settlement`, never a
+            // corrupting zero payout (Issues #619 / #1432).
+            let primary_lp_payout = settlement.primary_lp_payout;
 
             // LP earnings. Protocol-fee deduction plus integer-division
             // truncation can make primary_lp_payout fall slightly below
@@ -4035,17 +4048,9 @@ data: FundQueueRecovered {
             invoice::record_invoice_paid(&env, invoice_id, env.ledger().timestamp());
             crate::nft::sync_nft_state(&env, invoice_id)?;
 
-            // Distribute proportionally to funders. Loop bound is 0..funders.len()
-            // so the .ok_or branch is unreachable under normal execution; the
-            // typed error only fires if the underlying invariant is broken,
-            // in which case the Soroban runtime reverts this entire invocation
-            // and rolls back the preceding save_invoice.
-            for i in 0..funders.len() {
-                let (funder_addr, fund_amt) = funders
-                    .get(i)
-                    .ok_or(ContractError::FunderIndexOutOfBounds)?;
-                let funder_share =
-                    distribute_amount.checked_mul(fund_amt).unwrap_or(0) / invoice.amount;
+            // Distribute proportionally to funders, using the shares computed
+            // (and overflow-checked) by `compute_settlement` before any write.
+            for (funder_addr, funder_share) in settlement.shares.iter() {
                 // Issue #1072: one frozen funder must not block the payer or the
                 // other funders; their share is escrowed instead.
                 token_safety::pay_or_escrow(
@@ -4151,6 +4156,8 @@ data: FundQueueRecovered {
     ///   invoice's current status does not accept a payment, mirroring
     ///   `mark_paid`'s own status match exactly.
     /// * `OverpaymentRejected` — `amount` exceeds what is still owed.
+    /// * `ArithmeticOverflow` — the fee or a funder share would overflow, so
+    ///   `mark_paid` would fail the same way (Issue #1432).
     ///
     /// Access: Anyone
     pub fn quote_settlement(
@@ -4184,8 +4191,10 @@ data: FundQueueRecovered {
 
         let completes_invoice = amount == remaining;
         let (protocol_fee, net_payout) = if completes_invoice {
-            let fee_rate = Self::effective_fee_rate(&env, invoice.amount);
-            let fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
+            // Issue #1432: the same computation `mark_paid` runs, so an
+            // overflow is the same `ArithmeticOverflow` here.
+            let funders = get_invoice_funders(&env, invoice_id);
+            let fee = compute_settlement(&env, &invoice, &funders)?.protocol_fee;
             (fee, invoice.amount.saturating_sub(fee))
         } else {
             (0, 0)
@@ -4232,14 +4241,7 @@ data: FundQueueRecovered {
             InvoiceStatus::Disputed => Err(ContractError::InvoiceDisputed),
             InvoiceStatus::Expired => Err(ContractError::InvoiceExpired),
             InvoiceStatus::Cancelled => Err(ContractError::AlreadyCancelled),
-            InvoiceStatus::Paid => {
-                let yield_amount = invoice
-                    .amount
-                    .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                    .unwrap_or(0)
-                    / 10_000;
-                Ok(yield_amount)
-            }
+            InvoiceStatus::Paid => bps_of(invoice.amount, invoice.discount_rate),
         }
     }
 
@@ -4308,15 +4310,13 @@ data: FundQueueRecovered {
             InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
             InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
             InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
-            InvoiceStatus::Paid => invoice
-                .amount
-                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                .unwrap_or(0)
-                / 10_000,
+            InvoiceStatus::Paid => bps_of(invoice.amount, invoice.discount_rate)?,
         };
 
         let (gross_yield, rounding_remainder) = if invoice.amount > 0 {
-            let numerator = total_yield.checked_mul(principal_share).unwrap_or(0);
+            let numerator = total_yield
+                .checked_mul(principal_share)
+                .ok_or(ContractError::ArithmeticOverflow)?;
             (numerator / invoice.amount, numerator % invoice.amount)
         } else {
             (0, 0)
@@ -4802,11 +4802,9 @@ data: FundQueueRecovered {
                             let (funder_addr, fund_amt) = funders
                                 .get(i)
                                 .ok_or(ContractError::FunderIndexOutOfBounds)?;
-                            let fund_discount = fund_amt
-                                .checked_mul(discount_rate_as_i128(invoice.discount_rate))
-                                .unwrap_or(0)
-                                / 10_000;
-                            let refund = fund_amt.saturating_sub(fund_discount);
+                            // Issue #1432: overflow is an error, never a
+                            // refund larger than what the LP paid.
+                            let refund = tranche_cost(fund_amt, invoice.discount_rate)?;
                             token_safety::pay_or_escrow(
                                 &env,
                                 &invoice.token,
@@ -5540,6 +5538,129 @@ fn discount_rate_as_i128(rate: u32) -> i128 {
     rate as i128
 }
 
+/// Issue #1432: `floor(amount * bps / 10_000)` for every fee, discount and
+/// refund amount that feeds a transfer. Overflow is `ArithmeticOverflow`,
+/// never a silent `0` (which would mean "no fee" / "no discount" and pay out
+/// more than was collected).
+pub(crate) fn bps_of(amount: i128, bps: u32) -> Result<i128, ContractError> {
+    amount
+        .checked_mul(discount_rate_as_i128(bps))
+        .map(|v| v / 10_000)
+        .ok_or(ContractError::ArithmeticOverflow)
+}
+
+/// Issue #1432: `floor(value * numerator / denominator)`, the pro-rata share
+/// formula used for settlement payouts. Overflow (or a zero denominator) is
+/// `ArithmeticOverflow`, never a silent `0` that would strand a funder's share.
+pub(crate) fn mul_div(value: i128, numerator: i128, denominator: i128) -> Result<i128, ContractError> {
+    value
+        .checked_mul(numerator)
+        .and_then(|v| v.checked_div(denominator))
+        .ok_or(ContractError::ArithmeticOverflow)
+}
+
+/// Issue #1432: what an LP actually transferred for a `fund_amount` tranche,
+/// `fund_amount - floor(fund_amount * rate / 10_000)`. Shared by
+/// `fund_invoice` (the charge) and the partial-funding refund path, so the two
+/// can never drift.
+pub(crate) fn tranche_cost(fund_amount: i128, discount_rate: u32) -> Result<i128, ContractError> {
+    fund_amount
+        .checked_sub(bps_of(fund_amount, discount_rate)?)
+        .ok_or(ContractError::ArithmeticOverflow)
+}
+
+/// Issue #1432: every amount `mark_paid` moves on full settlement, computed
+/// (and overflow-checked) before any state write or transfer. Also backs
+/// `quote_settlement`, so the view returns exactly the error the mutation
+/// would.
+pub(crate) struct SettlementAmounts {
+    pub protocol_fee: i128,
+    pub primary_lp_payout: i128,
+    /// `(funder, share)` in funder-list order.
+    pub shares: Vec<(Address, i128)>,
+}
+
+pub(crate) fn compute_settlement(
+    env: &Env,
+    invoice: &invoice::Invoice,
+    funders: &Vec<(Address, i128)>,
+) -> Result<SettlementAmounts, ContractError> {
+    let fee_rate = InvoiceLiquidityContract::effective_fee_rate(env, invoice.amount);
+    let protocol_fee = bps_of(invoice.amount, fee_rate)?;
+    let distribute_amount = invoice.amount.saturating_sub(protocol_fee);
+
+    let mut shares = Vec::new(env);
+    let mut primary_lp_payout = 0;
+    for i in 0..funders.len() {
+        let (funder_addr, fund_amt) = funders
+            .get(i)
+            .ok_or(ContractError::FunderIndexOutOfBounds)?;
+        let share = mul_div(distribute_amount, fund_amt, invoice.amount)?;
+        if i == 0 {
+            primary_lp_payout = share;
+        }
+        shares.push_back((funder_addr, share));
+    }
+
+    Ok(SettlementAmounts {
+        protocol_fee,
+        primary_lp_payout,
+        shares,
+    })
+}
+
+/// Issues #1431 / #1432: close a `PartiallyFunded` invoice into `terminal`
+/// (`Cancelled` from `cancel_invoice`, `Expired` from `expire_invoice`) and
+/// refund every partial funder exactly what it transferred
+/// ([`tranche_cost`]). The single implementation for both paths, so they
+/// cannot drift.
+///
+/// Order is compute → effects → interactions: every refund is computed (and
+/// overflow-checked) first, then the status is saved and the outstanding
+/// principal released, and only then are tokens moved. The caller must hold
+/// the reentrancy lock.
+///
+/// Returns `(total_refunded, funder_count)`.
+fn close_partially_funded(
+    env: &Env,
+    invoice: &mut invoice::Invoice,
+    terminal: InvoiceStatus,
+) -> Result<(i128, u32), ContractError> {
+    let funders = get_invoice_funders(env, invoice.id);
+
+    let mut refunds: Vec<(Address, i128)> = Vec::new(env);
+    let mut total_refunded: i128 = 0;
+    for i in 0..funders.len() {
+        let (funder_addr, fund_amt) = funders
+            .get(i)
+            .ok_or(ContractError::FunderIndexOutOfBounds)?;
+        let refund = tranche_cost(fund_amt, invoice.discount_rate)?;
+        total_refunded = total_refunded
+            .checked_add(refund)
+            .ok_or(ContractError::ArithmeticOverflow)?;
+        refunds.push_back((funder_addr, refund));
+    }
+
+    invoice.status = terminal;
+    save_invoice(env, invoice);
+    // Issue #1363: the funded tranches are being refunded in full, so they
+    // stop being outstanding exposure for this token.
+    invoice::adjust_outstanding_principal(env, &invoice.token, -invoice.amount_funded)?;
+
+    for (funder_addr, refund) in refunds.iter() {
+        token_safety::pay_or_escrow(
+            env,
+            &invoice.token,
+            &funder_addr,
+            refund,
+            invoice.id,
+            token_safety::PayoutReason::CancellationRefund,
+        )?;
+    }
+
+    Ok((total_refunded, refunds.len()))
+}
+
 /// Compute 10^exp as i128 without std.  Used for token-decimal scaling.
 /// Saturates at i128::MAX to prevent overflow for extreme inputs (max useful
 /// value is 10^18 which fits comfortably inside i128).
@@ -5711,10 +5832,14 @@ fn validate_invoice_terms_for_min(
 // INV-FEE8: each `funder_share = floor(distribute * fund_amount / amount)`
 //   truncates down too; `sum(shares) <= distribute`, and the difference
 //   (dust, in `[0, N)`) stays in the contract — not redistributed, no sweep.
+// INV-FEE9 (Issue #1432): every fee, discount, share and refund that feeds a
+//   transfer goes through `bps_of` / `mul_div` / `tranche_cost`; an overflow
+//   is `ArithmeticOverflow`, computed before any state write or transfer,
+//   never a silent 0.
 //
-// Verified by tests_fee_tiers_rounding.rs. Residual risk (no on-chain fee
-// ceiling, unsorted/unvalidated tables, silent overflow→0) is enumerated in
-// the doc, not covered here.
+// Verified by tests_fee_tiers_rounding.rs and tests_checked_bps_math.rs.
+// Residual risk (unsorted/unvalidated tables, the face-value ceiling implied
+// by INV-FEE9) is enumerated in the doc, not covered here.
 // ----------------------------------------------------------------
 // ----------------------------------------------------------------
 // FAILED-TRANSFER / PAYOUT ROLLBACK INVARIANTS (Issue #1178)
@@ -5946,3 +6071,11 @@ mod tests_payer_invoice_history;
 mod tests_reentrancy_guard;
 // Issue #1439: multisig admin path is audit-logged and rate-limited
 mod tests_multisig_admin_audit;
+// Issue #1168 / #1430: state-transition table. Previously ORPHANED (file
+// present but never declared), so the docs cited tests that never ran.
+mod tests_state_transitions;
+// Issue #1173 / #1431: cancellation and expiry accounting. Previously
+// ORPHANED as well.
+mod tests_cancel_expire_accounting;
+// Issue #1432: typed overflow errors in fee, discount and payout math
+mod tests_checked_bps_math;

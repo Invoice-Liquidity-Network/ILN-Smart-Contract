@@ -8,16 +8,16 @@
 //!     through settlement / default / dispute instead),
 //!   * cancellation of a *partially funded* invoice refunds each LP exactly the
 //!     principal they paid (net of discount) — value-neutral,
-//!   * expiry is restricted to `Pending` invoices (no funded obligation),
+//!   * expiry applies to `Pending` and, once past due, `PartiallyFunded`
+//!     invoices; the latter refunds every partial funder exactly what it paid
+//!     (Issue #1431),
 //!   * neither path corrupts reputation accounting,
 //!   * the fund queue / queue-resolution state is *not* implicitly cleared by
-//!     cancel/expire — it is reclaimed by the permissionless
-//!     `recover_fund_queue`.
+//!     cancel or by a `Pending` expiry — it is reclaimed by the permissionless
+//!     `recover_fund_queue`. A `PartiallyFunded` expiry clears it inline.
 //!
 //! Findings are catalogued in `docs/cancellation-expiry-accounting.md`; each
 //! test maps to an invariant (INV-CX*) or verified finding (VF-CX*) there.
-//!
-//! Implementation-only audit: nothing here changes contract behavior.
 
 use super::*;
 use crate::constants::QUEUE_DELAY_LEDGERS;
@@ -26,9 +26,9 @@ use crate::invoice::{
     ReferralCode,
 };
 use soroban_sdk::{
-    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, IntoVal,
+    Address, BytesN, Env, IntoVal,
 };
 
 const INVOICE_AMOUNT: i128 = 10_000_000; // 10 USDC
@@ -241,7 +241,7 @@ fn test_cancel_appealed_invoice_rejected() {
     fund(&t, id, INVOICE_AMOUNT);
     advance_past_due(&t, id);
     t.contract.claim_default(&t.funder, &id);
-    t.contract.appeal_default(&id, &[9u8; 32].into());
+    t.contract.appeal_default(&id, &BytesN::from_array(&t.env, &[9u8; 32]));
 
     let res = t.contract.try_cancel_invoice(&id);
     assert_eq!(res, Err(Ok(ContractError::InvoiceAppealed)));
@@ -252,7 +252,7 @@ fn test_cancel_disputed_invoice_rejected() {
     let t = setup();
     let id = submit(&t);
     fund(&t, id, INVOICE_AMOUNT / 2);
-    t.contract.dispute_invoice(&id, &[3u8; 32].into());
+    t.contract.dispute_invoice(&id, &BytesN::from_array(&t.env, &[3u8; 32]));
 
     let res = t.contract.try_cancel_invoice(&id);
     assert_eq!(res, Err(Ok(ContractError::InvoiceDisputed)));
@@ -411,18 +411,14 @@ fn test_expire_requires_past_due_date() {
 }
 
 #[test]
-fn test_expire_partially_funded_rejected() {
+fn test_expire_partially_funded_before_due_rejected() {
     let t = setup();
     let id = submit(&t);
     fund(&t, id, INVOICE_AMOUNT / 2);
-    advance_past_due(&t, id);
 
     let res = t.contract.try_expire_invoice(&id);
-    assert_eq!(
-        res,
-        Err(Ok(ContractError::AlreadyFunded)),
-        "a partially funded invoice must not be expirable"
-    );
+    assert_eq!(res, Err(Ok(ContractError::NotYetDefaulted)));
+    assert_eq!(status_of(&t, id), InvoiceStatus::PartiallyFunded);
 }
 
 #[test]
@@ -531,7 +527,7 @@ fn test_cancel_does_not_clear_fund_queue_resolution() {
 
     // The permissionless recovery path is what reclaims the storage.
     let recovered = t.contract.recover_fund_queue(&id);
-    assert_eq!(recovered, Ok(None));
+    assert_eq!(recovered, None);
     assert_eq!(queue_len(&t, id), 0);
     assert_eq!(queue_resolution(&t, id), None);
 }
@@ -560,25 +556,208 @@ fn test_expire_leaves_fund_queue_until_recovered() {
 }
 
 // ================================================================
-// Residual risk — RR-CX1 (no expiry for partial funding)
+// Issue #1431 — partial-funding deadline and permissionless refund
+// (resolves RR-CX1 / VF-CX3)
 // ================================================================
 
-/// RR-CX1: a `PartiallyFunded` invoice is neither expirable nor deadline-bound
-/// — it remains fundable past its due date until it fills or the freelancer
-/// cancels it.
+fn new_lp(t: &FixedTestEnv) -> Address {
+    let lp = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token.address).mint(&lp, &(INVOICE_AMOUNT * 20));
+    lp
+}
+
+/// What an LP transferred in for a `fund_amount` tranche.
+fn cost_of(fund_amount: i128, rate: u32) -> i128 {
+    fund_amount - fund_amount * rate as i128 / 10_000
+}
+
+/// The issue's scenario: two LPs fund 40% and 30%, the ledger passes the due
+/// date, a third party expires the invoice, both LPs get back exactly what
+/// they paid, and further funding fails.
 #[test]
-fn test_partially_funded_past_due_remains_fundable() {
+fn test_partial_expiry_refunds_every_funder_and_blocks_funding() {
+    let t = setup();
+    let id = submit(&t);
+    let lp_a = new_lp(&t);
+    let lp_b = new_lp(&t);
+    let a_before = t.token.balance(&lp_a);
+    let b_before = t.token.balance(&lp_b);
+
+    t.contract
+        .fund_invoice(&lp_a, &id, &(INVOICE_AMOUNT * 40 / 100), &false);
+    t.contract
+        .fund_invoice(&lp_b, &id, &(INVOICE_AMOUNT * 30 / 100), &false);
+    assert_eq!(status_of(&t, id), InvoiceStatus::PartiallyFunded);
+    advance_past_due(&t, id);
+
+    // Past the cutoff, topping up is refused (and writes nothing).
+    let late = t
+        .contract
+        .try_fund_invoice(&lp_b, &id, &(INVOICE_AMOUNT * 30 / 100), &false);
+    assert_eq!(late, Err(Ok(ContractError::InvoiceExpired)));
+    assert_eq!(status_of(&t, id), InvoiceStatus::PartiallyFunded);
+
+    // Anyone may trigger the expiry: it succeeds with no authorization mocked
+    // for any address.
+    t.env.mock_auths(&[]);
+    t.contract.expire_invoice(&id);
+    t.env.mock_all_auths();
+
+    assert_eq!(status_of(&t, id), InvoiceStatus::Expired);
+    assert_eq!(t.token.balance(&lp_a), a_before);
+    assert_eq!(t.token.balance(&lp_b), b_before);
+
+    // Works once; a second call fails.
+    assert_eq!(
+        t.contract.try_expire_invoice(&id),
+        Err(Ok(ContractError::InvoiceExpired))
+    );
+    let after = t
+        .contract
+        .try_fund_invoice(&lp_a, &id, &(INVOICE_AMOUNT / 10), &false);
+    assert_eq!(after, Err(Ok(ContractError::InvoiceExpired)));
+}
+
+/// Each funder's balance change equals exactly what it paid, with a rate and
+/// tranche sizes that leave a rounding remainder on every tranche.
+#[test]
+fn test_partial_expiry_multi_funder_rounding_is_exact() {
+    let t = setup();
+    let due = t.env.ledger().timestamp() + DUE_DATE_OFFSET;
+    let rate: u32 = 333;
+    let id = t.contract.submit_invoice(
+        &t.freelancer,
+        &t.payer,
+        &INVOICE_AMOUNT,
+        &due,
+        &rate,
+        &t.token.address,
+        &ReferralCode::None,
+    );
+    let tranches: [i128; 3] = [1_234_567, 2_345_679, 3_333_337];
+    let lps = [new_lp(&t), new_lp(&t), new_lp(&t)];
+    let mut before = [0i128; 3];
+    for i in 0..3 {
+        before[i] = t.token.balance(&lps[i]);
+        t.contract
+            .fund_invoice(&lps[i], &id, &tranches[i], &false);
+        assert_eq!(
+            before[i] - t.token.balance(&lps[i]),
+            cost_of(tranches[i], rate),
+            "fund_invoice charges fund_amount - floor(fund_amount * rate / 10_000)"
+        );
+    }
+    let contract_before = t.token.balance(&t.contract.address);
+
+    advance_past_due(&t, id);
+    t.contract.expire_invoice(&id);
+
+    let mut refunded = 0;
+    for i in 0..3 {
+        assert_eq!(t.token.balance(&lps[i]), before[i], "LP {i} made whole");
+        refunded += cost_of(tranches[i], rate);
+    }
+    assert_eq!(
+        contract_before - t.token.balance(&t.contract.address),
+        refunded,
+        "the contract pays out exactly what the funders paid in"
+    );
+}
+
+#[test]
+fn test_partial_expiry_releases_outstanding_principal() {
+    let t = setup();
+    let id = submit(&t);
+    let token = t.token.address.clone();
+    let baseline = t.contract.get_outstanding_principal(&token);
+
+    fund(&t, id, INVOICE_AMOUNT / 2);
+    let funded = t.contract.get_invoice(&id).amount_funded;
+    assert_eq!(t.contract.get_outstanding_principal(&token), baseline + funded);
+
+    advance_past_due(&t, id);
+    t.contract.expire_invoice(&id);
+    assert_eq!(t.contract.get_outstanding_principal(&token), baseline);
+}
+
+#[test]
+fn test_partial_expiry_clears_fund_queue_state() {
+    let t = setup();
+    let id = submit(&t);
+    let queued = new_lp(&t);
+    fund(&t, id, INVOICE_AMOUNT / 2);
+    t.contract.join_fund_queue(&queued, &id);
+    assert_eq!(queue_len(&t, id), 1);
+
+    advance_past_due(&t, id);
+    t.contract.expire_invoice(&id);
+
+    assert_eq!(queue_len(&t, id), 0);
+    assert_eq!(queue_resolution(&t, id), None);
+    // Nothing left for the recovery path to purge.
+    assert_eq!(
+        t.contract.try_recover_fund_queue(&id),
+        Err(Ok(ContractError::QueueNotStalled))
+    );
+}
+
+#[test]
+fn test_partial_expiry_burns_position_nft() {
+    let t = setup();
+    let id = submit(&t);
+    fund(&t, id, INVOICE_AMOUNT / 2);
+    let nft_exists =
+        |t: &FixedTestEnv| t.env.as_contract(&t.contract.address, || crate::nft::invoice_nft_exists(&t.env, id));
+    assert!(nft_exists(&t), "a partially funded invoice carries a position NFT");
+
+    advance_past_due(&t, id);
+    t.contract.expire_invoice(&id);
+    assert!(!nft_exists(&t), "the NFT is burned with the expired position");
+}
+
+#[test]
+fn test_partial_expiry_emits_partial_expired_then_expired() {
     let t = setup();
     let id = submit(&t);
     fund(&t, id, INVOICE_AMOUNT / 2);
     advance_past_due(&t, id);
 
-    let expire = t.contract.try_expire_invoice(&id);
-    assert_eq!(expire, Err(Ok(ContractError::AlreadyFunded)));
+    t.contract.expire_invoice(&id);
+    let events = t.env.events().all();
+    let names: std::vec::Vec<std::string::String> = events
+        .events()
+        .iter()
+        .map(|e| std::format!("{:?}", e))
+        .filter(|e| e.contains("partial_expired") || e.contains("expired"))
+        .collect();
+    assert!(
+        names.iter().any(|e| e.contains("partial_expired")),
+        "PartialFundingExpired is emitted"
+    );
+    assert!(
+        names.iter().any(|e| e.contains("expired") && !e.contains("partial_expired")),
+        "InvoiceExpired is still emitted for indexers keyed on it"
+    );
+}
 
-    // Still accepts more funding past the due date (not blocked by the Pending
-    // expiry check, which only applies to `Pending`).
-    t.contract
-        .fund_invoice(&t.funder, &id, &(INVOICE_AMOUNT / 4), &false);
-    assert_eq!(status_of(&t, id), InvoiceStatus::PartiallyFunded);
+/// Cancellation and partial expiry share one refund path; a freelancer cancel
+/// past the due date still refunds the same amounts.
+#[test]
+fn test_partial_cancel_and_expiry_refund_identically() {
+    let cancelled = setup();
+    let expired = setup();
+    let mut deltas = [0i128; 2];
+    for (k, t) in [&cancelled, &expired].into_iter().enumerate() {
+        let id = submit(t);
+        let before = t.token.balance(&t.funder);
+        fund(t, id, 3_333_337);
+        advance_past_due(t, id);
+        if k == 0 {
+            t.contract.cancel_invoice(&id);
+        } else {
+            t.contract.expire_invoice(&id);
+        }
+        deltas[k] = t.token.balance(&t.funder) - before;
+    }
+    assert_eq!(deltas, [0, 0]);
 }

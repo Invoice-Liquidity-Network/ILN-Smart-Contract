@@ -20,7 +20,7 @@
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events as _, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     Address, BytesN, Env,
 };
@@ -278,8 +278,24 @@ fn expire_funded_rejected() {
     assert_eq!(status(&t, id), InvoiceStatus::Funded);
 }
 
+// Issue #1430: an `Err`-returning invocation commits no storage writes and no
+// events, so these entry points never move a past-due invoice to `Expired`.
+// They only refuse; `expire_invoice` is the single path to `Expired`.
+
+/// No `expired` event survives a failed invocation.
+fn assert_no_expired_event(t: &TestEnv) {
+    let events = t.env.events().all();
+    assert!(
+        !events
+            .events()
+            .iter()
+            .any(|e| std::format!("{:?}", e).contains("expired")),
+        "a failed call must not leave an InvoiceExpired event"
+    );
+}
+
 #[test]
-fn update_pending_past_due_implicitly_expires() {
+fn update_pending_past_due_never_implicitly_expires() {
     let t = setup();
     let id = submit(&t);
     let due = due_date(&t);
@@ -294,12 +310,17 @@ fn update_pending_past_due_implicitly_expires() {
     );
 
     assert_eq!(res, Err(Ok(ContractError::InvoiceExpired)));
-    // The implicit Pending -> Expired transition is persisted before the error.
+    assert_no_expired_event(&t);
+    assert_eq!(status(&t, id), InvoiceStatus::Pending);
+
+    // Too early for `expire_invoice` (strict `>`), then it expires.
+    set_timestamp(&t, due + 1);
+    t.contract.expire_invoice(&id);
     assert_eq!(status(&t, id), InvoiceStatus::Expired);
 }
 
 #[test]
-fn convert_pending_past_due_implicitly_expires() {
+fn convert_pending_past_due_never_implicitly_expires() {
     let t = setup();
     let id = submit(&t);
     let due = due_date(&t);
@@ -310,7 +331,72 @@ fn convert_pending_past_due_implicitly_expires() {
         .try_convert_invoice_token(&t.freelancer, &id, &t.token);
 
     assert_eq!(res, Err(Ok(ContractError::InvoiceExpired)));
+    assert_no_expired_event(&t);
+    assert_eq!(status(&t, id), InvoiceStatus::Pending);
+}
+
+#[test]
+fn fund_pending_past_due_never_implicitly_expires() {
+    let t = setup();
+    let id = submit(&t);
+    set_timestamp(&t, due_date(&t) + 1);
+
+    let res = t
+        .contract
+        .try_fund_invoice(&t.lp, &id, &INVOICE_AMOUNT, &false);
+
+    assert_eq!(res, Err(Ok(ContractError::InvoiceExpired)));
+    assert_no_expired_event(&t);
+    assert_eq!(status(&t, id), InvoiceStatus::Pending);
+
+    t.contract.expire_invoice(&id);
     assert_eq!(status(&t, id), InvoiceStatus::Expired);
+}
+
+/// Issue #1430: Soroban's rollback rule, shown inside one transaction. A
+/// caller contract invokes the entry point with `try_` (a failing sub-call it
+/// survives) and then reads the invoice in a separate call. Before the fix
+/// the callee wrote `Expired` and returned `InvoiceExpired`; the caller still
+/// observed `Pending`, i.e. the write never persisted.
+mod rollback_probe {
+    use super::super::{InvoiceLiquidityContractClient, InvoiceStatus};
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct ExpiryRollbackProbe;
+
+    #[contractimpl]
+    impl ExpiryRollbackProbe {
+        /// Returns `(call_failed, status_read_afterwards)`.
+        pub fn fund_then_read(
+            env: Env,
+            iln: Address,
+            lp: Address,
+            invoice_id: u64,
+            amount: i128,
+        ) -> (bool, InvoiceStatus) {
+            let client = InvoiceLiquidityContractClient::new(&env, &iln);
+            let failed = client
+                .try_fund_invoice(&lp, &invoice_id, &amount, &false)
+                .is_err();
+            (failed, client.get_invoice(&invoice_id).status)
+        }
+    }
+}
+
+#[test]
+fn failed_call_expiry_write_is_rolled_back_within_transaction() {
+    let t = setup();
+    let id = submit(&t);
+    set_timestamp(&t, due_date(&t) + 1);
+
+    let probe = t.env.register(rollback_probe::ExpiryRollbackProbe, ());
+    let probe = rollback_probe::ExpiryRollbackProbeClient::new(&t.env, &probe);
+    let (failed, seen) = probe.fund_then_read(&t.contract.address, &t.lp, &id, &INVOICE_AMOUNT);
+
+    assert!(failed, "funding a past-due invoice fails");
+    assert_eq!(seen, InvoiceStatus::Pending, "no Expired write survives the failed sub-call");
+    assert_eq!(status(&t, id), InvoiceStatus::Pending);
 }
 
 // ================================================================
