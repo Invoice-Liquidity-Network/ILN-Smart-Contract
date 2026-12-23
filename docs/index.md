@@ -38,6 +38,7 @@ Start here when you are looking for ILN protocol, contract, service, or contribu
 | [Public Status Page](public-status-page.md) | Public, non-sensitive protocol-health page: what is shown/excluded, hosting decision, thresholds, failure behaviour. |
 | [Incident Response Runbook](incident-response-runbook.md) | Protocol-wide incident coordination: severity, roles, `pause()` decision authority, communication, and links to every component runbook. |
 | [Token Deauthorization & Payout Recovery Playbook](token-deauthorization-incident-playbook.md) | Read-only diagnosis of an escrowed payout after an issuer freeze, the issuer re-authorization step, and the safe claim retry with its blocked states. |
+| [Insurance Claim Evidence — Privacy & Retention Note](insurance-claim-evidence-privacy-retention.md) | What the on-chain evidence digest commits, what must stay off-chain, submitter vs reviewer duties, and retention the contract cannot perform. |
 | [Observability Standards](observability-standards.md) | Structured JSON logging format and the correlation-ID scheme across the indexer and notifications services. |
 | [Access Control](access-control.md) | Roles and authorization rules. |
 | [Upgrade Guide](upgrade-guide.md) | Contract upgrade procedure and safeguards. |
