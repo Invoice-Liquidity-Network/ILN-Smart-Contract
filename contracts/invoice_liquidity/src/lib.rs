@@ -928,7 +928,7 @@ pub fn set_max_oracle_age(env: Env, max_age_ledgers: u64) -> Result<(), Contract
     /// price/errors as `get_verified_price` for the same inputs.
     ///
     /// Access: Anyone
-    pub fn get_price_with_provenance(
+    pub fn get_price_provenance(
         env: Env,
         feed_type: OracleFeedType,
         token: Address,
