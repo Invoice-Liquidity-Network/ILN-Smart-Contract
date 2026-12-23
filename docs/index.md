@@ -96,6 +96,7 @@ The [SCF technical narrative](scf-technical-narrative.md) points here instead of
 |----------|-------------|
 | [Architecture Decision Records](adr/README.md) | ADR list and decision history. |
 | [CI/CD](ci-cd.md) | Continuous integration and deployment workflows. |
+| [Adding a New Contract Crate](adding-a-contract-crate.md) | Contributor checklist and crate skeleton: workspace membership, tests, ABI/spec generation, dependency wiring, access gates, and release checks. |
 | [Code Freeze Procedure](code-freeze-procedure.md) | Release freeze process. |
 | [Benchmarks](benchmarks.md) | Gas and resource usage tracking. |
 | [Support Channels](support-channels.md) | Where to report bugs, ask questions, and request features. |
