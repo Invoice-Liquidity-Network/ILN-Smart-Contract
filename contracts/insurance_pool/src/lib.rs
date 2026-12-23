@@ -27,8 +27,11 @@ extern crate alloc;
 #[cfg(test)]
 mod claim_prioritization;
 mod insurance_interface;
+pub mod reputation_source;
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_reputation;
 #[cfg(test)]
 mod tests_event_snapshots;
 #[cfg(test)]
@@ -40,8 +43,8 @@ pub use insurance_interface::{
 pub use reputation_source::{LpReputationSource, LpReputationSourceClient};
 
 use soroban_sdk::{
-    contract, contractevent, contracterror, contractimpl, contracttype, panic_with_error, token,
-    Address, BytesN, ContractExecutable, Env, IntoVal, Symbol, Val,
+    contract, contractevent, contracterror, contractimpl, contracttype, panic_with_error,
+    symbol_short, token, Address, BytesN, ContractExecutable, Env, IntoVal, Symbol, Val,
 };
 
 /// Minimum defaults on a single (lp, payer) pair before the collusion
@@ -204,6 +207,9 @@ pub enum DataKey {
     /// reputation reads (ADR-015). If not set, premium calculation
     /// ignores reputation scores.
     ReputationContract,
+    /// `invoice_liquidity` contract whose `lp_score` is the authoritative
+    /// input for premium discounts (ADR-015, Issue #1442). Unset = no discount.
+    LpReputationSource,
 }
 
 /// Solvency snapshot returned by `get_pool_health`, so LPs can judge
@@ -304,6 +310,16 @@ pub struct PairDefaultRecordedEvent {
     #[topic]
     pub payer: Address,
     pub data: PairDefaultRecorded,
+}
+
+/// Payload of the `rep_fail` event (ADR-015, Issue #1442): the configured LP
+/// reputation source could not be read, so the premium was priced with no
+/// reputation discount.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReputationLookupFailedEvent {
+    pub lp: Address,
+    pub source: Address,
 }
 
 /// Payload of the `backstop_topup` event (Issue #827).

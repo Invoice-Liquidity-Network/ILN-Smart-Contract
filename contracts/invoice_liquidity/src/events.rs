@@ -742,6 +742,47 @@ pub struct AdminChangedEvent {
     pub data: AdminChanged,
 }
 
+/// Issue #1435: emitted by `propose_admin`. **Does not** change the admin —
+/// control only moves when the pending address calls `accept_admin` (which
+/// emits [`AdminChanged`]).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdminTransferProposed {
+    /// The current admin that staged the proposal.
+    pub proposed_by: Address,
+    /// Address that must authorize `accept_admin` for the handoff to land.
+    pub new_admin: Address,
+    /// Ledger sequence after which the proposal can no longer be accepted.
+    pub expires_at_ledger: u32,
+    /// Ledger timestamp of the proposal.
+    pub proposed_at: u64,
+}
+
+/// Issue #1448: on-chain event for [`AdminTransferProposed`]. Topics
+/// `("admin_transfer_proposed")`, data the `AdminTransferProposed` value.
+#[contractevent(topics = ["admin_transfer_proposed"], data_format = "single-value")]
+pub struct AdminTransferProposedEvent {
+    pub data: AdminTransferProposed,
+}
+
+/// Issue #1435: emitted by `cancel_admin_transfer` when the current admin
+/// withdraws a pending handoff before it was accepted.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdminTransferCancelled {
+    /// The admin that cancelled the proposal.
+    pub cancelled_by: Address,
+    /// Ledger timestamp of the cancellation.
+    pub timestamp: u64,
+}
+
+/// Issue #1448: on-chain event for [`AdminTransferCancelled`]. Topics
+/// `("admin_transfer_cancelled")`, data the `AdminTransferCancelled` value.
+#[contractevent(topics = ["admin_transfer_cancelled"], data_format = "single-value")]
+pub struct AdminTransferCancelledEvent {
+    pub data: AdminTransferCancelled,
+}
+
 /// Emitted whenever the dedicated protocol-fee recipient is changed
 /// (Issue #1390). `old_recipient` is `None` the first time one is
 /// configured — before that, fees were routed to Admin.
@@ -1107,6 +1148,26 @@ pub struct InvoiceExpiredEvent {
     #[topic]
     pub invoice_id: u64,
     pub data: InvoiceExpired,
+}
+
+/// Emitted by `mark_paid` on full settlement with the payer-score change the
+/// late-settlement rule applied (Issue #1445). Emitted even when the score is
+/// unchanged (late within the grace period), so indexers always see why.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PayerSettlementScored {
+    pub invoice_id: u64,
+    pub payer: Address,
+    /// `timestamp <= due_date`.
+    pub paid_on_time: bool,
+    /// Seconds past `due_date` at settlement (`0` when on time).
+    pub seconds_late: u64,
+    /// `+1` on time, `0` late within grace, `-penalty` beyond grace.
+    pub score_delta: i32,
+    pub old_score: u32,
+    pub new_score: u32,
+    /// Payer's late-settlement count after this settlement.
+    pub invoices_paid_late: u32,
 }
 
 /// Emitted when an address's reputation score or counters are updated (Issue #32).

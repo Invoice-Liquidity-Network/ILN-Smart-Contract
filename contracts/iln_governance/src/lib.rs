@@ -254,6 +254,10 @@ pub enum ProposalAction {
     /// this governance contract itself (self-upgrade; see ADR-015).
     /// Subject to `MIN_UPGRADE_EXECUTION_DELAY_LEDGERS`.
     UpgradeContract(Address, BytesN<32>),
+    /// Issue #1445: update the ILN contract's late-settlement payer-scoring
+    /// rule. Tuple: (grace_period_secs, penalty_points). Bounds are enforced
+    /// by the ILN contract, so an out-of-range proposal fails at execution.
+    UpdateLateSettlementParams(u64, u32),
 }
 
 /// Issue #532: mirrors `invoice_liquidity::oracle_registry::OracleFeedType`.
@@ -1152,6 +1156,7 @@ impl GovContract {
             ProposalAction::UpdateMaxInvoiceAmount(_) => 17,
             ProposalAction::UpdateTokenVolumeCap(..) => 18,
             ProposalAction::UpgradeContract(..) => 19,
+            ProposalAction::UpdateLateSettlementParams(..) => 20,
         }
     }
 
@@ -2945,6 +2950,9 @@ data: GovernanceUnpaused { admin },
                     let args: Vec<soroban_sdk::Val> =
                         vec![&env, token.into_val(&env), cap.into_val(&env)];
                     Self::invoke_and_check(&env, &iln_contract, "set_token_volume_cap", args)
+                }
+                ProposalAction::UpgradeContract(target, new_wasm_hash) => {
+                    Self::execute_upgrade(&env, &target, new_wasm_hash)
                 }
                 ProposalAction::UpdateLateSettlementParams(grace_period_secs, penalty_points) => {
                     let args: Vec<soroban_sdk::Val> = vec![

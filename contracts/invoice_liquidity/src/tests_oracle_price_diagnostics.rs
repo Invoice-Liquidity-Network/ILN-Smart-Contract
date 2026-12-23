@@ -1,6 +1,6 @@
 //! Issues #1365/#1366 — verified-price provenance and per-source health.
 //!
-//! Both `get_price_with_provenance` (#1365) and
+//! Both `get_price_provenance` (#1365) and
 //! `get_oracle_price_source_health` (#1366) are views over the same
 //! `oracle_registry::compute_verified_price` pass `get_verified_price`
 //! itself uses, so this suite cross-checks all three against each other
@@ -85,7 +85,7 @@ fn provenance_matches_get_verified_price_for_a_single_source() {
     let before_ts = t.env.ledger().timestamp();
     let provenance = t
         .contract
-        .get_price_with_provenance(&OracleFeedType::Price, &t.token.address);
+        .get_price_provenance(&OracleFeedType::Price, &t.token.address);
 
     assert_eq!(provenance.price, price, "both views agree on the price");
     assert_eq!(provenance.mode, PriceSelectionMode::DirectSingleSource);
@@ -115,7 +115,7 @@ fn provenance_reports_direct_median_mode_with_contributing_and_rejected_sources(
         .get_verified_price(&OracleFeedType::Price, &t.token.address);
     let provenance = t
         .contract
-        .get_price_with_provenance(&OracleFeedType::Price, &t.token.address);
+        .get_price_provenance(&OracleFeedType::Price, &t.token.address);
 
     assert_eq!(provenance.price, price);
     assert_eq!(provenance.price, 101);
@@ -138,7 +138,7 @@ fn provenance_errors_match_get_verified_price_errors() {
 
     let result = t
         .contract
-        .try_get_price_with_provenance(&OracleFeedType::Price, &t.token.address);
+        .try_get_price_provenance(&OracleFeedType::Price, &t.token.address);
     assert_eq!(result, Err(Ok(ContractError::NoPriceSource)));
 
     let oracle_a = deploy_price_oracle(&t, 100);
@@ -148,7 +148,7 @@ fn provenance_errors_match_get_verified_price_errors() {
 
     let result = t
         .contract
-        .try_get_price_with_provenance(&OracleFeedType::Price, &t.token.address);
+        .try_get_price_provenance(&OracleFeedType::Price, &t.token.address);
     assert_eq!(result, Err(Ok(ContractError::AllPriceSourcesRejected)));
 }
 
@@ -163,7 +163,7 @@ fn provenance_rejects_a_tripped_circuit_the_same_way_get_verified_price_does() {
 
     let result = t
         .contract
-        .try_get_price_with_provenance(&OracleFeedType::Price, &t.token.address);
+        .try_get_price_provenance(&OracleFeedType::Price, &t.token.address);
     assert_eq!(result, Err(Ok(ContractError::OracleCircuitOpen)));
 }
 

@@ -233,4 +233,14 @@ pub enum ContractError {
     /// Issue #1437: `transfer_invoice` was called with `new_freelancer`
     /// equal to the invoice's current freelancer (a no-op transfer).
     TransferToCurrentFreelancer = 90,
+    // ── Issue #1435: two-step admin handoff (restored after merge clobber) ──
+    /// `accept_admin`/`cancel_admin_transfer` called while no admin transfer
+    /// proposal is in flight.
+    NoPendingAdminTransfer = 91,
+    /// `accept_admin` called after the pending proposal's expiry ledger had
+    /// already passed — a stale proposal must be re-proposed, never accepted.
+    AdminTransferExpired = 92,
+    /// Issue #1445: late-settlement grace period or penalty is outside
+    /// `[0, MAX_LATE_GRACE_PERIOD_SECS]` / `[0, MAX_LATE_PENALTY_POINTS]`.
+    InvalidLateSettlementParams = 93,
 }

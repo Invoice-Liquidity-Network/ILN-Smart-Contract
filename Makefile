@@ -9,15 +9,38 @@
 
 .PHONY: help install build build-rust build-sdk test test-rust test-e2e fuzz test-fuzz test-formal lint \
         fmt fmt-check clippy deploy-testnet seed reset reset-testnet docs spec \
-        changelog soroban-optimize health test-insurance test-invoice test-governance test-distribution \
+        changelog health test-insurance test-invoice test-governance test-distribution \
         check-wasm-size check-benchmarks check-no-unwrap event-coverage release-gate coverage clean \
-        upgrade-probe
+        upgrade-probe ci check-stellar-cli install-stellar-cli check-contract-hygiene
 
 
 # Package manager for the TypeScript workspaces (sdk, indexer, notifications,
 # tests/e2e). Prefer pnpm when available, otherwise fall back to npm.
 PKG := $(shell command -v pnpm >/dev/null 2>&1 && echo pnpm || echo npm)
 NODE_PKGS := sdk indexer notifications tests/e2e
+
+# =============================================================================
+# Stellar CLI pin — Issue #1427
+# =============================================================================
+# This is the single source of truth for the CLI version used by every
+# `stellar contract build` target below. CI reads the same variable out of
+# this file (`.github/workflows/contracts-ci.yml`), so the local and CI CLI
+# cannot drift apart, and `make check-stellar-cli` fails fast when the
+# installed CLI is missing or is not the pinned version instead of silently
+# building different artifacts.
+#
+# The minimum supported CLI is 25.2 (the first release that targets
+# `wasm32v1-none`); the pin must always be >= that. Checksums are the
+# per-asset `digest` field of the matching GitHub release, so
+# `scripts/install-stellar-cli.sh` verifies what it downloads.
+STELLAR_CLI_VERSION := 30.0.1
+STELLAR_CLI_MIN_VERSION := 25.2
+STELLAR_CLI_RELEASE_URL := https://github.com/stellar/stellar-cli/releases/download/v$(STELLAR_CLI_VERSION)
+STELLAR_CLI_ASSET := stellar-cli-$(STELLAR_CLI_VERSION)
+STELLAR_CLI_SHA256_X86_64_LINUX := 48c70074020e09af0a3ebbd2bf62d53c9aec47935e49a112d3cd90fb4e37658f
+STELLAR_CLI_SHA256_AARCH64_LINUX := 145785bb4bfd9711a7af1b4cf13a38ae31034421401a5fed061be35baf01373a
+STELLAR_CLI_SHA256_X86_64_MACOS := 46a11bfaa1dce67f75f024594aaea04ee69c50407ea5663891e52fa107568acf
+STELLAR_CLI_SHA256_AARCH64_MACOS := 53e126c7be4ec096809a44cececdc7dee5131f261f3c8b85bdafb98053556d55
 
 # Default target: list everything.
 .DEFAULT_GOAL := help
@@ -39,22 +62,48 @@ install: ## Install Node dependencies across all TypeScript packages
 
 build: build-rust build-sdk ## Build everything (contracts + SDK)
 
-build-rust: ## Build optimized contract WASM (wasm32v1-none release)
-	cargo build --target wasm32v1-none --release
+# Every WASM target goes through the pinned `stellar contract build` (Issue
+# #1427) so the artifact, the optimizer and the CLI version are the same ones
+# CI produces. The preflight fails before a build starts when the CLI is
+# missing or is not the pinned version.
+build-rust: check-stellar-cli ## Build optimised contract WASM for every crate (pinned stellar CLI)
+	stellar contract build
+	@echo "--- WASM artefacts (target/wasm32v1-none/release) ---"
+	@ls -lh target/wasm32v1-none/release/*.wasm
 
 build-sdk: ## Build the @iln/sdk TypeScript package
 	cd sdk && $(PKG) run build
 
-build-insurance: ## Build the insurance pool contract to optimised WASM
-	cargo build --target wasm32v1-none --release -p insurance_pool
+build-insurance: check-stellar-cli ## Build the insurance pool contract to optimised WASM
+	stellar contract build --package insurance_pool
 	@echo "--- Built insurance_pool WASM artefact ---"
 	@ls -lh target/wasm32v1-none/release/insurance_pool.wasm
 
-upgrade-probe: ## Rebuild the upgrade-test WASM fixture (contracts/tests/fixtures/upgrade_probe.wasm)
+upgrade-probe: check-stellar-cli ## Rebuild the upgrade-test WASM fixture (contracts/tests/fixtures/upgrade_probe.wasm)
 	cd contracts/tests/upgrade_probe && stellar contract build --out-dir ../fixtures && rm -rf target Cargo.lock
 
-soroban-optimize: ## Build WASM via the wasm32-unknown-unknown target
-	cargo build --release --target wasm32-unknown-unknown
+# --- Stellar CLI pin (Issue #1427) ------------------------------------------
+# `check-stellar-cli` is the preflight for every build target above.
+# `install-stellar-cli` fetches the pinned release archive and verifies it
+# against the SHA-256 recorded in this file (the GitHub release asset digest)
+# instead of `cargo install`, which compiles an unpinned tree.
+check-stellar-cli: ## Verify the pinned stellar CLI is installed (preflight for every WASM target)
+	@if ! command -v stellar >/dev/null 2>&1; then \
+		echo "error: 'stellar' CLI not found on PATH."; \
+		echo "       Install the pinned v$(STELLAR_CLI_VERSION) build: make install-stellar-cli"; \
+		exit 1; \
+	fi
+	@installed="$$(stellar --version | head -n 1 | awk '{print $$2}')"; \
+	if [ "$$installed" != "$(STELLAR_CLI_VERSION)" ]; then \
+		echo "error: stellar CLI $$installed is installed, this repo pins $(STELLAR_CLI_VERSION)."; \
+		echo "       The pin lives in the Makefile (STELLAR_CLI_VERSION); minimum supported: $(STELLAR_CLI_MIN_VERSION)."; \
+		echo "       Install the pinned build: make install-stellar-cli"; \
+		exit 1; \
+	fi
+	@echo " stellar CLI $(STELLAR_CLI_VERSION) (pinned, >= $(STELLAR_CLI_MIN_VERSION))"
+
+install-stellar-cli: ## Install the pinned stellar CLI from its checksummed GitHub release
+	bash scripts/install-stellar-cli.sh
 
 test: test-rust ## Run the Rust unit/integration test suite
 test-rust: ## Run cargo test for the whole workspace
@@ -84,7 +133,13 @@ test-fuzz: ## Run fuzz tests for the iln_fuzz crate
 test-formal: ## Gate on formal counterexamples + proof obligations (#1100, #1101)
 	bash scripts/run-formal-verification.sh
 
-lint: fmt-check clippy check-no-unwrap event-coverage check-wasm-size ## Lint everything (rustfmt check + clippy + panic-path gate + event coverage + WASM size gate)
+lint: fmt-check clippy check-no-unwrap event-coverage check-wasm-size check-contract-hygiene ## Lint everything (fmt + clippy + panic-path + event coverage + WASM size + contract hygiene)
+
+# Run the same checks the required PR CI runs, in the same order (#1426).
+# Useful when a required status check fails and you want to reproduce it
+# without pushing. Individual steps can still be run on their own.
+ci: fmt-check clippy test-rust check-contract-hygiene build-rust check-wasm-size ## Run the required PR CI checks locally (#1426)
+	@echo "✅ local CI run complete (fmt, clippy, tests, hygiene, wasm build + size)"
 
 fmt: ## Format all Rust code in place
 	cargo fmt --all
@@ -92,8 +147,11 @@ fmt: ## Format all Rust code in place
 fmt-check: ## Verify Rust formatting without modifying files
 	cargo fmt --all -- --check
 
-clippy: ## Run clippy with warnings denied
+clippy: ## Run clippy with warnings denied (see CLIPPY_ALLOW in .github/workflows/contracts-ci.yml)
 	cargo clippy --all-targets -- -D warnings
+
+check-contract-hygiene: ## Gate: no template markers or foreign-language code in contracts/** (#1428)
+	bash scripts/check-contract-hygiene.sh
 
 check-no-unwrap: ## Gate: fail if unwrap()/expect() appears in non-test contract source (#845)
 	bash scripts/check-no-unwrap-in-contract-source.sh

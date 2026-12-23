@@ -23,8 +23,9 @@ use access::{check_rate_limit, with_reentrancy_lock};
 pub mod constants;
 use constants::{
     ADMIN_CHANGE_COOLDOWN_LEDGERS, ADMIN_TRANSFER_EXPIRY_LEDGERS, DEFAULT_PENALTY_SCORE,
-    DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS, QUEUE_DELAY_LEDGERS,
-    UPGRADE_COOLDOWN_LEDGERS,
+    DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS, MAX_DISCOUNT_RATE,
+    MAX_FEE_TIERS, MAX_PROTOCOL_FEE_BPS, QUEUE_DELAY_LEDGERS,
+    SUPPORTED_DISTRIBUTION_INTERFACE_VERSION, UPGRADE_COOLDOWN_LEDGERS,
 };
 pub mod oracle_interface;
 pub mod oracle_registry;
@@ -57,18 +58,14 @@ use soroban_sdk::{
     Symbol, Vec,
 };
 
-use crate::storage::{get_admin, get_fee_recipient, set_fee_recipient as store_fee_recipient};
-use events::{
-    AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
-    ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
-    DistributionContractUpdated, FundQueueRecovered, FundQueueResolutionAttempted, FundQueueResolved,
-    FundRequested,
-    InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
-    InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
-    InvoiceTransferred, InvoiceUpdated, LPPositionTransferred, ParameterUpdated,
-    PayerSettlementScored, PriceOracleUpdated, SignerRotationCancelled, SignerRotationFinalized,
-    SignerRotationScheduled, TokenAdded, TokenRemoved,
+use crate::storage::{
+    clear_pending_admin, get_admin, get_default_penalty_applied, get_fee_recipient,
+    get_invoice_defaulted_at, get_pending_admin as read_pending_admin,
+    get_pending_admin_expiry as read_pending_admin_expiry, record_invoice_defaulted_if_absent,
+    save_default_penalty_applied, set_fee_recipient as store_fee_recipient,
+    set_pending_admin as write_pending_admin,
 };
+use events::*;
 use invoice::get_last_pause_timestamp;
 use invoice::{
     add_invoice_to_lp, add_invoice_to_payer, add_invoice_to_submitter, add_volume, get_appeal,
@@ -86,7 +83,8 @@ use invoice::{
     save_queue_resolution, set_lp_score, set_max_invoice_amount, set_min_payer_reputation,
     set_paused, set_payer_score, set_reputation, set_token_volume_cap, try_load_invoice,
     try_set_fund_queue_opened_at, clear_fund_queue_state, get_queue_resolved_at,
-    reopen_fund_queue, ContractStats, DisputeRecord, ProtocolStatus, StorageKey,
+    reopen_fund_queue, ContractStats, DisputeRecord, LateSettlementParams, ProtocolStatus,
+    StorageKey,
 };
 // 30-day window in seconds for a payer to file an appeal after a default.
 const APPEAL_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
@@ -193,57 +191,78 @@ impl InvoiceLiquidityContract {
     }
 
     // ------------------------------------------------------------
-/// `set_admin` contract entry point — rotate the contract administrator.
-///
-/// # Authorization (Issue #1183 audit)
-/// The incumbent administrator (stored at `DataKey::Admin`) must authorize the
-/// call: `require_admin` loads that address and invokes `require_auth` on it, so
-/// only the current admin can hand the role over. There is no separate
-/// authorization on `new_admin` — the incoming address is not required to sign.
-///
-/// # Rate limiting
-/// Guarded by `ADMIN_CHANGE_COOLDOWN_LEDGERS` (720 ledgers ≈ 1 h).
-/// The **first-ever** call is always allowed (no prior record). A call made
-/// before the cooldown elapses returns `RateLimited`. Because a rejected call
-/// returns an `Err`, Soroban rolls the whole invocation back — including the
-/// rate-limit write and the admin-action log entry — so a rejected attempt does
-/// **not** consume the cooldown and is not recorded as an executed action.
-///
-/// # Self / duplicate / "invalid" addresses
-/// Rotating to the *same* address (`new_admin == current`) is accepted: it is a
-/// state no-op that still emits `admin_changed` (old == new) and consumes the
-/// cooldown. Soroban `Address` values have no invalid/zero representation, so
-/// there is no address-format check to perform — every address value the caller
-/// supplies is structurally valid, and correctness of the handover is the
-/// operator's responsibility (`RR-1183-1`).
-///
-/// # Effects
-/// On success: records the action in the admin audit log, overwrites
-/// `DataKey::Admin`, and emits `admin_changed { old_admin, new_admin,
-/// timestamp }`.
-///
-/// # Errors
-/// * `Unauthorized` — caller is not the current admin, or the contract is not
-///   initialized.
-/// * `RateLimited` — a prior successful `set_admin` is still within its cooldown.
-///
-/// Access: current admin only
-pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+    // Issue #1435: two-step admin handoff (propose → accept)
+    // ------------------------------------------------------------
+    /// Propose a new contract administrator.
+    ///
+    /// **Proposing does not change the admin** — `get_admin()` keeps returning
+    /// the current admin until the pending address calls [`Self::accept_admin`],
+    /// which proves it can authorize a transaction before control moves. A
+    /// proposal expires [`ADMIN_TRANSFER_EXPIRY_LEDGERS`] ledgers after it is
+    /// staged and can never be accepted afterwards.
+    ///
+    /// Rate-limited in the same cooldown bucket as the deprecated
+    /// [`Self::set_admin`] alias, so the alias cannot bypass the limit.
+    /// Access: Admin only
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "set_admin", ADMIN_CHANGE_COOLDOWN_LEDGERS)?;
-        record_admin_action(&env, "set_admin");
-        // Issue #1167: read the outgoing admin through the checked helper so a
-        // missing Admin key returns `Unauthorized` rather than trapping the
-        // host. `require_admin` above already guarantees the key is present.
-        let old_admin: Address = get_admin(&env).ok_or(ContractError::Unauthorized)?;
-        env.storage().instance().set(&StorageKey::Admin, &new_admin);
-        AdminChangedEvent {
+        record_admin_action(&env, "propose_admin");
+
+        let proposed_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        let expires_at_ledger = env
+            .ledger()
+            .sequence()
+            .saturating_add(ADMIN_TRANSFER_EXPIRY_LEDGERS);
+        write_pending_admin(&env, &new_admin, expires_at_ledger);
+
+        crate::events::AdminTransferProposedEvent {
+            data: AdminTransferProposed {
+                proposed_by,
+                new_admin,
+                expires_at_ledger,
+                proposed_at: env.ledger().timestamp(),
+            },
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Accept a pending admin transfer.
+    ///
+    /// Only the pending address may call this, and it must be the *direct
+    /// invoker*: `Address::require_auth` on a contract address (e.g. the
+    /// governance contract from ADR-012) succeeds exactly when that contract
+    /// is the invoker. This is what makes a typo'd or non-signing address
+    /// harmless — control only moves once the recipient has demonstrated it
+    /// can authorize.
+    /// Access: pending admin only
+    pub fn accept_admin(env: Env) -> Result<(), ContractError> {
+        let pending = read_pending_admin(&env).ok_or(ContractError::NoPendingAdminTransfer)?;
+        let expires_at_ledger = read_pending_admin_expiry(&env).unwrap_or(0);
+        if env.ledger().sequence() > expires_at_ledger {
+            return Err(ContractError::AdminTransferExpired);
+        }
+        // Authorize *before* mutating: a wrong caller never touches storage.
+        pending.require_auth();
+
+        record_admin_action(&env, "accept_admin");
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .ok_or(ContractError::Unauthorized)?;
+        env.storage().instance().set(&StorageKey::Admin, &pending);
+        clear_pending_admin(&env);
+
+        crate::events::AdminChangedEvent {
             data: AdminChanged {
                 old_admin,
                 new_admin: pending,
                 timestamp: env.ledger().timestamp(),
             },
-        );
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -259,18 +278,39 @@ pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         let cancelled_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
         clear_pending_admin(&env);
 
-        env.events().publish(
-            (
-                Symbol::new(&env, "admin_transfer_cancelled"),
-                cancelled_by.clone(),
-            ),
-            AdminTransferCancelled {
+        crate::events::AdminTransferCancelledEvent {
+            data: AdminTransferCancelled {
                 cancelled_by,
                 timestamp: env.ledger().timestamp(),
             },
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// The in-flight admin transfer proposal as `(new_admin,
+    /// expires_at_ledger)`, or `None` when nothing is pending **or the
+    /// proposal has already expired** (an expired proposal is reported as
+    /// absent because it can never be accepted).
+    /// Access: Anyone
+    pub fn get_pending_admin(env: Env) -> Option<(Address, u32)> {
+        let new_admin = read_pending_admin(&env)?;
+        let expires_at_ledger = read_pending_admin_expiry(&env)?;
+        if env.ledger().sequence() > expires_at_ledger {
+            return None;
+        }
+        Some((new_admin, expires_at_ledger))
+    }
+
+    /// **Deprecated:** thin alias for [`Self::propose_admin`].
+    ///
+    /// It no longer writes the admin directly — it only stages a proposal
+    /// that the new address must accept — so existing SDK/CLI wrappers keep
+    /// working while the single-step write becomes impossible. Use
+    /// `propose_admin` in new code.
+    /// Access: Admin only
+    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+        Self::propose_admin(env, new_admin)
     }
 
 /// `update_fee_rate` contract entry point.
@@ -5461,24 +5501,6 @@ impl InvoiceLiquidityContract {
 // ----------------------------------------------------------------
 // TOKEN HELPERS
 // ----------------------------------------------------------------
-
-/// Clear all fund-queue keys for `invoice_id` and, if any existed, emit
-/// `FundQueueRecovered` so indexers drop the invoice from queue views.
-/// Returns whether anything was removed (Issue #1440).
-fn purge_fund_queue(env: &Env, invoice_id: u64, status: &InvoiceStatus) -> bool {
-    let (entries_removed, cleared) = clear_fund_queue_state(env, invoice_id);
-    if cleared {
-        env.events().publish(
-            (Symbol::new(env, "fund_queue_recovered"), invoice_id),
-            FundQueueRecovered {
-                invoice_id,
-                status: status.clone(),
-                entries_removed,
-            },
-        );
-    }
-    cleared
-}
 
 fn token_client<'a>(env: &'a Env, token: &Address) -> TokenClient<'a> {
     TokenClient::new(env, token)

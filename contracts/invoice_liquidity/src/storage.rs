@@ -33,10 +33,9 @@ pub enum DataKey {
     /// Issue #1435: ledger sequence after which the pending admin proposal
     /// expires and can no longer be accepted.
     PendingAdminExpiry,
-    /// Issue #645: monotonic counter of admin actions ever recorded — the
-    /// sequence number assigned to the next `AdminActionLog` entry and the
-    /// basis for "newest first" reads. Stored in *instance* storage.
-    AdminActionCount,
+    /// Dedicated protocol-fee recipient (Issue #1390). Unset = fees are
+    /// routed to the admin.
+    FeeRecipient,
 
     // Persistent Storage
     Invoice(u64),         // DEPRECATED: kept for backwards compatibility
@@ -82,9 +81,6 @@ pub enum DataKey {
     /// enum fail to compile (E0428); removing it restores the append-only
     /// discriminant order used by the deployed layout.
     AdminActionLog(u32),
-    /// Issue #645: monotonically increasing sequence number of the next
-    /// admin action log entry.
-    AdminActionCount,
     /// Issue #1445: governance-configured late-settlement scoring parameters
     /// (`LateSettlementParams`, instance storage). Unset = defaults.
     LateSettlementParams,
@@ -990,16 +986,6 @@ pub fn get_queue_resolved_at(env: &Env, invoice_id: u64) -> Option<u32> {
         .get(&DataKey::QueueResolvedAt(invoice_id))
 }
 
-/// Remove every queue-related entry for `invoice_id` (queue, resolution,
-/// resolution ledger, opened-at ledger). Idempotent.
-pub fn clear_fund_queue_state(env: &Env, invoice_id: u64) {
-    let p = env.storage().persistent();
-    p.remove(&DataKey::FundQueue(invoice_id));
-    p.remove(&DataKey::QueueResolution(invoice_id));
-    p.remove(&DataKey::QueueResolvedAt(invoice_id));
-    p.remove(&DataKey::FundQueueOpenedAt(invoice_id));
-}
-
 /// Reopen the queue after evicting a stalled winner: drop the resolution and
 /// restart the maturity window for the remaining LPs (or clear it if empty).
 pub fn reopen_fund_queue(
@@ -1043,6 +1029,58 @@ pub fn get_fund_queue_opened_at(env: &Env, invoice_id: u64) -> Option<u32> {
         extend_fund_queue_ttl(env, invoice_id);
     }
     opened_at
+}
+
+/// Issue #1015: live TTL (and margin above
+/// `TTL_MIN_LEDGERS_BEFORE_UPGRADE`) for each fund-queue-related persistent
+/// key of `invoice_id`, so operators can monitor queue health and catch TTL
+/// drift before it causes an upgrade rejection (Issue #1082) or a
+/// `QueueStateArchived` failure (Issue #1013), rather than finding out only
+/// when one of those checks actually fires.
+///
+/// `None` fields mean either the key does not currently exist (never
+/// written, or already evicted) **or** the remaining TTL is not readable
+/// from the host — see [`persistent_ttl`], which only reports real values
+/// under `testutils`. On-chain every field is therefore `None`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundQueueTtlMargins {
+    pub fund_queue_ttl: Option<u32>,
+    pub fund_queue_margin: Option<i64>,
+    pub fund_queue_opened_at_ttl: Option<u32>,
+    pub fund_queue_opened_at_margin: Option<i64>,
+    pub queue_resolution_ttl: Option<u32>,
+    pub queue_resolution_margin: Option<i64>,
+}
+
+/// Issue #1015: TTL margin report for `invoice_id`'s fund-queue keys.
+pub fn get_fund_queue_ttl_margins(env: &Env, invoice_id: u64) -> FundQueueTtlMargins {
+    let threshold = i64::from(crate::constants::TTL_MIN_LEDGERS_BEFORE_UPGRADE);
+
+    let mut margin = |key: DataKey| -> (Option<u32>, Option<i64>) {
+        if !env.storage().persistent().has(&key) {
+            return (None, None);
+        }
+        match persistent_ttl(env, &key) {
+            Some(ttl) => (Some(ttl), Some(i64::from(ttl) - threshold)),
+            None => (None, None),
+        }
+    };
+
+    let (fund_queue_ttl, fund_queue_margin) = margin(DataKey::FundQueue(invoice_id));
+    let (fund_queue_opened_at_ttl, fund_queue_opened_at_margin) =
+        margin(DataKey::FundQueueOpenedAt(invoice_id));
+    let (queue_resolution_ttl, queue_resolution_margin) =
+        margin(DataKey::QueueResolution(invoice_id));
+
+    FundQueueTtlMargins {
+        fund_queue_ttl,
+        fund_queue_margin,
+        fund_queue_opened_at_ttl,
+        fund_queue_opened_at_margin,
+        queue_resolution_ttl,
+        queue_resolution_margin,
+    }
 }
 
 /// Remove every piece of fund-queue state held for `invoice_id`:

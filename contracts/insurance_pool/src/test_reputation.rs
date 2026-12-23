@@ -71,13 +71,15 @@ fn rep_setup(score: u32) -> RepSetup {
     let env = Env::default();
     env.mock_all_auths();
 
-    let pool_id = env.register_contract(None, InsurancePool);
-    let pool = InsurancePoolClient::new(&env, &pool_id);
     let admin = Address::generate(&env);
     let token = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    pool.initialize(&admin, &1_000_000_000, &token);
+    let pool_id = env.register(
+        InsurancePool,
+        (admin.clone(), 1_000_000_000_i128, token, admin),
+    );
+    let pool = InsurancePoolClient::new(&env, &pool_id);
     pool.set_risk_multiplier(&1, &100);
 
     let source_id = env.register_contract(None, ScoreSource);
@@ -164,11 +166,17 @@ fn reputation_lookup_failure_fails_closed_and_is_observable() {
 fn reputation_source_unset_gives_no_discount() {
     let env = Env::default();
     env.mock_all_auths();
-    let pool = InsurancePoolClient::new(&env, &env.register_contract(None, InsurancePool));
+    let admin = Address::generate(&env);
     let token = env
         .register_stellar_asset_contract_v2(Address::generate(&env))
         .address();
-    pool.initialize(&Address::generate(&env), &1_000_000_000, &token);
+    let pool = InsurancePoolClient::new(
+        &env,
+        &env.register(
+            InsurancePool,
+            (admin.clone(), 1_000_000_000_i128, token, admin),
+        ),
+    );
     pool.set_risk_multiplier(&1, &100);
     let lp = Address::generate(&env);
     pool.increment_default_count(&lp);

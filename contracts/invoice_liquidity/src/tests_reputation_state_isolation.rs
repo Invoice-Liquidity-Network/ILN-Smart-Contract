@@ -215,7 +215,7 @@ fn test_payer_score_reads_only_from_iln() {
     let now = t.env.ledger().timestamp();
     let due_date = now + DUE_DATE_OFFSET;
     for i in 0..10 {
-        let inv = bonus.submit_invoice(
+        let inv_id = bonus.submit_invoice(
             &t.freelancer,
             &address,
             &INVOICE_AMOUNT,
