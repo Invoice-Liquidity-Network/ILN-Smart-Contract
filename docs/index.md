@@ -37,6 +37,8 @@ Start here when you are looking for ILN protocol, contract, service, or contribu
 | [Governance Security Summary](governance-security-summary.md) | Reviewer-facing synthesis of governance-hardening findings: quadratic voting, delegation bounds, snapshot timing, spam resistance, quorum, and the veto sunset roadmap. |
 | [Public Status Page](public-status-page.md) | Public, non-sensitive protocol-health page: what is shown/excluded, hosting decision, thresholds, failure behaviour. |
 | [Incident Response Runbook](incident-response-runbook.md) | Protocol-wide incident coordination: severity, roles, `pause()` decision authority, communication, and links to every component runbook. |
+| [Token Deauthorization & Payout Recovery Playbook](token-deauthorization-incident-playbook.md) | Read-only diagnosis of an escrowed payout after an issuer freeze, the issuer re-authorization step, and the safe claim retry with its blocked states. |
+| [Insurance Claim Evidence — Privacy & Retention Note](insurance-claim-evidence-privacy-retention.md) | What the on-chain evidence digest commits, what must stay off-chain, submitter vs reviewer duties, and retention the contract cannot perform. |
 | [Observability Standards](observability-standards.md) | Structured JSON logging format and the correlation-ID scheme across the indexer and notifications services. |
 | [Access Control](access-control.md) | Roles and authorization rules. |
 | [Upgrade Guide](upgrade-guide.md) | Contract upgrade procedure and safeguards. |
@@ -70,6 +72,7 @@ The [SCF technical narrative](scf-technical-narrative.md) points here instead of
 | Document | Description |
 |----------|-------------|
 | [SDK Integration Guide](sdk-integration.md) | TypeScript examples for contract interactions. |
+| [Invoice Error Decision Table](invoice-error-decision-table.md) | Per-code wallet mapping: originating operation, user meaning, retryability class, and the read view or party that resolves it. |
 | [SDK README](../sdk/README.md) | Package usage for `@iln/sdk`. |
 | [Oracle Design](oracle-design.md) | Optional payer-verification oracle model. |
 | [Oracle Integration](oracle-integration.md) | Deploying and registering compatible oracles. |
@@ -94,6 +97,7 @@ The [SCF technical narrative](scf-technical-narrative.md) points here instead of
 |----------|-------------|
 | [Architecture Decision Records](adr/README.md) | ADR list and decision history. |
 | [CI/CD](ci-cd.md) | Continuous integration and deployment workflows. |
+| [Adding a New Contract Crate](adding-a-contract-crate.md) | Contributor checklist and crate skeleton: workspace membership, tests, ABI/spec generation, dependency wiring, access gates, and release checks. |
 | [Code Freeze Procedure](code-freeze-procedure.md) | Release freeze process. |
 | [Benchmarks](benchmarks.md) | Gas and resource usage tracking. |
 | [Support Channels](support-channels.md) | Where to report bugs, ask questions, and request features. |
