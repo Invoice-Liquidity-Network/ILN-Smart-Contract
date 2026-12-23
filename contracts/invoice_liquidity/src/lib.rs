@@ -22,9 +22,9 @@ use access::*;
 use access::{check_rate_limit, with_reentrancy_lock};
 pub mod constants;
 use constants::{
-    ADMIN_CHANGE_COOLDOWN_LEDGERS, DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS,
-    MAX_DISCOUNT_RATE, MAX_FEE_TIERS, MAX_PROTOCOL_FEE_BPS, QUEUE_DELAY_LEDGERS,
-    SUPPORTED_DISTRIBUTION_INTERFACE_VERSION, UPGRADE_COOLDOWN_LEDGERS,
+    ADMIN_CHANGE_COOLDOWN_LEDGERS, ADMIN_TRANSFER_EXPIRY_LEDGERS, DEFAULT_PENALTY_SCORE,
+    DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS, QUEUE_DELAY_LEDGERS,
+    UPGRADE_COOLDOWN_LEDGERS,
 };
 pub mod oracle_interface;
 pub mod oracle_registry;
@@ -240,7 +240,32 @@ pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         AdminChangedEvent {
             data: AdminChanged {
                 old_admin,
-                new_admin,
+                new_admin: pending,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Withdraw a pending admin transfer proposal. Works even after the
+    /// proposal expired, so operators can clean up a stale entry.
+    /// Access: Admin only
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), ContractError> {
+        require_admin(&env)?;
+        if read_pending_admin(&env).is_none() {
+            return Err(ContractError::NoPendingAdminTransfer);
+        }
+        record_admin_action(&env, "cancel_admin_transfer");
+        let cancelled_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        clear_pending_admin(&env);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_transfer_cancelled"),
+                cancelled_by.clone(),
+            ),
+            AdminTransferCancelled {
+                cancelled_by,
                 timestamp: env.ledger().timestamp(),
             },
         }
@@ -4429,7 +4454,7 @@ data: FundQueueRecovered {
     //   1. Payer calls `appeal_default(invoice_id, evidence_hash)`.
     //   2. Invoice transitions to `Appealed` status.
     //   3. Admin/governance calls `resolve_appeal(invoice_id, upheld)`.
-    //      - upheld=true  → default reversed, score restored.
+    //      - upheld=true  → default reversed, this default's penalty reversed.
     //      - upheld=false → invoice remains Defaulted.
     // ================================================================
 
@@ -4474,9 +4499,22 @@ data: FundQueueRecovered {
 
         let now = env.ledger().timestamp();
 
-        // Appeal must be filed within the appeal window after default.
-        // A default can only occur after due_date, so we measure from due_date.
-        if now > u64::from(invoice.due_date).saturating_add(APPEAL_WINDOW_SECONDS) {
+        // Issue #1433: the appeal window runs from when the default was
+        // *recorded* — `[defaulted_at, defaulted_at + APPEAL_WINDOW_SECONDS]`
+        // — not from `due_date`. `claim_default` may fire at any time after
+        // the due date, so anchoring to `due_date` let an LP that waited 31+
+        // days deny the payer any appeal time at all.
+        //
+        // Legacy invoices defaulted before the lifecycle-timestamp store
+        // existed have no recorded `defaulted_at`; they keep the previous
+        // rule (measured from `due_date`) so their behavior is unchanged.
+        //
+        // Boundary: `>` matches the pre-existing convention — an appeal filed
+        // exactly at `defaulted_at + APPEAL_WINDOW_SECONDS` is accepted, one
+        // second later is rejected.
+        let appeal_anchor = get_invoice_defaulted_at(&env, invoice_id)
+            .unwrap_or_else(|| u64::from(invoice.due_date));
+        if now > appeal_anchor.saturating_add(APPEAL_WINDOW_SECONDS) {
             return Err(ContractError::AppealWindowClosed);
         }
 
@@ -4516,7 +4554,9 @@ data: FundQueueRecovered {
 
     /// Resolve a pending appeal (admin / governance only).
     ///
-    /// * `upheld=true`  → reverse the default, restore pre-default score, status → Defaulted (reversed).
+    /// * `upheld=true`  → reverse the default, add back exactly the penalty this default applied
+    ///   (score changes made during the appeal and other defaults' penalties are preserved),
+    ///   status → Defaulted (reversed).
     ///   In practice the status transitions back to Defaulted with score restored so the LP
     ///   can still collect principal they were already refunded. The key effect is reputation repair.
     /// * `upheld=false` → reject the appeal; invoice remains Defaulted (status reverts from Appealed).
@@ -4544,8 +4584,19 @@ data: FundQueueRecovered {
         let now = env.ledger().timestamp();
 
         if upheld {
-            // Restore the payer's reputation to what it was before the default.
-            set_payer_score(&env, &invoice.payer, appeal.pre_default_score);
+            // Issue #1434: reverse only the penalty *this* default applied.
+            // Adding the stored delta back keeps every score change that
+            // happened while the appeal was pending (on-time payments, decay)
+            // and every penalty from other defaults that were never appealed.
+            //
+            // Fallback for appeals written before this store existed: the
+            // penalty was always `min(DEFAULT_PENALTY_SCORE,
+            // pre_default_score)`, so recompute it from the snapshot.
+            let penalty = get_default_penalty_applied(&env, invoice_id)
+                .unwrap_or_else(|| DEFAULT_PENALTY_SCORE.min(appeal.pre_default_score));
+            let current_score = get_payer_score(&env, &invoice.payer);
+            // `set_payer_score` clamps to the score ceiling (100).
+            set_payer_score(&env, &invoice.payer, current_score.saturating_add(penalty));
 
             // Decrement invoices_defaulted count since the default was reversed
             let mut profile = get_reputation(&env, &invoice.payer);

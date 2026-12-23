@@ -19,6 +19,8 @@
 
 #[cfg(test)]
 extern crate std;
+// Non-contract helper modules (e.g. `claim_prioritization`) allocate.
+extern crate alloc;
 
 // Not wired into any entry point yet, and it needs a heap allocator, which the
 // contract WASM does not provide. Compiled for its tests only.

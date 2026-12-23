@@ -544,8 +544,12 @@ pub struct AppealRecord {
     pub evidence_hash: BytesN<32>,
     /// Ledger timestamp when the appeal was filed.
     pub appealed_at: u32,
-    /// Payer reputation score just before the default was applied,
-    /// used to restore the score if the appeal is upheld.
+    /// Payer reputation score just before the default was applied.
+    ///
+    /// Snapshot kept for auditability and as the fallback input for
+    /// `resolve_appeal` when the applied-penalty delta (Issue #1434) is
+    /// missing for a pre-upgrade appeal. Upheld appeals add back the stored
+    /// delta rather than restoring this value verbatim.
     pub pre_default_score: u32,
 }
 

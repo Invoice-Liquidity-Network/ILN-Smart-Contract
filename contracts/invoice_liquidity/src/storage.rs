@@ -26,11 +26,17 @@ pub enum DataKey {
     /// Issue #655: governance-configurable cap on a single invoice's `amount`,
     /// for a staged mainnet rollout. `0` = uncapped (default).
     MaxInvoiceAmount,
-    /// Issue #1390: dedicated protocol-fee recipient, separate from Admin, so
-    /// fees stay collectible after governance becomes the admin (a
-    /// governance contract has no token-withdrawal path). Unset falls back
-    /// to Admin for backwards compatibility with existing deployments.
-    FeeRecipient,
+    /// Issue #1435: proposed new admin awaiting `accept_admin()` — the
+    /// second step of the two-step admin handoff. Present only while a
+    /// proposal is in flight; cleared on accept/cancel.
+    PendingAdmin,
+    /// Issue #1435: ledger sequence after which the pending admin proposal
+    /// expires and can no longer be accepted.
+    PendingAdminExpiry,
+    /// Issue #645: monotonic counter of admin actions ever recorded — the
+    /// sequence number assigned to the next `AdminActionLog` entry and the
+    /// basis for "newest first" reads. Stored in *instance* storage.
+    AdminActionCount,
 
     // Persistent Storage
     Invoice(u64),         // DEPRECATED: kept for backwards compatibility
@@ -48,6 +54,16 @@ pub enum DataKey {
     Reputation(Address),
     Appeal(u64),
     PreDefaultPayerScore(u64),
+    /// Issue #1433: lifecycle timestamps recorded as the invoice advances
+    /// through its state machine (today: when a default was actually
+    /// recorded by `claim_default`). Absent for legacy invoices defaulted
+    /// before this store existed.
+    InvoiceLifecycle(u64),
+    /// Issue #1434: reputation penalty `claim_default` actually applied to
+    /// the payer (`pre_default_score - post_default_score`, i.e. `min(5,
+    /// pre_default_score)` once the score floors at 0). An upheld appeal
+    /// reverses exactly this delta instead of restoring a stale snapshot.
+    DefaultPenaltyApplied(u64),
     LpScore(Address),
     FundQueue(u64),
     QueueResolution(u64),
@@ -1087,6 +1103,117 @@ pub fn get_pre_default_payer_score(env: &Env, invoice_id: u64) -> Option<u32> {
     env.storage()
         .persistent()
         .get(&DataKey::PreDefaultPayerScore(invoice_id))
+}
+
+// ----------------------------------------------------------------
+// Invoice lifecycle timestamps (Issue #1433)
+// ----------------------------------------------------------------
+
+/// Timestamps recorded as an invoice advances through its state machine.
+///
+/// Kept in one record (rather than one key per event) so future transitions
+/// can be added without growing the `DataKey` enum. `defaulted_at` is the
+/// anchor for the payer's appeal window: measuring from it — not from
+/// `due_date` — makes the window identical for every payer regardless of
+/// when the LP happened to call `claim_default`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvoiceLifecycleTimestamps {
+    /// Unix timestamp at which `claim_default` first recorded the default.
+    pub defaulted_at: u64,
+}
+
+/// Read the lifecycle timestamps recorded for `invoice_id`, if any.
+pub fn get_invoice_lifecycle_timestamps(
+    env: &Env,
+    invoice_id: u64,
+) -> Option<InvoiceLifecycleTimestamps> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::InvoiceLifecycle(invoice_id))
+}
+
+/// Record when the default for `invoice_id` happened, **only if it has not
+/// been recorded yet**, and return the recorded timestamp.
+///
+/// Write-once (`_if_absent`) semantics matter because an upheld appeal
+/// returns the invoice to `Defaulted`: the appeal window must stay anchored
+/// to the *original* default, never to a later re-default or to the appeal
+/// resolution time.
+pub fn record_invoice_defaulted_if_absent(env: &Env, invoice_id: u64, defaulted_at: u64) -> u64 {
+    let key = DataKey::InvoiceLifecycle(invoice_id);
+    if let Some(existing) = env
+        .storage()
+        .persistent()
+        .get::<DataKey, InvoiceLifecycleTimestamps>(&key)
+    {
+        return existing.defaulted_at;
+    }
+    let value = InvoiceLifecycleTimestamps { defaulted_at };
+    env.storage().persistent().set(&key, &value);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, 1_000_000, 2_000_000);
+    value.defaulted_at
+}
+
+/// The timestamp at which the default for `invoice_id` was recorded, or
+/// `None` for a legacy invoice defaulted before this store existed.
+pub fn get_invoice_defaulted_at(env: &Env, invoice_id: u64) -> Option<u64> {
+    get_invoice_lifecycle_timestamps(env, invoice_id).map(|ts| ts.defaulted_at)
+}
+
+// ----------------------------------------------------------------
+// Applied default penalty (Issue #1434)
+// ----------------------------------------------------------------
+
+/// Store the reputation penalty `claim_default` actually applied to the
+/// payer for `invoice_id` (`pre_default_score - post_default_score`).
+///
+/// Stored under its own key rather than added as a field of `AppealRecord`
+/// so that appeals written before this change keep decoding unchanged (see
+/// `docs/storage-layout.md`).
+pub fn save_default_penalty_applied(env: &Env, invoice_id: u64, penalty: u32) {
+    let key = DataKey::DefaultPenaltyApplied(invoice_id);
+    env.storage().persistent().set(&key, &penalty);
+    env.storage().persistent().extend_ttl(&key, 1_000_000, 2_000_000);
+}
+
+/// The penalty applied by `claim_default`, or `None` for a default recorded
+/// before this store existed (appeal resolution falls back to
+/// `min(DEFAULT_PENALTY_SCORE, pre_default_score)`).
+pub fn get_default_penalty_applied(env: &Env, invoice_id: u64) -> Option<u32> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::DefaultPenaltyApplied(invoice_id))
+}
+
+// ----------------------------------------------------------------
+// Two-step admin handoff (Issue #1435)
+// ----------------------------------------------------------------
+
+/// The admin address proposed by `propose_admin`, if a proposal is in flight.
+pub fn get_pending_admin(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::PendingAdmin)
+}
+
+/// The ledger sequence after which the pending admin proposal expires.
+pub fn get_pending_admin_expiry(env: &Env) -> Option<u32> {
+    env.storage().instance().get(&DataKey::PendingAdminExpiry)
+}
+
+/// Stage a pending admin proposal together with its expiry ledger.
+pub fn set_pending_admin(env: &Env, admin: &Address, expiry_ledger: u32) {
+    env.storage().instance().set(&DataKey::PendingAdmin, admin);
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingAdminExpiry, &expiry_ledger);
+}
+
+/// Drop any pending admin proposal (accepted, cancelled or expired).
+pub fn clear_pending_admin(env: &Env) {
+    env.storage().instance().remove(&DataKey::PendingAdmin);
+    env.storage().instance().remove(&DataKey::PendingAdminExpiry);
 }
 
 // ----------------------------------------------------------------

@@ -7,6 +7,11 @@ pub const MAX_DISCOUNT_RATE: u32 = 5000;
 pub const MAX_PROTOCOL_FEE_BPS: u32 = 10_000;
 pub const DEFAULT_PAYER_SCORE: u32 = 50;
 pub const DEFAULT_LP_SCORE: u32 = 50;
+/// Reputation points deducted from a payer when one of their invoices
+/// defaults (Issue #1434). An upheld appeal adds back exactly the delta
+/// that was actually applied, which is `min(DEFAULT_PENALTY_SCORE,
+/// pre_default_score)` once the score floors at 0.
+pub const DEFAULT_PENALTY_SCORE: u32 = 5;
 pub const TOP_PAYERS_CAPACITY: u32 = 50;
 pub const CONTRACT_VERSION: &str = "1.0.0";
 /// Issue #539: Current storage schema version. Bump this whenever the
@@ -32,7 +37,17 @@ pub const SUPPORTED_DISTRIBUTION_INTERFACE_VERSION: u32 = 1;
 pub const DEFAULT_RATE_LIMIT_LEDGERS: u64 = 120;
 
 /// Rate limit cooldown for `set_admin` — 1 hour (720 ledgers at 5s).
+///
+/// Also applies to `propose_admin` (Issue #1435): both entry points share
+/// this cooldown bucket so the deprecated `set_admin` alias cannot be used
+/// to sidestep the rate limit.
 pub const ADMIN_CHANGE_COOLDOWN_LEDGERS: u64 = 720;
+
+/// Issue #1435: how long a `propose_admin` proposal remains acceptable, in
+/// ledgers. 120_960 ledgers ≈ 7 days at ~5 s/ledger — long enough for a
+/// governance contract to be deployed and accept, short enough that a stale
+/// proposal cannot be accepted months later.
+pub const ADMIN_TRANSFER_EXPIRY_LEDGERS: u32 = 120_960;
 
 /// Rate limit cooldown for `upgrade` — 2 hours (1440 ledgers at 5s).
 pub const UPGRADE_COOLDOWN_LEDGERS: u64 = 1440;
