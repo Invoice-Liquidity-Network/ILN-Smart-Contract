@@ -20,6 +20,11 @@ cargo test -p invoice_liquidity --test cross_contract_invariants_test
 
 ---
 
+> **Evidence status (Issue #1429).** Test names cited here were checked by
+> `scripts/verify-closed-issues.sh`; see
+> [verification-matrix.md § Test evidence cited in audit documents](verification-matrix.md#test-evidence-cited-in-audit-documents).
+> `tests_lifecycle_invariants.rs` is **not declared as a module**, so it has never compiled: `cargo test -p invoice_liquidity --lib tests_lifecycle_invariants` runs zero tests, and every `acc_*`, `auth_*`, `set_*`, `rb_*` and `prop_*` test cited below is unverified. Only `cross_contract_invariants_test.rs` (18/18 passing) is executed evidence. Wiring it in is follow-up [F1](verification-followups.md#f1). Only citations marked *Passes* there count as executed evidence.
+
 ## 1. States
 
 | State | Meaning | Kind |
