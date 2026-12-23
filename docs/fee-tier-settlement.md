@@ -83,10 +83,15 @@ computes (`lib.rs:3260-3328`):
 
 ```
 fee_rate       = effective_fee_rate(env, invoice.amount)
-protocol_fee   = invoice.amount * fee_rate / 10_000        // 0 on i128 overflow
+protocol_fee   = bps_of(invoice.amount, fee_rate)           // floor(amount * rate / 10_000)
 distribute     = invoice.amount - protocol_fee              // saturating
-funder_share_i = distribute * fund_amount_i / invoice.amount // truncated, per funder
+funder_share_i = mul_div(distribute, fund_amount_i, invoice.amount) // truncated, per funder
 ```
+
+All of these are computed by `compute_settlement` before the payer is
+charged or any state is written; any overflow returns `ArithmeticOverflow`
+(Issue #1432). `quote_settlement` calls the same function, so it returns the
+same error `mark_paid` would.
 
 - `protocol_fee`, when `> 0`, is paid to the admin via
   `token_safety::pay_or_escrow` (a frozen admin is escrowed, not fatal).
@@ -191,11 +196,21 @@ These tests document observed behavior; they do not assert a vulnerability.
   `min_amount`, or that adjacent thresholds increase. INV-FEE2 then depends on
   storage order. Governance should supply an ascending, de-duplicated table; a
   future hardening could sort/validate on write (a storage-compatible change).
-- **RR-3 — Overflow paths are silent-zeroed, inconsistently.** `protocol_fee`
-  uses `checked_mul(...).unwrap_or(0)` (an overflow would silently charge **no**
-  fee), while the primary LP payout uses `checked_mul(...).ok_or(ArithmeticOverflow)?`
-  (an overflow errors). With realistic `amount`/`rate` magnitudes neither can
-  overflow `i128`, so this is latent, not live.
+- **RR-3 — Overflow paths (resolved by Issue #1432).** Every fee, discount,
+  funder share and refund that feeds a transfer used to be
+  `checked_mul(...).unwrap_or(0)`, so an overflow meant no fee, a zero funder
+  share, a full-price tranche, a freelancer advance at full face value, or a
+  refund larger than the LP paid. They now go through the shared helpers
+  `bps_of` / `mul_div` / `tranche_cost` (`lib.rs`) and return
+  `ArithmeticOverflow` before any state write or transfer. Remaining limit:
+  `funder_share = distribute * fund_amount / amount` overflows once the face
+  value passes about `1.3e19` base units (`sqrt(i128::MAX)`), so such an invoice
+  cannot settle (it fails closed rather than mispaying). This is 1.3e12 tokens
+  at 7 decimals but only ~13 tokens at 18 decimals. Because
+  `max_invoice_amount` defaults to `0` (uncapped), governance should set it
+  below that bound for every token, and in particular before an 18-decimal
+  token is allowlisted. `claim_default` refund arithmetic is out of scope here
+  (F-04). Pinned by `tests_checked_bps_math.rs`.
 - **RR-4 — Dust is unrecoverable by design.** The sub-unit remainder retained by
   truncation (INV-FEE8) accumulates in the contract with no sweep entry point. It
   is economically negligible (≤ N-1 base units per settlement) but is not

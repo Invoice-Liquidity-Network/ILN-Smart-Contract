@@ -1150,6 +1150,33 @@ pub struct InvoiceExpiredEvent {
     pub data: InvoiceExpired,
 }
 
+/// Issue #1431: emitted by `expire_invoice` when a past-due
+/// `PartiallyFunded` invoice is expired and its partial funders refunded.
+/// Always followed by `InvoiceExpired` for the same invoice in the same
+/// invocation.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartialFundingExpired {
+    pub invoice_id: u64,
+    pub freelancer: Address,
+    pub token: Address,
+    /// `amount_funded` at expiry (face value of the partial tranches).
+    pub amount_funded: i128,
+    /// Sum of what was paid or escrowed back to the funders; equals what they
+    /// transferred in.
+    pub refunded_total: i128,
+    pub funder_count: u32,
+}
+
+/// Issue #1431: on-chain event for [`PartialFundingExpired`]. Topics
+/// `("partial_expired", invoice_id)`.
+#[contractevent(topics = ["partial_expired"], data_format = "single-value")]
+pub struct PartialFundingExpiredEvent {
+    #[topic]
+    pub invoice_id: u64,
+    pub data: PartialFundingExpired,
+}
+
 /// Emitted by `mark_paid` on full settlement with the payer-score change the
 /// late-settlement rule applied (Issue #1445). Emitted even when the score is
 /// unchanged (late within the grace period), so indexers always see why.

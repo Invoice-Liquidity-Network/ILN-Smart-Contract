@@ -487,10 +487,8 @@ All amounts are stored and transferred in **stroops** (Stellar's base unit). 1 U
 Discount calculation uses integer basis points to avoid floating point:
 
 ```rust
-let discount_amount = invoice.amount
-    .checked_mul(invoice.discount_rate as i128)
-    .unwrap_or(0)
-    / 10_000;
+// floor(amount * rate / 10_000); overflow returns ArithmeticOverflow (Issue #1432)
+let discount_amount = bps_of(invoice.amount, invoice.discount_rate)?;
 ```
 
 ### Event emissions

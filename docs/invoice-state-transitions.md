@@ -42,7 +42,7 @@ states.
 | `Defaulted` | in-flight | past `due_date`, unpaid, LPs refunded | `== amount` | `< amount` |
 | `Appealed` | in-flight | payer contests a default | `== amount` | `< amount` |
 | `Disputed` | in-flight | payer disputes before settlement | any | any |
-| `Expired` | **terminal** | past `due_date` with no funding | `0` | `0` |
+| `Expired` | **terminal** | past `due_date` before full funding; any partial funders refunded (#1431) | `0`, or the refunded partial total (kept as history) | `0` |
 | `Cancelled` | **terminal** | cancelled before full funding, or dispute upheld | any | any |
 
 Terminal states (`Paid`, `Expired`, `Cancelled`) have **no outbound
@@ -65,12 +65,13 @@ precondition beyond the `from` state.
 | T2 | `update_invoice` | `Pending` | `Pending` | `now < due_date` | freelancer |
 | T3 | `convert_invoice_token` | `Pending` | `Pending` | `now < due_date`, new token allowlisted | freelancer |
 | T4 | `transfer_invoice` | `Pending` | `Pending` | `new_freelancer ≠ payer` (`SelfInvoice`), `new_freelancer ≠ freelancer` (`TransferToCurrentFreelancer`) — same `validate_parties` helper as T1 | freelancer |
-| T5 | `fund_invoice` | `Pending` \| `PartiallyFunded` | `PartiallyFunded` | `amount_funded + f < amount` | LP (`require_lp`) |
-| T6 | `fund_invoice` | `Pending` \| `PartiallyFunded` | `Funded` | `amount_funded + f == amount` | LP (`require_lp`) |
+| T5 | `fund_invoice` | `Pending` \| `PartiallyFunded` | `PartiallyFunded` | `now <= due_date`, `amount_funded + f < amount` | LP (`require_lp`) |
+| T6 | `fund_invoice` | `Pending` \| `PartiallyFunded` | `Funded` | `now <= due_date`, `amount_funded + f == amount` | LP (`require_lp`) |
 | T7 | `transfer_lp_position` | `Funded` | `Funded` | caller is current LP | current LP |
 | T8 | `cancel_invoice` | `Pending` | `Cancelled` | none | freelancer |
 | T9 | `cancel_invoice` | `PartiallyFunded` | `Cancelled` | refunds all LPs | freelancer |
 | T10 | `expire_invoice` | `Pending` | `Expired` | `now > due_date` | anyone |
+| T10b | `expire_invoice` | `PartiallyFunded` | `Expired` | `now > due_date`; refunds every partial funder what it paid, releases outstanding principal, burns the NFT, clears the fund queue (#1431) | anyone |
 | T11 | `mark_paid` | `Funded` | `Funded` | `amount_paid + x < amount` (partial) | payer |
 | T12 | `mark_paid` | `Funded` | `Paid` | `amount_paid + x == amount` (full) | payer |
 | T13 | `claim_default` | `Funded` | `Defaulted` | `now >= due_date`, caller is an LP | LP funder |
@@ -81,20 +82,24 @@ precondition beyond the `from` state.
 | T18 | `resolve_dispute` (`resolution = 2`) | `Disputed` | `Funded` \| `PartiallyFunded` \| `Pending` | admin; target derived from `amount_funded` | admin |
 | T19 | `auto_resolve_dispute` | `Disputed` | `Funded` \| `PartiallyFunded` \| `Pending` | dispute timeout reached; target derived from `amount_funded` | anyone |
 
-### Side-effect expiry
+### Past-due rejection (no side-effect expiry)
 
-Three entries that operate on a still-`Pending` invoice first apply an
-implicit `Pending → Expired` transition when the invoice is already past due,
-persist it, and then return `InvoiceExpired`:
+Three entry points refuse a past-due invoice with `InvoiceExpired`:
 
-| Entry point | Condition that triggers implicit expiry |
-| --- | --- |
-| `update_invoice` (T2) | `now >= due_date` |
-| `convert_invoice_token` (T3) | `now >= due_date` |
-| `fund_invoice` (T5/T6) | `now > due_date` |
+| Entry point | Applies to | Condition |
+| --- | --- | --- |
+| `update_invoice` (T2) | `Pending` | `now >= due_date` |
+| `convert_invoice_token` (T3) | `Pending` | `now >= due_date` |
+| `fund_invoice` (T5/T6) | `Pending`, `PartiallyFunded` | `now > due_date` |
 
-This is intentional: the caller's action is refused *and* the invoice is
-advanced to the honest terminal state so operators/indexers observe reality.
+They **do not** change the status. On Soroban a contract call that returns
+`Err` commits no storage writes and no events, so these entry points used to
+write `Expired`, emit `InvoiceExpired` and then return the error, and none of
+it ever reached the ledger (Issue #1430). That dead code has been removed.
+`expire_invoice` (T10/T10b) is the only way to reach `Expired`; it is
+permissionless, so the indexer or a keeper calls it once `now > due_date`.
+`tests_state_transitions::failed_call_expiry_write_is_rolled_back_within_transaction`
+shows the rollback from a caller contract inside one transaction.
 
 ### Non-transitioning entry points
 
@@ -147,6 +152,7 @@ advanced to the honest terminal state so operators/indexers observe reality.
                                                    ▼
                                             Funded | PartiallyFunded | Pending
 
+  expire_invoice also takes PartiallyFunded → Expired past due (T10b), refunding LPs.
   Terminal: Paid, Expired, Cancelled  — no outbound edges.
 ```
 
@@ -166,8 +172,10 @@ tests:
 * **INV-ST5** — `amount_funded == amount` ⇔ status ∈ {`Funded`, `Defaulted`,
   `Appealed`} (funding-complete states), and `amount_paid == amount` ⇔ status
   `== Paid` (`B3`/`B4`).
-* **INV-ST6** — A `Pending` invoice past its due date cannot be funded or
-  queued as if live; the entry points either expire it or refuse.
+* **INV-ST6** — A `Pending` or `PartiallyFunded` invoice past its due date
+  cannot be funded or queued as if live; the entry points refuse with
+  `InvoiceExpired` and write nothing. Only `expire_invoice` moves it to
+  `Expired`.
 
 ## 6. Entry point reference (authorization and failure behavior)
 
@@ -178,9 +186,9 @@ tests:
 | `convert_invoice_token` | `require_submitter_by_id` | `AlreadyFunded`, `AlreadyPaid`, `Unauthorized` |
 | `transfer_invoice` | `require_submitter_by_id` | `AlreadyFunded`, `InvoiceDefaulted`, `InvoiceExpired`, `SelfInvoice` (new freelancer is the payer), `TransferToCurrentFreelancer` (no-op transfer) |
 | `transfer_lp_position` | `current_lp.require_auth()` | `NotFunded`, `AlreadyPaid`, `Unauthorized` |
-| `fund_invoice` | `require_lp(funder)` | `AlreadyFunded`, `InvoiceExpired`, `OverfundingRejected`, `NotApprovedFunder` |
+| `fund_invoice` | `require_lp(funder)` | `AlreadyFunded`, `InvoiceExpired` (past due, `Pending` or `PartiallyFunded`), `OverfundingRejected`, `NotApprovedFunder`, `ArithmeticOverflow` |
 | `cancel_invoice` | `require_submitter_by_id` | `AlreadyFunded`, `AlreadyPaid`, `AlreadyCancelled` |
-| `expire_invoice` | none (anyone) | `NotYetDefaulted`, `AlreadyFunded`, `InvoiceExpired` |
+| `expire_invoice` | none (anyone) | status first: `AlreadyFunded` (`Funded`), `AlreadyPaid`, `InvoiceDefaulted`, `InvoiceAppealed`, `InvoiceDisputed`, `InvoiceExpired`, `AlreadyCancelled`; then `NotYetDefaulted` (`now <= due_date`) |
 | `mark_paid` | `require_payer_by_id` | `NotFunded`, `AlreadyPaid`, `OverpaymentRejected` |
 | `claim_yield` | `require_lp_by_id` (funder) | `NothingToClaim`, `InvoiceDefaulted` |
 | `claim_default` | `require_lp` + funder-list check | `NotYetDefaulted`, `NotFunded`, `Unauthorized` |
@@ -206,9 +214,10 @@ tests:
   state from `amount_funded` (`== amount` → `Funded`; `> 0` → `PartiallyFunded`;
   `0` → `Pending`), so a disputed invoice returns to its pre-dispute funding
   state.
-* **VF-5** — The implicit `Pending → Expired` side-effect fires before any
-  term update, and is persisted (not rolled back by the returned error for
-  `update_invoice`/`convert_invoice_token`, which save before returning).
+* **VF-5** — *(Corrected by Issue #1430.)* This entry previously claimed the
+  implicit `Pending → Expired` side-effect was persisted. It never was: the
+  error return rolled it back, and the tests that asserted it were never
+  compiled. The entry points now only refuse; see "Past-due rejection".
 
 **Residual risk (documented, not changed here):**
 
@@ -219,9 +228,9 @@ tests:
   exact due timestamp; each entry point is internally consistent, but the set
   is not uniform. Changing it would alter on-chain semantics and is out of
   scope for a documentation/test issue.
-* **RR-2 — implicit expiry depends on a later call.** A `Pending` invoice
-  past due is only physically moved to `Expired` when `expire_invoice` (or one
-  of the side-effect entry points) is called. Between due date and that call
+* **RR-2 — expiry depends on a later call.** A `Pending` or
+  `PartiallyFunded` invoice past due is only physically moved to `Expired`
+  when someone calls `expire_invoice`. Between due date and that call
   the stored status is still `Pending`, so off-chain readers must apply the
   same `now > due_date` rule themselves.
 * **RR-3 — `claim_default` requires the caller to appear in the funder list.**
@@ -241,7 +250,8 @@ invariants as follows:
 | `submit_creates_pending` | INV-ST1, T1 |
 | `funding_paths` | T5, T6, INV-ST5 |
 | `cancel_paths` | T8, T9 |
-| `expire_paths` | T10, side-effect expiry |
+| `expire_paths` | T10, past-due rejection (`*_never_implicitly_expires`, `failed_call_expiry_write_is_rolled_back_within_transaction`) |
+| `tests_cancel_expire_accounting::test_partial_expiry_*` | T10b |
 | `payment_paths` | T11, T12 |
 | `default_and_appeal_paths` | T13, T14, T15, VF-3 |
 | `dispute_paths` | T16, T17, T18, T19, VF-4 |
@@ -250,6 +260,10 @@ invariants as follows:
 
 ## 9. Compatibility
 
-This document and its tests add no storage keys and change no entry-point
-signatures or error codes. The transition table reflects the behavior already
-implemented; the tests are the new, executable contract.
+No storage keys, entry-point signatures or error codes were added. Issue
+#1430 removed writes that could never persist (no observable change). Issue
+#1431 changed behavior: past-due `PartiallyFunded` funding is rejected,
+`expire_invoice` accepts `PartiallyFunded` (T10b), checks status before time,
+and takes the reentrancy lock; a new `PartialFundingExpired` event was added.
+`tests_state_transitions.rs` was previously not declared as a module and never
+ran; it now does.
