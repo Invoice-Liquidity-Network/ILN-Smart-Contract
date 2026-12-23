@@ -59,14 +59,18 @@ impl TestContext {
         xlm_admin_client.mint(&payer, &(DEFAULT_INVOICE_AMOUNT * 10));
         xlm_admin_client.mint(&lp, &(DEFAULT_INVOICE_AMOUNT * 10));
 
-        let contract_id = env.register_contract(None, InvoiceLiquidityContract);
+        let contract_id = Address::generate(&env);
         let contract = InvoiceLiquidityContractClient::new(&env, &contract_id);
 
         usdc_admin_client.mint(&contract.address, &(DEFAULT_INVOICE_AMOUNT * 100));
         eurc_admin_client.mint(&contract.address, &(DEFAULT_INVOICE_AMOUNT * 100));
         xlm_admin_client.mint(&contract.address, &(DEFAULT_INVOICE_AMOUNT * 100));
 
-        contract.initialize(&admin, &usdc_address, &eurc_address, &xlm_address);
+        env.register_at(
+            &contract_id,
+            InvoiceLiquidityContract,
+            (admin.clone(), usdc_address.clone(), eurc_address.clone(), xlm_address.clone()),
+        );
 
         let mut ledger_info = env.ledger().get();
         ledger_info.timestamp = DEFAULT_LEDGER_TIMESTAMP;

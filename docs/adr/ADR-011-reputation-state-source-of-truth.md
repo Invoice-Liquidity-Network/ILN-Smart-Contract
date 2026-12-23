@@ -26,6 +26,7 @@ desync risk.
 | Concern | Rule |
 |---------|------|
 | Protocol funding, defaults, appeals, min-payer gates | **Only** `invoice_liquidity` reputation |
+| Insurance-pool premium discounts | **Only** `invoice_liquidity` LP reputation (`lp_score`), see [ADR-015](ADR-015-insurance-premium-reputation-source.md) |
 | Reputation-weighted discount bonus on bonus-module invoices | **Only** `reputation_bonus` reputation |
 | Same Stellar address in both contracts | Scores may differ; that is expected |
 | Double-counting of one invoice event | Impossible across crates: each event updates only the contract that received the call |

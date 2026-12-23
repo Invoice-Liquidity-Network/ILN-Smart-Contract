@@ -9,9 +9,17 @@ publish = false
 crate-type = ["lib", "cdylib"]
 doctest = false
 
+[features]
+# Issue #1447: re-enables the pre-constructor `initialize` entry point for
+# instances deployed before __constructor existed. Testnet only.
+legacy-init = []
+
 [dependencies]
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 proptest = { workspace = true }
+# ADR-015: tests prove the real reputation_bonus contract is rejected as a
+# premium reputation source.
+reputation_bonus = { path = "../reputation_bonus" }

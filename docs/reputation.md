@@ -45,7 +45,8 @@ A **payer's reputation** reflects their payment reliability and trustworthiness.
 
 #### Event 1: Invoice Paid On Time ✅
 
-**Trigger:** Payer calls `mark_paid()` before invoice due date
+**Trigger:** Payer's `mark_paid()` completes full settlement at
+`timestamp <= due_date` (paying *on* the due date counts as on time)
 
 **Impact:**
 ```rust
@@ -66,6 +67,48 @@ Payer Alice (score = 45) pays invoice on time
 Payer Bob (score = 99) pays invoice on time
 → Bob's new score = 100 (capped)
 → Last activity recorded
+```
+
+#### Event 1b: Invoice Paid Late ⏰ (Issue #1445)
+
+**Trigger:** Payer's `mark_paid()` completes full settlement at
+`timestamp > due_date`. An overdue `Funded` invoice stays payable until an LP
+calls `claim_default`, so late settlement is common. Before #1445 it earned
+the same +1 as an on-time payment.
+
+**Rule** (`grace` and `penalty` are governance parameters, see 3.2):
+
+| Settlement time | Score change | `invoices_paid_late` |
+|-----------------|--------------|----------------------|
+| `timestamp <= due_date` | **+1** (cap 100) | unchanged |
+| `due_date < timestamp <= due_date + grace` | **+0** | +1 |
+| `timestamp > due_date + grace` | **−penalty** (floor 0) | +1 |
+
+Defaults: `grace = 7 days` (604,800 s), `penalty = 1`.
+
+**Interaction with decay (ADR-004):** `get_payer_score` applies any pending
+lazy decay *before* the delta is added. Every settlement (even a +0 one) is
+activity, so it rewrites the score and resets `last_activity_ledger`.
+
+**Counters:** `invoices_paid` still increments on every full settlement,
+because a late payment is still a payment. The separate late counter is read
+with `invoices_paid_late(address)`. It is stored under its own key
+(`DataKey::PaidLateCount`), so `ReputationProfile` keeps its layout and
+profiles persisted before this change decode unchanged.
+
+**Event:** every full settlement emits `PayerSettlementScored`
+(`invoice_id, payer, paid_on_time, seconds_late, score_delta, old_score,
+new_score, invoices_paid_late`), including +0 settlements, which
+`ReputationUpdated` alone would not explain.
+
+**Worked example** (defaults; invoice due 2026-03-01 00:00 UTC):
+```
+Payer Carol (score = 60)
+├─ Invoice A paid 2026-02-27 (before due)          → +1   → 61, late = 0
+├─ Invoice B paid 2026-03-01 00:00 (exactly due)   → +1   → 62, late = 0
+├─ Invoice C paid 2026-03-05 (4 days late, ≤ 7d)   → +0   → 62, late = 1
+└─ Invoice D paid 2026-04-30 (60 days late, > 7d)  → −1   → 61, late = 2
+Before #1445 Carol would be at 64, indistinguishable from a punctual payer.
 ```
 
 #### Event 2: Invoice Defaults ❌
@@ -581,6 +624,24 @@ Auto-resolve triggers at ledger = 1000 + 432000 = 433000
 Time passed ≈ 432000 * 5s ≈ 600 hours ≈ 25 days
 ```
 
+#### Parameter 7: Late-settlement rule (Issue #1445)
+
+Stored separately from `Config` (instance key `DataKey::LateSettlementParams`)
+and set with `set_late_settlement_params(grace_period_secs, penalty_points)`
+(admin; via governance with `ProposalAction::UpdateLateSettlementParams`).
+Read with `get_late_settlement_params()`.
+
+| Field | Type | Default | Bounds | Meaning |
+|-------|------|---------|--------|---------|
+| `grace_period_secs` | `u64` | 604,800 (7 days) | `0 ..= 7,776,000` (90 days) | Seconds after `due_date` that score +0 instead of a penalty |
+| `penalty_points` | `u32` | 1 | `0 ..= 5` | Points removed for settlement after the grace period. Capped at the `claim_default` penalty (5) so settling late is never punished more than defaulting |
+
+Out-of-range values return `InvalidLateSettlementParams` (61). The setter
+shares the `ECONOMIC_PARAM_COOLDOWN_LEDGERS` rate limit and emits
+`ParameterUpdated` for `late_grace_period_secs` and `late_penalty_points`.
+Setting `grace_period_secs = 0` and `penalty_points = 0` makes every late
+payment score +0.
+
 ### 3.3 Updating Configuration
 
 **Access:** Admin only
@@ -707,6 +768,7 @@ The contract emits events when reputation changes:
 | Event | Triggered By | Data |
 |-------|-----------|------|
 | `InvoicePaid` | mark_paid() | invoice_id, payer, lp, paid_on_time |
+| `PayerSettlementScored` | mark_paid() (full) | invoice_id, payer, paid_on_time, seconds_late, score_delta, old_score, new_score, invoices_paid_late |
 | `InvoiceDefaulted` | claim_default() | invoice_id, payer, lp, defaulted_amount |
 | `DefaultAppealed` | appeal_default() | invoice_id, payer, evidence_hash |
 | `AppealResolved` | resolve_appeal() | invoice_id, payer, outcome |

@@ -54,16 +54,26 @@ fn setup_benchmark_env() -> BaseBenchEnv {
     let rep_contract = env.register_contract(None, MockIlnBench);
     let admin = Address::generate(&env);
 
-    let contract_id = env.register_contract(None, GovContract);
-    let contract = GovContractClient::new(&env, &contract_id);
-    contract.initialize(
-        &iln_contract,
-        &dist_contract,
-        &rep_contract,
-        &token_addr,
-        &admin,
-        &10_000,
+    let contract_id = env.register(
+        GovContract,
+        (
+            iln_contract.clone(),
+            dist_contract.clone(),
+            rep_contract.clone(),
+            token_addr.clone(),
+            admin.clone(),
+            10_000_i128,
+        ),
     );
+    let contract = GovContractClient::new(&env, &contract_id);
+
+    // Issue #805: checkpoint + age both actors so benchmarked votes and
+    // delegations exercise the eligible path.
+    contract.checkpoint_balance(&proposer);
+    contract.checkpoint_balance(&voter);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
 
     BaseBenchEnv {
         env,

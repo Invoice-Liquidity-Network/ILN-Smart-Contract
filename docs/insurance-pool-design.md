@@ -54,6 +54,9 @@ methods on the full `InsurancePoolClient` (the `InsurancePoolInterface` and its
 | `record_pair_default(lp, payer)` | admin | #829 | Record a default against a specific (lp, payer) pair; bumps LP/pool rollups. |
 | `get_pair_default_count(lp, payer) -> u32` | — | #829 | Raw per-pair default count. |
 | `get_pair_collusion_flag(lp, payer) -> bool` | — | #829 | Heuristic: pair flagged when ≥ `MIN_PAIR_DEFAULTS_TO_FLAG` defaults and ≥ 50% of the LP's defaults concentrate on one payer. |
+| `set_lp_reputation_source(source)` | admin | #1442 | Point premium discounts at an `invoice_liquidity` deployment. Probes `lp_score`; rejects targets that do not return `u32` (`InvalidReputationSource`). |
+| `get_lp_reputation_source() -> Option<Address>` | — | #1442 | Configured reputation source. |
+| `get_reputation_discount_pct(lp) -> u32` | — | #1442 | Discount (0..=100%) `lp` earns. Errors `ReputationLookupFailed` / `ReputationSourceNotSet` make lookup problems observable. |
 
 ### Timelocked admin actions (Issue #542)
 
@@ -67,7 +70,7 @@ immediately:
 | `execute_coverage_change()` | — | Apply the pending coverage change once its ETA has passed. Callable by anyone. |
 | `cancel_coverage_change()` | admin | Cancel a pending coverage change before it executes. |
 | `propose_admin_transfer(new_admin) -> u64` | admin | Queue an admin transfer; returns the ETA. |
-| `execute_admin_transfer()` | — | Apply the pending admin transfer once its ETA has passed. Callable by anyone. |
+| `execute_admin_transfer()` | Pending admin | Apply the pending admin transfer once its ETA has passed. The pending admin must authorize it (acceptance step, Issue #1265), so a transfer can never install an address that cannot sign. |
 | `cancel_admin_transfer()` | admin | Cancel a pending admin transfer before it executes. |
 | `get_pending_coverage() -> Option<(i128, u64)>` | — | View the pending coverage proposal, if any. |
 | `get_pending_admin() -> Option<(Address, u64)>` | — | View the pending admin proposal, if any. |
@@ -161,6 +164,38 @@ automatic flow is unchanged:
   gate for a risk tier simply defers compensation until a follow-up payout
   invocation after the window — compatible with the existing graceful
   degradation, no timelock-queue changes needed.
+
+### Reputation premium discount (ADR-015, Issue #1442)
+
+The default-loading term of the premium is discounted by the LP's
+**`invoice_liquidity` LP score**, the only authoritative reputation source
+for protocol decisions ([ADR-011](adr/ADR-011-reputation-state-source-of-truth.md)).
+`reputation_bonus` scores are never used: they are not settlement-backed and
+not LP-scoped. See [ADR-015](adr/ADR-015-insurance-premium-reputation-source.md).
+
+```text
+score        = clamp(iln.lp_score(lp), 0, 100)        // typed LpReputationSourceClient
+discount_pct = max(score − 50, 0) × 2                 // neutral 50 → 0%, 75 → 50%, 100 → 100%
+effective    = default_count × (100 − discount_pct) / 100
+rate_bps     = min(base_rate + effective × risk_multiplier × 10_000, 10_000)
+```
+
+- The effective default count is always in `[0, default_count]`. A score
+  above 100 is clamped, so the premium can never fall below `base_rate`.
+- The lookup is skipped when `default_count == 0`, because there is nothing
+  to discount.
+- **Fallback rule (fail closed):** with no source configured, or when the
+  `lp_score` call fails, `discount_pct = 0` and the LP pays the full risk
+  premium. A failed lookup emits `rep_fail` `(lp, source)` with
+  `ReputationLookupFailedEvent`. `get_reputation_discount_pct(lp)` returns
+  `ReputationLookupFailed`, so failures are also visible in simulation.
+- Cost: one cross-contract call, about 90k CPU instructions on top of about
+  110k for the calculation (`insurance_reputation_integration`).
+
+Tests: `cargo test -p insurance_pool reputation` (mapping, clamping,
+fail-closed lookups, rejecting `reputation_bonus` and struct-returning
+targets) and `cargo test -p invoice_liquidity --test
+insurance_reputation_integration` (against the real ILN contract).
 
 ### Per-pair default tracking & collusion heuristic (Issue #829)
 

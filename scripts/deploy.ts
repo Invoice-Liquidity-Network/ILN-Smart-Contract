@@ -1,17 +1,12 @@
 #!/usr/bin/env node
 
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { resolve } from "path";
 
 const WASM_SIZE_BUDGET = 100 * 1024;
 
-const CONTRACTS: Record<string, string> = {
-  invoice_liquidity: "target/wasm32v1-none/release/invoice_liquidity.wasm",
-  iln_governance: "target/wasm32v1-none/release/iln_governance.wasm",
-  iln_distribution: "target/wasm32v1-none/release/iln_distribution.wasm",
-  reputation_bonus: "target/wasm32v1-none/release/reputation_bonus.wasm",
-};
+import { contracts as CONTRACTS } from "./deployment";
 
 interface DeployResult {
   contractName: string;
@@ -208,6 +203,12 @@ async function main() {
   if (network !== "testnet" && network !== "mainnet") {
     console.error(`Error: network must be 'testnet' or 'mainnet', got '${network}'.`);
     process.exit(1);
+  }
+
+  if (network === "mainnet") {
+    // Mainnet has one artifact acceptance and confirmation path.
+    execFileSync("bash", ["scripts/deploy-mainnet.sh", ...(dryRun ? ["--dry-run"] : [])], { stdio: "inherit" });
+    return;
   }
 
   console.log(`=== ILN Deploy Script ===`);

@@ -8,7 +8,7 @@
 use super::*;
 use crate::nft::{get_invoice_nft_metadata, get_invoice_nft_owner, invoice_nft_exists};
 use crate::test::setup;
-use soroban_sdk::testutils::{Address as _, Events};
+use soroban_sdk::testutils::{Address as _, Events, Ledger};
 
 const INVOICE_AMOUNT: i128 = 1_000_000_000;
 const DISCOUNT_RATE: u32 = 300;
@@ -40,14 +40,10 @@ fn test_nft_minted_event_on_fund() {
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
     let events = t.env.events().all();
-    let nft_mint_events: Vec<_> = events
+    let nft_mint_events: std::vec::Vec<_> = events
+        .events()
         .iter()
-        .filter(|e| {
-            e.topics
-                .get(0)
-                .map(|t| t == &soroban_sdk::Symbol::new(&t.env, "invoice_nft_minted"))
-                .unwrap_or(false)
-        })
+        .filter(|e| std::format!("{:?}", e).contains("invoice_nft_minted"))
         .collect();
 
     assert_eq!(
@@ -57,8 +53,8 @@ fn test_nft_minted_event_on_fund() {
     );
 
     // Verify NFT exists after funding
-    assert!(invoice_nft_exists(&t.env, id));
-    let metadata = get_invoice_nft_metadata(&t.env, id).unwrap();
+    assert!(t.env.as_contract(&t.contract.address, || invoice_nft_exists(&t.env, id)));
+    let metadata = t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap();
     assert_eq!(metadata.owner, t.funder);
     assert_eq!(metadata.amount, INVOICE_AMOUNT);
 }
@@ -84,7 +80,7 @@ fn test_nft_burned_event_on_pay() {
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
     // Verify NFT exists before payment
-    assert!(invoice_nft_exists(&t.env, id));
+    assert!(t.env.as_contract(&t.contract.address, || invoice_nft_exists(&t.env, id)));
 
     // Clear events from fund
     t.env.events().all();
@@ -93,14 +89,10 @@ fn test_nft_burned_event_on_pay() {
     t.contract.mark_paid(&id, &INVOICE_AMOUNT);
 
     let events = t.env.events().all();
-    let nft_burn_events: Vec<_> = events
+    let nft_burn_events: std::vec::Vec<_> = events
+        .events()
         .iter()
-        .filter(|e| {
-            e.topics
-                .get(0)
-                .map(|t| t == &soroban_sdk::Symbol::new(&t.env, "invoice_nft_burned"))
-                .unwrap_or(false)
-        })
+        .filter(|e| std::format!("{:?}", e).contains("invoice_nft_burned"))
         .collect();
 
     assert_eq!(
@@ -110,7 +102,7 @@ fn test_nft_burned_event_on_pay() {
     );
 
     // Verify NFT no longer exists after payment
-    assert!(!invoice_nft_exists(&t.env, id));
+    assert!(!t.env.as_contract(&t.contract.address, || invoice_nft_exists(&t.env, id)));
 }
 
 /// Verify that partial funding with LP queue resolution emits
@@ -133,10 +125,11 @@ fn test_nft_transferred_event_on_lp_change() {
     );
 
     // First LP funds partially
-    t.contract.fund_invoice(&t.funder, &id, &half_amount, &false);
+    t.contract
+        .fund_invoice(&t.funder, &id, &half_amount, &false);
 
     // Verify NFT is owned by first LP
-    let owner_before = get_invoice_nft_owner(&t.env, id).unwrap();
+    let owner_before = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
     assert_eq!(owner_before, t.funder);
 
     // Second LP joins the fund queue
@@ -144,7 +137,7 @@ fn test_nft_transferred_event_on_lp_change() {
     let token_admin = soroban_sdk::token::StellarAssetClient::new(&t.env, &t.token.address);
     token_admin.mint(&funder2, &(INVOICE_AMOUNT * 10));
 
-    t.contract.join_fund_queue(&funder2, &id, &half_amount);
+    t.contract.join_fund_queue(&funder2, &id);
 
     // Advance past queue delay
     let mut ledger_info = t.env.ledger().get();
@@ -158,19 +151,15 @@ fn test_nft_transferred_event_on_lp_change() {
     t.contract.resolve_fund_queue(&id);
 
     let events = t.env.events().all();
-    let nft_transfer_events: Vec<_> = events
+    let nft_transfer_events: std::vec::Vec<_> = events
+        .events()
         .iter()
-        .filter(|e| {
-            e.topics
-                .get(0)
-                .map(|t| t == &soroban_sdk::Symbol::new(&t.env, "invoice_nft_transferred"))
-                .unwrap_or(false)
-        })
+        .filter(|e| std::format!("{:?}", e).contains("invoice_nft_transferred"))
         .collect();
 
     // Should have a transfer event if the lead LP changed
     if !nft_transfer_events.is_empty() {
-        let owner_after = get_invoice_nft_owner(&t.env, id).unwrap();
+        let owner_after = t.env.as_contract(&t.contract.address, || get_invoice_nft_owner(&t.env, id)).unwrap();
         assert_ne!(
             owner_before, owner_after,
             "NFT owner should have changed after LP queue resolution"
@@ -198,7 +187,7 @@ fn test_nft_state_on_default() {
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
     // NFT exists when funded
-    assert!(invoice_nft_exists(&t.env, id));
+    assert!(t.env.as_contract(&t.contract.address, || invoice_nft_exists(&t.env, id)));
 
     // Advance past due date
     let mut ledger_info = t.env.ledger().get();
@@ -209,11 +198,11 @@ fn test_nft_state_on_default() {
     t.env.events().all();
 
     // Claim default — NFT should still exist (Defaulted status)
-    t.contract.claim_default(&id);
+    t.contract.claim_default(&t.funder, &id);
 
     // Per ADR-007 invariant: NFT exists for Defaulted status
     assert!(
-        invoice_nft_exists(&t.env, id),
+        t.env.as_contract(&t.contract.address, || invoice_nft_exists(&t.env, id)),
         "NFT should persist during Defaulted status (ADR-007 invariant)"
     );
 }
@@ -237,7 +226,7 @@ fn test_nft_metadata_fields_match_invoice() {
     t.contract
         .fund_invoice(&t.funder, &id, &INVOICE_AMOUNT, &false);
 
-    let metadata = get_invoice_nft_metadata(&t.env, id).unwrap();
+    let metadata = t.env.as_contract(&t.contract.address, || get_invoice_nft_metadata(&t.env, id)).unwrap();
     assert_eq!(metadata.invoice_id, id);
     assert_eq!(metadata.amount, INVOICE_AMOUNT);
     assert_eq!(metadata.discount_rate, DISCOUNT_RATE);

@@ -9,6 +9,11 @@ publish = false
 crate-type = ["lib", "cdylib"]
 doctest = false
 
+[features]
+# Issue #1447: re-enables the pre-constructor `initialize` entry point for
+# instances deployed before __constructor existed. Testnet only.
+legacy-init = []
+
 [dependencies]
 soroban-sdk = { workspace = true }
 

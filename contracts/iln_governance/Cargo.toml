@@ -9,12 +9,28 @@ publish = false
 crate-type = ["lib", "cdylib"]
 doctest = false
 
+[features]
+# Issue #1447: re-enables the pre-constructor `initialize` entry point for
+# instances deployed before __constructor existed. Testnet only.
+legacy-init = []
+
 [dependencies]
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+# Issue #1100: the published cross-contract proof-obligation registry is a
+# JSON artifact; the validator test parses it to check it against the source.
+serde_json = "1.0"
+# Issue #1101: property-based counterexample hunt for the governance invariants
+# (delegation depth/cycles, double-vote under archival, quorum denominator).
+proptest = { workspace = true }
 # Issue #704: the E2E UpdateReputationBonusParams test needs the real
 # reputation_bonus contract (not a hand-rolled mock) to genuinely verify
 # its stored Config reflects a governance-executed change.
 reputation_bonus = { path = "../reputation_bonus" }
+# Issue #1386: the UpdateInsuranceCoverageCap / UpdateInsurancePremiumRate
+# E2E tests use the real insurance_pool contract (not a hand-rolled mock) to
+# genuinely verify its governance-only setters receive the call and update
+# the pool's stored policy.
+insurance_pool = { path = "../insurance_pool" }

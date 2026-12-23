@@ -53,13 +53,18 @@ export function mapRustTypeToTs(rustType: string): string {
     const inner = t.slice("Option<".length, -1);
     return `${mapRustTypeToTs(inner)} | undefined`;
   }
-  if (t.startsWith("Vec<")) return "unknown[]";
+  if (t.startsWith("Vec<")) {
+    const inner = t.slice("Vec<".length, -1);
+    return `${mapRustTypeToTs(inner)}[]`;
+  }
   if (t.startsWith("BytesN<")) return "Buffer";
   if (t.startsWith("Result<")) {
     const inner = t.slice("Result<".length, -1);
-    const comma = splitTopLevelGeneric(inner);
-    if (comma.length === 2) return mapRustTypeToTs(comma[0]!);
+    const parts = splitTopLevelGeneric(inner);
+    if (parts.length !== 2) throw new Error(`Unsupported Result generic: ${t}`);
+    return mapRustTypeToTs(parts[0]!);
   }
+  if (t.includes("<")) throw new Error(`Unsupported generic type: ${t}`);
   return "unknown";
 }
 
@@ -254,7 +259,7 @@ function scValArg(param: SpecParam): string {
 export function generateMethodStub(fn: NormalizedFunction): string {
   const tsName = snakeToCamel(fn.name);
   const paramTypes = fn.parameters.map((p) => `${snakeToCamel(p.name)}: ${mapRustTypeToTs(p.type)}`);
-  const returnTs = fn.readOnly ? mapRustTypeToTs(fn.returns.replace(/^Result<([^,>]+).*$/, "$1")) : "string";
+  const returnTs = fn.readOnly ? mapRustTypeToTs(fn.returns) : "string";
   const returnType = fn.readOnly ? `Promise<${returnTs}>` : "Promise<{ txHash: string }>";
 
   const contractArgs = fn.parameters.map((p) => scValArg(p)).join(",\n    ");

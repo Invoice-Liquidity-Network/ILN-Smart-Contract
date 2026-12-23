@@ -1,4 +1,4 @@
-use crate::events::ParameterUpdated;
+use crate::events::{ParameterUpdated, ParameterUpdatedEvent};
 use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 #[contracttype]
@@ -25,9 +25,15 @@ pub enum ConfigError {
     Unauthorized,
     InvalidBonusBps,
     InvalidMinDiscountRate,
+    InvalidDecayRate,
+    InvalidRepThreshold,
 }
 
 const MAX_BONUS_BPS: u32 = 500;
+const MAX_DECAY_RATE_BPS: u32 = 500;
+const MIN_REP_THRESHOLD: u32 = 0;
+const MAX_REP_THRESHOLD: u32 = 100;
+const MAX_MIN_DISCOUNT_RATE_BPS: u32 = 10_000;
 
 #[allow(clippy::too_many_arguments)]
 pub fn update_config(
@@ -53,8 +59,14 @@ pub fn update_config(
     if bonus_bps > MAX_BONUS_BPS {
         return Err(ConfigError::InvalidBonusBps);
     }
-    if min_discount_rate_bps == 0 {
+    if min_discount_rate_bps == 0 || min_discount_rate_bps >= MAX_MIN_DISCOUNT_RATE_BPS {
         return Err(ConfigError::InvalidMinDiscountRate);
+    }
+    if decay_rate_bps > MAX_DECAY_RATE_BPS {
+        return Err(ConfigError::InvalidDecayRate);
+    }
+    if high_rep_threshold > MAX_REP_THRESHOLD {
+        return Err(ConfigError::InvalidRepThreshold);
     }
 
     let new_config = Config {
@@ -75,19 +87,17 @@ pub fn update_config(
 
     let emit = |param_name: &str, old_value: i128, new_value: i128| {
         let pn = Symbol::new(env, param_name);
-        env.events().publish(
-            (
-                Symbol::new(env, "parameter_updated"),
-                pn.clone(),
-                caller.clone(),
-            ),
-            ParameterUpdated {
+        ParameterUpdatedEvent {
+            param_name: pn.clone(),
+            updated_by: caller.clone(),
+            data: ParameterUpdated {
                 param_name: pn,
                 old_value,
                 new_value,
                 updated_by: caller.clone(),
             },
-        );
+        }
+        .publish(env);
     };
 
     // Stable audit identifiers for each numeric protocol parameter.
