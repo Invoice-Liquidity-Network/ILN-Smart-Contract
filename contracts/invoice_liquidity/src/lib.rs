@@ -22,8 +22,9 @@ use access::*;
 use access::{check_rate_limit, lock_reentrancy, unlock_reentrancy};
 pub mod constants;
 use constants::{
-    ADMIN_CHANGE_COOLDOWN_LEDGERS, DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS,
-    QUEUE_DELAY_LEDGERS, UPGRADE_COOLDOWN_LEDGERS,
+    ADMIN_CHANGE_COOLDOWN_LEDGERS, ADMIN_TRANSFER_EXPIRY_LEDGERS, DEFAULT_PENALTY_SCORE,
+    DEFAULT_RATE_LIMIT_LEDGERS, ECONOMIC_PARAM_COOLDOWN_LEDGERS, QUEUE_DELAY_LEDGERS,
+    UPGRADE_COOLDOWN_LEDGERS,
 };
 pub mod oracle_interface;
 pub mod oracle_registry;
@@ -45,16 +46,21 @@ use soroban_sdk::{
     Symbol, Vec,
 };
 
-use crate::storage::get_admin;
+use crate::storage::{
+    clear_pending_admin, get_admin, get_default_penalty_applied, get_invoice_defaulted_at,
+    get_pending_admin as read_pending_admin,
+    get_pending_admin_expiry as read_pending_admin_expiry, record_invoice_defaulted_if_absent,
+    save_default_penalty_applied, set_pending_admin as write_pending_admin,
+};
 use events::{
-    AdminChanged, AppealResolved, ContractInitialized, ContractPaused, ContractUnpaused,
-    ContractUpgraded, DefaultAppealed, DisputeResolved, DisputeUpheldPayerRefund,
-    DistributionContractUpdated, FundQueueResolutionAttempted, FundQueueResolved, FundRequested,
-    InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted, InvoiceDisputed, InvoiceExpired,
-    InvoiceFunded, InvoicePaid, InvoicePartiallyPaid, InvoiceSubmitted, InvoiceTokenChanged,
-    InvoiceTransferred, InvoiceUpdated, LPPositionTransferred, ParameterUpdated,
-    PriceOracleUpdated, SignerRotationCancelled, SignerRotationFinalized,
-    SignerRotationScheduled, TokenAdded, TokenRemoved,
+    AdminChanged, AdminTransferCancelled, AdminTransferProposed, AppealResolved, ContractInitialized,
+    ContractPaused, ContractUnpaused, ContractUpgraded, DefaultAppealed, DisputeResolved,
+    DisputeUpheldPayerRefund, DistributionContractUpdated, FundQueueResolutionAttempted,
+    FundQueueResolved, FundRequested, InsuranceClaimAttempted, InvoiceCancelled, InvoiceDefaulted,
+    InvoiceDisputed, InvoiceExpired, InvoiceFunded, InvoicePaid, InvoicePartiallyPaid,
+    InvoiceSubmitted, InvoiceTokenChanged, InvoiceTransferred, InvoiceUpdated,
+    LPPositionTransferred, ParameterUpdated, PriceOracleUpdated, SignerRotationCancelled,
+    SignerRotationFinalized, SignerRotationScheduled, TokenAdded, TokenRemoved,
 };
 use invoice::{
     add_invoice_to_lp, add_invoice_to_submitter, add_volume, get_appeal, get_contract_stats,
@@ -71,7 +77,8 @@ use invoice::{
     try_set_fund_queue_opened_at, ContractStats, DisputeRecord, ProtocolStatus, StorageKey,
 };
 use invoice::get_last_pause_timestamp;
-// 30-day window in seconds for a payer to file an appeal after a default.
+// Payer appeal window, measured from the timestamp at which the default was
+// recorded (see `appeal_default`). 30 days in seconds.
 const APPEAL_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 // ----------------------------------------------------------------
@@ -226,22 +233,132 @@ impl InvoiceLiquidityContract {
     }
 
     // ------------------------------------------------------------
+    // Issue #1435: two-step admin handoff (propose → accept)
+    // ------------------------------------------------------------
+    /// Propose a new contract administrator.
+    ///
+    /// **Proposing does not change the admin** — `get_admin()` keeps returning
+    /// the current admin until the pending address calls [`Self::accept_admin`],
+    /// which proves it can authorize a transaction before control moves. A
+    /// proposal expires [`ADMIN_TRANSFER_EXPIRY_LEDGERS`] ledgers after it is
+    /// staged and can never be accepted afterwards.
+    ///
+    /// Rate-limited in the same cooldown bucket as the deprecated
+    /// [`Self::set_admin`] alias, so the alias cannot bypass the limit.
     /// Access: Admin only
-    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         require_admin(&env)?;
         check_rate_limit(&env, "set_admin", ADMIN_CHANGE_COOLDOWN_LEDGERS)?;
-        record_admin_action(&env, "set_admin");
-        let old_admin: Address = env.storage().instance().get(&StorageKey::Admin).unwrap();
-        env.storage().instance().set(&StorageKey::Admin, &new_admin);
+        record_admin_action(&env, "propose_admin");
+
+        let proposed_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        let expires_at_ledger = env
+            .ledger()
+            .sequence()
+            .saturating_add(ADMIN_TRANSFER_EXPIRY_LEDGERS);
+        write_pending_admin(&env, &new_admin, expires_at_ledger);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_transfer_proposed"),
+                new_admin.clone(),
+            ),
+            AdminTransferProposed {
+                proposed_by,
+                new_admin,
+                expires_at_ledger,
+                proposed_at: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Accept a pending admin transfer.
+    ///
+    /// Only the pending address may call this, and it must be the *direct
+    /// invoker*: `Address::require_auth` on a contract address (e.g. the
+    /// governance contract from ADR-012) succeeds exactly when that contract
+    /// is the invoker. This is what makes a typo'd or non-signing address
+    /// harmless — control only moves once the recipient has demonstrated it
+    /// can authorize.
+    /// Access: pending admin only
+    pub fn accept_admin(env: Env) -> Result<(), ContractError> {
+        let pending = read_pending_admin(&env).ok_or(ContractError::NoPendingAdminTransfer)?;
+        let expires_at_ledger = read_pending_admin_expiry(&env).unwrap_or(0);
+        if env.ledger().sequence() > expires_at_ledger {
+            return Err(ContractError::AdminTransferExpired);
+        }
+        // Authorize *before* mutating: a wrong caller never touches storage.
+        pending.require_auth();
+
+        record_admin_action(&env, "accept_admin");
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .ok_or(ContractError::Unauthorized)?;
+        env.storage().instance().set(&StorageKey::Admin, &pending);
+        clear_pending_admin(&env);
+
         env.events().publish(
             (Symbol::new(&env, "admin_changed"),),
             AdminChanged {
                 old_admin,
-                new_admin,
+                new_admin: pending,
                 timestamp: env.ledger().timestamp(),
             },
         );
         Ok(())
+    }
+
+    /// Withdraw a pending admin transfer proposal. Works even after the
+    /// proposal expired, so operators can clean up a stale entry.
+    /// Access: Admin only
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), ContractError> {
+        require_admin(&env)?;
+        if read_pending_admin(&env).is_none() {
+            return Err(ContractError::NoPendingAdminTransfer);
+        }
+        record_admin_action(&env, "cancel_admin_transfer");
+        let cancelled_by = get_admin(&env).ok_or(ContractError::Unauthorized)?;
+        clear_pending_admin(&env);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "admin_transfer_cancelled"),
+                cancelled_by.clone(),
+            ),
+            AdminTransferCancelled {
+                cancelled_by,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The in-flight admin transfer proposal as `(new_admin,
+    /// expires_at_ledger)`, or `None` when nothing is pending **or the
+    /// proposal has already expired** (an expired proposal is reported as
+    /// absent because it can never be accepted).
+    /// Access: Anyone
+    pub fn get_pending_admin(env: Env) -> Option<(Address, u32)> {
+        let new_admin = read_pending_admin(&env)?;
+        let expires_at_ledger = read_pending_admin_expiry(&env)?;
+        if env.ledger().sequence() > expires_at_ledger {
+            return None;
+        }
+        Some((new_admin, expires_at_ledger))
+    }
+
+    /// **Deprecated:** thin alias for [`Self::propose_admin`].
+    ///
+    /// It no longer writes the admin directly — it only stages a proposal
+    /// that the new address must accept — so existing SDK/CLI wrappers keep
+    /// working while the single-step write becomes impossible. Use
+    /// `propose_admin` in new code.
+    /// Access: Admin only
+    pub fn set_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
+        Self::propose_admin(env, new_admin)
     }
 
     /// Access: Admin only
@@ -934,10 +1051,7 @@ impl InvoiceLiquidityContract {
         multisig::propose(
             &env,
             &proposer,
-            multisig::AdminAction::UpdateMultisig {
-                new_signers,
-                new_threshold,
-            },
+            multisig::AdminAction::UpdateMultisig(new_signers, new_threshold),
         )
     }
 
@@ -955,10 +1069,7 @@ impl InvoiceLiquidityContract {
         multisig::propose(
             &env,
             &proposer,
-            multisig::AdminAction::RotateSigner {
-                old_signer,
-                new_signer,
-            },
+            multisig::AdminAction::RotateSigner(old_signer, new_signer),
         )
     }
 
@@ -1083,10 +1194,7 @@ impl InvoiceLiquidityContract {
                     },
                 );
             }
-            multisig::AdminAction::UpdateMultisig {
-                new_signers,
-                new_threshold,
-            } => {
+            multisig::AdminAction::UpdateMultisig(new_signers, new_threshold) => {
                 if !multisig::is_valid_config(&new_signers, new_threshold) {
                     return Err(ContractError::InvalidMultisigConfig);
                 }
@@ -1096,10 +1204,7 @@ impl InvoiceLiquidityContract {
                 };
                 env.storage().instance().set(&DataKey::MultisigAdmin, &updated);
             }
-            multisig::AdminAction::RotateSigner {
-                old_signer,
-                new_signer,
-            } => {
+            multisig::AdminAction::RotateSigner(old_signer, new_signer) => {
                 let rotation =
                     multisig::schedule_rotation(&env, old_signer.clone(), new_signer.clone())?;
                 env.events().publish(
@@ -2745,6 +2850,13 @@ impl InvoiceLiquidityContract {
         save_invoice(&env, &invoice);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
+        // Issue #1433: record when the default *actually* happened, once.
+        // `appeal_default` anchors its window to this timestamp rather than
+        // to `due_date`, so an LP can no longer shrink a payer's appeal
+        // period by waiting to call `claim_default`. Write-once semantics
+        // keep the anchor stable if the invoice later returns to Defaulted.
+        let defaulted_at = record_invoice_defaulted_if_absent(&env, invoice_id, now);
+
         let mut total_refunded: i128 = 0;
 
         for i in 0..funders.len() {
@@ -2798,11 +2910,15 @@ impl InvoiceLiquidityContract {
         let current_score = get_payer_score(&env, &invoice.payer);
         save_pre_default_payer_score(&env, invoice_id, current_score);
 
-        if current_score > 5 {
-            set_payer_score(&env, &invoice.payer, current_score - 5);
-        } else {
-            set_payer_score(&env, &invoice.payer, 0);
-        }
+        // Issue #1434: persist the penalty actually applied
+        // (`pre_default_score - post_default_score`). Because the score
+        // floors at 0 this is `min(DEFAULT_PENALTY_SCORE, current_score)`,
+        // which is exactly what an upheld appeal must add back — restoring
+        // the snapshot instead would wipe out score changes (and other
+        // defaults' penalties) that happened in the meantime.
+        let post_default_score = current_score.saturating_sub(DEFAULT_PENALTY_SCORE);
+        set_payer_score(&env, &invoice.payer, post_default_score);
+        save_default_penalty_applied(&env, invoice_id, current_score - post_default_score);
 
         // Increment detailed reputation invoices_defaulted count for the payer
         increment_invoices_defaulted(&env, &invoice.payer);
@@ -2817,7 +2933,7 @@ impl InvoiceLiquidityContract {
                 token: invoice.token.clone(),
                 amount: invoice.amount,
                 due_date: u64::from(invoice.due_date),
-                defaulted_at: now,
+                defaulted_at,
                 discount_amount: total_refunded,
                 status: invoice.status.clone(),
             },
@@ -2834,7 +2950,7 @@ impl InvoiceLiquidityContract {
     //   1. Payer calls `appeal_default(invoice_id, evidence_hash)`.
     //   2. Invoice transitions to `Appealed` status.
     //   3. Admin/governance calls `resolve_appeal(invoice_id, upheld)`.
-    //      - upheld=true  → default reversed, score restored.
+    //      - upheld=true  → default reversed, this default's penalty reversed.
     //      - upheld=false → invoice remains Defaulted.
     // ================================================================
 
@@ -2875,9 +2991,22 @@ impl InvoiceLiquidityContract {
 
         let now = env.ledger().timestamp();
 
-        // Appeal must be filed within the appeal window after default.
-        // A default can only occur after due_date, so we measure from due_date.
-        if now > u64::from(invoice.due_date).saturating_add(APPEAL_WINDOW_SECONDS) {
+        // Issue #1433: the appeal window runs from when the default was
+        // *recorded* — `[defaulted_at, defaulted_at + APPEAL_WINDOW_SECONDS]`
+        // — not from `due_date`. `claim_default` may fire at any time after
+        // the due date, so anchoring to `due_date` let an LP that waited 31+
+        // days deny the payer any appeal time at all.
+        //
+        // Legacy invoices defaulted before the lifecycle-timestamp store
+        // existed have no recorded `defaulted_at`; they keep the previous
+        // rule (measured from `due_date`) so their behavior is unchanged.
+        //
+        // Boundary: `>` matches the pre-existing convention — an appeal filed
+        // exactly at `defaulted_at + APPEAL_WINDOW_SECONDS` is accepted, one
+        // second later is rejected.
+        let appeal_anchor = get_invoice_defaulted_at(&env, invoice_id)
+            .unwrap_or_else(|| u64::from(invoice.due_date));
+        if now > appeal_anchor.saturating_add(APPEAL_WINDOW_SECONDS) {
             return Err(ContractError::AppealWindowClosed);
         }
 
@@ -2919,7 +3048,9 @@ impl InvoiceLiquidityContract {
 
     /// Resolve a pending appeal (admin / governance only).
     ///
-    /// * `upheld=true`  → reverse the default, restore pre-default score, status → Defaulted (reversed).
+    /// * `upheld=true`  → reverse the default, add back exactly the penalty this default applied
+    ///   (score changes made during the appeal and other defaults' penalties are preserved),
+    ///   status → Defaulted (reversed).
     ///   In practice the status transitions back to Defaulted with score restored so the LP
     ///   can still collect principal they were already refunded. The key effect is reputation repair.
     /// * `upheld=false` → reject the appeal; invoice remains Defaulted (status reverts from Appealed).
@@ -2943,8 +3074,19 @@ impl InvoiceLiquidityContract {
         let now = env.ledger().timestamp();
 
         if upheld {
-            // Restore the payer's reputation to what it was before the default.
-            set_payer_score(&env, &invoice.payer, appeal.pre_default_score);
+            // Issue #1434: reverse only the penalty *this* default applied.
+            // Adding the stored delta back keeps every score change that
+            // happened while the appeal was pending (on-time payments, decay)
+            // and every penalty from other defaults that were never appealed.
+            //
+            // Fallback for appeals written before this store existed: the
+            // penalty was always `min(DEFAULT_PENALTY_SCORE,
+            // pre_default_score)`, so recompute it from the snapshot.
+            let penalty = get_default_penalty_applied(&env, invoice_id)
+                .unwrap_or_else(|| DEFAULT_PENALTY_SCORE.min(appeal.pre_default_score));
+            let current_score = get_payer_score(&env, &invoice.payer);
+            // `set_payer_score` clamps to the score ceiling (100).
+            set_payer_score(&env, &invoice.payer, current_score.saturating_add(penalty));
 
             // Decrement invoices_defaulted count since the default was reversed
             let mut profile = get_reputation(&env, &invoice.payer);

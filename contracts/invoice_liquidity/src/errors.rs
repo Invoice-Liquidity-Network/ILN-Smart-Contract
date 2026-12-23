@@ -88,4 +88,41 @@ pub enum ContractError {
     /// Issue #817: requested TWAP window is outside the governance-bounded
     /// `[MIN_TWAP_WINDOW_LEDGERS, MAX_TWAP_WINDOW_LEDGERS]` range.
     InvalidTwapWindow = 46,
+    // ── Issue #1435: two-step admin handoff ─────────────────────────
+    /// `accept_admin`/`cancel_admin_transfer` called while no admin transfer
+    /// proposal is in flight.
+    NoPendingAdminTransfer = 47,
+    /// `accept_admin` called after the pending proposal's expiry ledger had
+    /// already passed — a stale proposal must be re-proposed, never accepted.
+    AdminTransferExpired = 48,
+    // ── Issue #124 / #641 / #639: contract-level multisig admin ─────
+    /// `initialize_multisig_admin` called when a signer set is already configured.
+    MultisigAlreadyConfigured = 49,
+    /// Signer list / threshold combination is invalid (empty, duplicate
+    /// signers, or threshold outside `1..=signers.len()`).
+    InvalidMultisigConfig = 50,
+    /// A multisig-gated operation was attempted before the signer set was
+    /// bootstrapped.
+    MultisigNotConfigured = 51,
+    /// Caller is not a member of the configured signer set.
+    NotAuthorizedSigner = 52,
+    /// A signer attempted to approve the same proposal twice.
+    AlreadySigned = 53,
+    /// No proposal exists with the requested id.
+    ProposalNotFound = 54,
+    /// The proposal has already been executed and cannot execute again.
+    ProposalAlreadyExecuted = 55,
+    /// The proposal's signing window has elapsed before reaching threshold.
+    ProposalExpired = 56,
+    /// Fewer distinct signers have approved than the configured threshold.
+    ThresholdNotReached = 57,
+    /// Two concurrent proposals were opened for the same logical action.
+    DuplicateProposal = 58,
+    /// A signer rotation is already scheduled; it must be finalized or
+    /// cancelled before another can be proposed.
+    RotationAlreadyPending = 59,
+    /// No signer rotation is currently scheduled.
+    RotationNotFound = 60,
+    /// The rotation timelock has not elapsed yet.
+    RotationTimelockNotExpired = 61,
 }

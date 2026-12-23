@@ -300,6 +300,33 @@ pub struct AdminChanged {
     pub timestamp: u64,
 }
 
+/// Issue #1435: emitted by `propose_admin`. **Does not** change the admin —
+/// control only moves when the pending address calls `accept_admin` (which
+/// emits [`AdminChanged`]).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdminTransferProposed {
+    /// The current admin that staged the proposal.
+    pub proposed_by: Address,
+    /// Address that must authorize `accept_admin` for the handoff to land.
+    pub new_admin: Address,
+    /// Ledger sequence after which the proposal can no longer be accepted.
+    pub expires_at_ledger: u32,
+    /// Ledger timestamp of the proposal.
+    pub proposed_at: u64,
+}
+
+/// Issue #1435: emitted by `cancel_admin_transfer` when the current admin
+/// withdraws a pending handoff before it was accepted.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdminTransferCancelled {
+    /// The admin that cancelled the proposal.
+    pub cancelled_by: Address,
+    /// Ledger timestamp of the cancellation.
+    pub timestamp: u64,
+}
+
 /// Emitted whenever a governance-controlled numeric parameter changes.
 ///
 /// The `param_name` topic is a stable audit identifier. Keep these strings

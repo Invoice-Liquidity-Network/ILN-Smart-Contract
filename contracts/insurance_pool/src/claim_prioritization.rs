@@ -22,6 +22,10 @@
 //! **Invariant P3: Deterministic Order**
 //! Given a fixed set of claims and a prioritization strategy, payout order is deterministic.
 
+// This module is plain (non-contract) allocation code inside a `#![no_std]`
+// crate, so it pulls its `Vec`/`vec!` from `alloc` rather than `std`.
+use alloc::vec;
+use alloc::vec::Vec;
 use soroban_sdk::{contracttype, Address, Env};
 
 /// Payout prioritization strategy for claims exceeding pool balance.

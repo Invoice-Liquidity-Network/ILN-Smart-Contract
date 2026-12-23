@@ -19,6 +19,8 @@
 
 #[cfg(test)]
 extern crate std;
+// Non-contract helper modules (e.g. `claim_prioritization`) allocate.
+extern crate alloc;
 
 mod insurance_interface;
 mod claim_prioritization;
@@ -1253,7 +1255,12 @@ impl InsurancePoolInterface for InsurancePool {
 
         // Transfer tokens from LP to pool (checks-effects-interactions pattern).
         // State changes above must complete before this external call.
-        let token = Self::get_token_client(&env)?;
+        // `deposit_premium` is a `()`-returning entry point, so a missing
+        // token config aborts the transaction instead of propagating `?`.
+        let token = match Self::get_token_client(&env) {
+            Ok(token) => token,
+            Err(err) => panic_with_error!(&env, err),
+        };
         token.transfer(
             &lp,                             // from (caller)
             &env.current_contract_address(), // to (this contract)
@@ -1314,7 +1321,12 @@ impl InsurancePoolInterface for InsurancePool {
                 .set(&DataKey::Claimed(invoice_id), &true);
 
             // Transfer tokens from pool to LP (Issue #527).
-            let token = Self::get_token_client(&env)?;
+            // `claim` returns `i128` (see `InsurancePoolInterface`), so an
+            // unconfigured token aborts rather than propagating `?`.
+            let token = match Self::get_token_client(&env) {
+                Ok(token) => token,
+                Err(err) => panic_with_error!(&env, err),
+            };
             token.transfer(
                 &env.current_contract_address(), // from (this contract)
                 &lp,                             // to
