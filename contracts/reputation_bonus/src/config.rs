@@ -36,25 +36,6 @@ pub fn set_storage_version(env: &Env, version: u32) {
         .set(&ConfigKey::StorageVersion, &version);
 }
 
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClaimGateReason {
-    Eligible,
-    AlreadyClaimed,
-    NoEvidence,
-    ReviewWindowOpen,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ClaimStatus {
-    pub evidence_present: bool,
-    /// evidence submission time + review window; None when there is no evidence
-    pub earliest_eligible_at: Option<u64>,
-    pub claimed: bool,
-    pub gate_reason: ClaimGateReason,
-}
-
 #[contracterror]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ConfigError {
