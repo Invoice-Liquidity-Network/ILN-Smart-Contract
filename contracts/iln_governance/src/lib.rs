@@ -35,6 +35,13 @@ const DEFAULT_MIN_PROPOSAL_BALANCE: i128 = 1_000;
 /// Issue #814: default forfeitable proposal deposit (0 = disabled, backwards
 /// compatible). Governance can raise via `set_min_proposal_deposit`.
 const DEFAULT_PROPOSAL_DEPOSIT: i128 = 0;
+/// Issue #768: default per-proposer cooldown between proposals (0 = disabled,
+/// backwards compatible). Governance can raise via `set_proposal_cooldown`;
+/// see `docs/governance-proposal-spam-cost.md` for the recommended value.
+const DEFAULT_PROPOSAL_COOLDOWN_SECS: u64 = 0;
+/// Issue #768: ceiling for the per-proposer cooldown (30 days), so a mis-set
+/// value cannot lock every holder out of governance.
+pub const MAX_PROPOSAL_COOLDOWN_SECS: u64 = 2_592_000;
 /// Issue #805: minimum number of ledgers a voter's balance checkpoint must
 /// predate a proposal's creation ledger before it can back a vote on that
 /// proposal (~50 s at 5 s/ledger). An atomic flash loan lives and is repaid
@@ -182,6 +189,12 @@ pub enum GovernanceError {
     /// Issue #1204: `set_min_proposal_balance` was given a non-positive
     /// threshold, which would disable the proposer holding gate entirely.
     InvalidMinProposalBalance = 48,
+    /// Issue #768: the proposer created a proposal less than the configured
+    /// cooldown ago (see `get_next_proposal_allowed_at`).
+    ProposalCooldownActive = 49,
+    /// Issue #768: `set_proposal_cooldown` was given a value above
+    /// `MAX_PROPOSAL_COOLDOWN_SECS`.
+    InvalidProposalCooldown = 50,
 }
 
 // ================================================================
@@ -955,6 +968,11 @@ pub enum StorageKey {
     TimelockPolicyVersion,
     /// Issue #982: per-proposal timelock policy snapshot.
     ProposalTimelockPolicy(u64),
+    /// Issue #768: per-proposer cooldown between proposals, in seconds
+    /// (absent = `DEFAULT_PROPOSAL_COOLDOWN_SECS`).
+    ProposalCooldownSecs,
+    /// Issue #768: ledger timestamp of the proposer's most recent proposal.
+    LastProposalAt(Address),
 }
 
 // ================================================================
@@ -1476,6 +1494,16 @@ pub fn create_proposal(
             return Err(GovernanceError::InsufficientProposerBalance);
         }
 
+        // Issue #768: per-proposer rate limit. The balance gate is not
+        // consumed by proposing, so on its own one wallet can open any number
+        // of proposals in a single ledger.
+        let now = env.ledger().timestamp();
+        if let Some(next_allowed) = Self::next_proposal_allowed_at(&env, &proposer) {
+            if now < next_allowed {
+                return Err(GovernanceError::ProposalCooldownActive);
+            }
+        }
+
         // Issue #814: forfeitable anti-spam deposit, distinct from the static
         // `min_balance` holding gate above (which a wallet can satisfy once
         // and then spam many proposals). Escrowed from the proposer now,
@@ -1499,7 +1527,6 @@ pub fn create_proposal(
             .unwrap_or(0);
         let id = count.saturating_add(1);
 
-        let now = env.ledger().timestamp();
         let voting_end = now.saturating_add(VOTING_PERIOD_SECS);
 
         let proposal = GovernanceProposal {
@@ -1551,6 +1578,11 @@ pub fn create_proposal(
         env.storage()
             .instance()
             .set(&StorageKey::ProposalCount, &id);
+        // Issue #768: recorded even while the cooldown is disabled, so turning
+        // it on applies immediately to recent proposers.
+        env.storage()
+            .persistent()
+            .set(&StorageKey::LastProposalAt(proposer.clone()), &now);
 
         // Issue #982: pin the timelock policy in force at creation so a later
         // delay reduction cannot shorten this proposal's execution window.
@@ -1650,6 +1682,82 @@ pub fn create_proposal(
         if env.ledger().sequence() < proposal.eta_ledger {
             return Err(GovernanceError::TimelockNotExpired);
         }
+        Ok(())
+    }
+
+    // ── Issue #768: per-proposer proposal cooldown ─────────────────
+
+    fn proposal_cooldown(env: &Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&StorageKey::ProposalCooldownSecs)
+            .unwrap_or(DEFAULT_PROPOSAL_COOLDOWN_SECS)
+    }
+
+    /// Earliest timestamp at which `proposer` may create another proposal,
+    /// or `None` when they have never proposed or the cooldown is disabled.
+    fn next_proposal_allowed_at(env: &Env, proposer: &Address) -> Option<u64> {
+        let cooldown = Self::proposal_cooldown(env);
+        if cooldown == 0 {
+            return None;
+        }
+        let last: u64 = env
+            .storage()
+            .persistent()
+            .get(&StorageKey::LastProposalAt(proposer.clone()))?;
+        Some(last.saturating_add(cooldown))
+    }
+
+/// Returns the per-proposer cooldown between proposals, in seconds.
+///
+/// Access: Anyone
+pub fn get_proposal_cooldown(env: Env) -> u64 {
+        Self::proposal_cooldown(&env)
+    }
+
+/// Returns the earliest ledger timestamp at which `proposer` may create
+/// another proposal, or `None` if nothing currently blocks them.
+///
+/// Access: Anyone
+pub fn get_next_proposal_allowed_at(env: Env, proposer: Address) -> Option<u64> {
+        Self::next_proposal_allowed_at(&env, &proposer)
+    }
+
+/// Updates the per-proposer cooldown between proposals (0 disables it).
+///
+/// # Arguments
+/// * `env` — host environment
+/// * `cooldown_secs` — see signature
+///
+/// # Returns
+/// * `Ok(...)` on success; see Errors
+///
+/// # Errors
+/// * `InvalidProposalCooldown` if above `MAX_PROPOSAL_COOLDOWN_SECS`
+///
+/// Access: Caller (require_auth)
+pub fn set_proposal_cooldown(env: Env, cooldown_secs: u64) -> Result<(), GovernanceError> {
+        if cooldown_secs > MAX_PROPOSAL_COOLDOWN_SECS {
+            return Err(GovernanceError::InvalidProposalCooldown);
+        }
+        let iln_contract = Self::get_iln_contract(&env)?;
+        iln_contract.require_auth();
+
+        let old_value = Self::proposal_cooldown(&env);
+        env.storage()
+            .instance()
+            .set(&StorageKey::ProposalCooldownSecs, &cooldown_secs);
+
+        let pn = Symbol::new(&env, "proposal_cooldown");
+        GovernanceParameterUpdatedEvent {
+            param_name: pn.clone(),
+            data: GovernanceParameterUpdated {
+                param_name: pn,
+                old_value: old_value as i128,
+                new_value: cooldown_secs as i128,
+            },
+        }
+        .publish(&env);
         Ok(())
     }
 

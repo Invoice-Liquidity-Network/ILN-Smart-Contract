@@ -375,6 +375,10 @@ un-delegating always succeeds so tallies cannot get stuck.
 Proposal creation requires holding `MinProposalBalance` plus the forfeitable
 `MinProposalDeposit` escrow when enabled (Issue #814); forfeits go to the
 treasury sink (or stay locked when no sink is set).
+The optional per-proposer cooldown (`set_proposal_cooldown`, Issue #768)
+limits each address to one proposal per window. See
+[`governance-proposal-spam-cost.md`](governance-proposal-spam-cost.md) for
+the cost model and recommended values.
 
 ---
 

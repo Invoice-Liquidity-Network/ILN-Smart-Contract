@@ -109,6 +109,8 @@ Source of truth: [`contracts/iln_governance/src/lib.rs`](../contracts/iln_govern
 | 19 | `InsufficientProposerBalance` | Proposer does not hold the minimum required token balance. | Proposer's token balance is below `MinProposalBalance`. | Acquire enough governance tokens to meet the proposal threshold. |
 | 47 | `TimelockNotActive` | The execution delay is below `MIN_ACTIVE_TIMELOCK_LEDGERS` (17,280 ledgers ≈ 24 h). | `disable_veto_power` called while no active timelock is configured, or `set_execution_delay` tried to lower the delay below the floor after the veto was disabled (Issue #981). | Raise the delay with `set_execution_delay` to at least `MIN_ACTIVE_TIMELOCK_LEDGERS` before disabling the veto; after disablement, only values at or above the floor are accepted. |
 | 48 | `InvalidMinProposalBalance` | `set_min_proposal_balance` was given a zero or negative threshold. | Governance tried to set a non-positive proposer holding gate, which would let any account create proposals (Issue #1204). | Pass a strictly positive threshold. |
+| 49 | `ProposalCooldownActive` | The proposer created a proposal less than `ProposalCooldownSecs` ago. | Per-proposer rate limit (Issue #768). | Wait until `get_next_proposal_allowed_at(proposer)`. |
+| 50 | `InvalidProposalCooldown` | `set_proposal_cooldown` was given a value above `MAX_PROPOSAL_COOLDOWN_SECS`. | Cooldown above the 30-day ceiling (Issue #768). | Pass a value `<= 2_592_000`. |
 
 ---
 

@@ -73,7 +73,8 @@ The only cost-based brake is the optional deposit, escrowed **per proposal**
    While the deposit is `0` (the default) a borrowed balance can satisfy the
    gate. Recommendation: set a non-zero `MinProposalDeposit` before mainnet.
 2. **Duplicate spam** while the deposit is `0` is bounded only by
-   `MinProposalBalance`.
+   `MinProposalBalance`. Issue #768 adds an optional per-proposer cooldown;
+   see `governance-proposal-spam-cost.md`.
 3. **Quorum inputs are not per-proposal.** See section 4.
 4. `proposed_value` is stored but not validated against `action_type` at
    creation; the action payload is what `execute_proposal` uses.
